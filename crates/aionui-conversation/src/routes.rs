@@ -560,14 +560,33 @@ async fn confirm(
     State(state): State<ConversationRouterState>,
     Extension(user): Extension<CurrentUser>,
     Path(params): Path<ConfirmPathParams>,
+    admission: Option<Extension<crate::AcpExtensionAdmission>>,
+    registry: Option<Extension<std::sync::Arc<aionui_ai_agent::AgentRegistry>>>,
     body: Result<Json<ConfirmRequest>, JsonRejection>,
-) -> Result<Json<ApiResponse<()>>, ApiError> {
-    let Json(req) = body.map_err(ApiError::from)?;
+) -> Result<Json<ApiResponse<()>>, Response> {
+    let Json(req) = body.map_err(|e| ApiError::from(e).into_response())?;
+    if registry.is_some_and(|Extension(r)| r.issued_bound_approval_id(&params.call_id)) {
+        let access = admission.filter(|Extension(a)| a.owner == user.id).ok_or_else(|| {
+            ApiError::coded(
+                StatusCode::UNAUTHORIZED,
+                "AUTH_REQUIRED",
+                "Studio authentication required",
+                None,
+            )
+            .into_response()
+        })?;
+        state
+            .service
+            .confirm_bound_approval(&access.0, &params.id, &params.call_id, req)
+            .await
+            .map_err(crate::acp_extension_routes::extension_error)?;
+        return Ok(Json(ApiResponse::success()));
+    }
     state
         .service
         .confirm(&user.id, &params.id, &params.call_id, req, &state.task_manager)
         .await
-        .map_err(ApiError::from)?;
+        .map_err(|e| ApiError::from(e).into_response())?;
     Ok(Json(ApiResponse::success()))
 }
 

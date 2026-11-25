@@ -3490,12 +3490,13 @@ impl ConversationService {
                 id: conversation_id.to_owned(),
             })?;
 
-        let agent = match task_manager.get_task(conversation_id) {
-            Some(a) => a,
-            None => return Ok(Vec::new()),
-        };
-
-        Ok(agent.get_confirmations())
+        let mut cards = Vec::new();
+        task_manager.visit_approval_task(conversation_id, &mut |agent, _opening| {
+            if !matches!(agent, AgentInstance::Acp(a) if !a.relay_owned_by(user_id)) {
+                cards = agent.get_confirmations();
+            }
+        });
+        Ok(cards)
     }
 
     /// Confirm a pending tool call.
@@ -4462,6 +4463,15 @@ impl ConversationService {
             })?;
 
         let active_turn_id = self.runtime_state.active_turn_id_for(conversation_id);
+        if active_turn_id.is_none() && turn_id.is_empty() {
+            task_manager.visit_approval_task(conversation_id, &mut |task, _opening| {
+                if let AgentInstance::Acp(agent) = task
+                    && agent.relay_owned_by(user_id)
+                {
+                    agent.stop_bound_approvals();
+                }
+            });
+        }
         if active_turn_id.as_deref() != Some(turn_id) {
             info!(
                 conversation_id,
@@ -4485,6 +4495,13 @@ impl ConversationService {
             // Record the intent instead. The orchestrator applies it as soon as
             // the task appears, so a cancel issued during the build behaves like
             // one issued a second later.
+            task_manager.visit_approval_task(conversation_id, &mut |task, _opening| {
+                if let AgentInstance::Acp(agent) = task
+                    && agent.relay_owned_by(user_id)
+                {
+                    agent.stop_bound_approvals();
+                }
+            });
             self.runtime_state.defer_cancel(conversation_id, turn_id);
             info!(
                 conversation_id,

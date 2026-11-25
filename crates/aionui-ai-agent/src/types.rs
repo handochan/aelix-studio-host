@@ -42,6 +42,7 @@ pub struct PromptMediaCaps {
 /// Options for building (creating or resuming) an Agent task.
 #[derive(Debug, Clone)]
 pub struct BuildTaskOptions {
+    pub(crate) opening_approval_slot: Option<std::sync::Arc<crate::task_manager::OpeningApprovalSlot>>,
     pub context: AgentSessionContext,
     pub runtime_capabilities: RuntimeCapabilities,
 }
@@ -51,6 +52,7 @@ impl BuildTaskOptions {
         Self {
             context,
             runtime_capabilities: RuntimeCapabilities::default(),
+            opening_approval_slot: None,
         }
     }
 

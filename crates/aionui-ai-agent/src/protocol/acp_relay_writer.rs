@@ -30,6 +30,7 @@ pub(super) fn sink_with_reverse(
     reverse: mpsc::Receiver<ReverseRequest>,
 ) -> (impl Sink<String, Error = io::Error> + Send, tokio::task::JoinHandle<()>) {
     let (standard_tx, standard_rx) = mpsc::channel(8);
+    relay.approvals.attach_writer(standard_tx.downgrade());
     // The application reserves a pending SDK slot before this queue.
     let (relay_tx, relay_rx) = mpsc::unbounded_channel();
     let wire = relay.clone();
@@ -210,6 +211,9 @@ async fn write_standard(
     relay: &RelayConnection,
     frame: StandardFrame,
 ) -> io::Result<()> {
+    if let Some(delivery) = frame.manual {
+        return delivery.write(writer, &relay.approvals, &frame.line).await;
+    }
     let mut line = check_stdio_line(frame.line).map_err(io::Error::other)?;
     if let Some(id) = frame.prompt_id {
         writer.write_all(line.as_bytes()).await?;
@@ -398,7 +402,7 @@ mod tests {
         .unwrap();
         relay.negotiate(&response);
         let mut meta = None;
-        let attempt = relay.prepare_open(&mut meta);
+        let attempt = relay.prepare_open(&mut meta, None);
         relay.opened(SessionId::new("fixture"), attempt, meta.as_ref());
         relay
     }
@@ -694,7 +698,7 @@ mod tests {
                     Some(RelayError::AuthorizationRevoked)
                 }
                 "rebind" => {
-                    let attempt = relay.prepare_open(&mut meta);
+                    let attempt = relay.prepare_open(&mut meta, None);
                     relay.opened(SessionId::new("replacement"), attempt, meta.as_ref());
                     Some(RelayError::StaleBinding)
                 }

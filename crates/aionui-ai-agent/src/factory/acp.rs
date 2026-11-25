@@ -67,6 +67,7 @@ pub(super) async fn build(
     deps: Arc<AgentFactoryDeps>,
     build_context: AcpSessionBuildContext,
     ctx: FactoryContext,
+    opening: Option<Arc<crate::task_manager::OpeningApprovalSlot>>,
 ) -> Result<AgentInstance, AgentError> {
     let mut config = build_context.config;
 
@@ -301,6 +302,16 @@ pub(super) async fn build(
     )
     .await;
     params.studio_launch = studio_launch;
+    if build_context.team.is_none() && crate::protocol::acp_relay::is_builtin_aelix(&params.metadata, studio_launch) {
+        params.approval_context = deps.agent_registry.approval_key(&params.user_id).map(|key| {
+            crate::protocol::bound_approval::ApprovalContext::new(
+                key,
+                &params.user_id,
+                &params.conversation_id,
+                deps.broadcaster.clone(),
+            )
+        });
+    }
     params.team_permission_mode = build_context.team.as_ref().map(|team| {
         if team.runtime_seed.selected_permission_mode.as_deref() == Some("yolo") {
             "yolo"
@@ -319,6 +330,17 @@ pub(super) async fn build(
             .with_session_repository(deps.acp_agent_service.repo())
             .with_conversation_repository(deps.conversation_repo.clone()),
     );
+    let mut opening_registration = None;
+    if arc.has_bound_approvals()
+        && let Some(slot) = opening
+    {
+        slot.publish(&arc)?;
+        let registration = OpeningRegistration {
+            slot,
+            agent: Some(arc.clone()),
+        };
+        opening_registration = Some(registration);
+    }
     arc.start_permission_handler();
     arc.start_session_event_tracker(notification_rx);
     CatalogForwarder::spawn(
@@ -352,7 +374,30 @@ pub(super) async fn build(
         .attach(ctx.user_id, ctx.conversation_id, domain_rx)
         .await;
 
+    if let Some(registration) = &mut opening_registration {
+        registration.slot.check_current()?;
+        registration.agent.take();
+    }
     Ok(instance)
+}
+
+/// Own the provisional process across every await until the task is ready.
+struct OpeningRegistration {
+    slot: Arc<crate::task_manager::OpeningApprovalSlot>,
+    agent: Option<Arc<AcpAgentManager>>,
+}
+
+impl Drop for OpeningRegistration {
+    fn drop(&mut self) {
+        if let Some(agent) = self.agent.take()
+            && self.slot.unpublish(&agent)
+        {
+            agent.disable_bound_approvals();
+            // kill_and_wait starts teardown synchronously; the tracker can hold
+            // the last Arc while its child is exiting.
+            tokio::spawn(agent.kill_and_wait(None));
+        }
+    }
 }
 
 pub(super) async fn resolve_catalog_metadata(

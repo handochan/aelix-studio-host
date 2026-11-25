@@ -1,0 +1,512 @@
+//! One-shot Studio permission cards share a generation lock with the physical ACP reply.
+use std::collections::HashMap;
+use std::io;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::task::Poll;
+use std::time::Duration;
+
+use agent_client_protocol::schema::v1::{Meta, PermissionOptionKind, RequestId, RequestPermissionRequest, SessionId};
+use aionui_api_types::WebSocketMessage;
+use aionui_common::Confirmation;
+use aionui_realtime::EventBroadcaster;
+use ed25519_dalek::{Signer, SigningKey};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::AsyncWrite;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
+
+use super::acp_relay::{RelayError, RelayWriteAdmission, StandardFrame};
+use super::events::permission_request_to_event_data;
+
+pub(crate) const META: &str = "aelix/manualApproval";
+const PREFIX: &str = "studio-manual-";
+const TTL: Duration = Duration::from_secs(45);
+
+fn card_id(key: &SigningKey, nonce: uuid::Uuid) -> String {
+    // Keep Studio-issued UI identifiers disjoint from arbitrary agent-supplied
+    // call IDs, including after replacement with an unnegotiated task.
+    let signature = key.sign(format!("aelix/manualApproval/1 ui-card\0{nonce}").as_bytes());
+    format!("{PREFIX}{nonce}.{}", hex::encode(&signature.to_bytes()[..16]))
+}
+
+pub(crate) fn issued_by(key: &SigningKey, id: &str) -> bool {
+    let Some((uuid, tag)) = id.strip_prefix(PREFIX).and_then(|s| s.split_once('.')) else {
+        return false;
+    };
+    tag.len() == 32 && uuid.len() == 36 && uuid::Uuid::try_parse(uuid).is_ok_and(|u| card_id(key, u) == id)
+}
+
+#[derive(Clone)]
+pub(crate) struct ApprovalContext {
+    key: Arc<SigningKey>,
+    owner: String,
+    conversation: String,
+    bus: Arc<dyn EventBroadcaster>,
+}
+
+impl std::fmt::Debug for ApprovalContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApprovalContext").finish_non_exhaustive()
+    }
+}
+
+impl ApprovalContext {
+    pub(crate) fn new(key: Arc<SigningKey>, owner: &str, conversation: &str, bus: Arc<dyn EventBroadcaster>) -> Self {
+        Self {
+            key,
+            owner: owner.into(),
+            conversation: conversation.into(),
+            bus,
+        }
+    }
+
+    fn sign(&self, fields: &[&str]) -> String {
+        let mut bytes = b"aelix/manualApproval/1\0".to_vec();
+        for field in fields {
+            bytes.extend_from_slice(&(field.len() as u32).to_be_bytes());
+            bytes.extend_from_slice(field.as_bytes());
+        }
+        hex::encode(self.key.sign(&bytes).to_bytes())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CardMeta {
+    binding_id: String,
+    purpose: String,
+    nonce: String,
+    operation: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Withdrawal {
+    pub request_id: RequestId,
+}
+
+fn nonce(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub(crate) fn marked(request: &RequestPermissionRequest) -> bool {
+    request.meta.as_ref().is_some_and(|m| m.contains_key(META))
+}
+
+struct Card {
+    rpc_id: RequestId,
+    original_call: String,
+    tag: CardMeta,
+    confirmation: Confirmation,
+    expires: Instant,
+    receipt: Option<oneshot::Sender<()>>,
+    context: ApprovalContext,
+    timer: tokio::task::AbortHandle,
+    withdrawn: tokio_util::sync::CancellationToken,
+}
+
+impl Drop for Card {
+    fn drop(&mut self) {
+        self.timer.abort();
+        self.withdrawn.cancel();
+        self.context.bus.broadcast(WebSocketMessage::new(
+            "confirmation.remove",
+            json!({
+                "user_id":self.context.owner, "conversation_id":self.context.conversation, "id":self.confirmation.id
+            }),
+        ));
+    }
+}
+
+struct Operation {
+    token: String,
+    purpose: &'static str,
+    deadline: Instant,
+}
+
+struct Binding {
+    id: String,
+    sid: Option<SessionId>,
+    opening: bool,
+    cards: HashMap<String, Card>,
+    operations: HashMap<RequestId, Operation>,
+}
+
+#[derive(Default)]
+pub(crate) struct BoundApprovals {
+    context: Option<ApprovalContext>,
+    challenge: OnceLock<String>,
+    disabled: std::sync::atomic::AtomicBool,
+    binding: Mutex<Option<Binding>>,
+    writer: OnceLock<mpsc::WeakSender<StandardFrame>>,
+}
+
+impl BoundApprovals {
+    pub(crate) fn new(context: Option<ApprovalContext>) -> Self {
+        Self {
+            context,
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn offered(&self) -> bool {
+        self.context.is_some()
+    }
+
+    pub(super) fn attach_writer(&self, writer: mpsc::WeakSender<StandardFrame>) {
+        let _ = self.writer.set(writer);
+    }
+
+    pub(super) fn negotiate(&self, offer: Option<&Value>) {
+        if self.offered()
+            && let Some(value) = offer
+            && value["version"].as_u64() == Some(1)
+            && let Some(challenge) = value["challenge"].as_str().filter(|v| nonce(v))
+        {
+            let _ = self.challenge.set(challenge.to_owned());
+        }
+    }
+
+    pub(super) fn opening(&self, id: &str, sid: Option<&SessionId>, meta: &mut Meta) {
+        let (Some(ctx), Some(challenge)) = (&self.context, self.challenge.get()) else {
+            return;
+        };
+        let mut binding = self.binding.lock().unwrap();
+        if self.disabled.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let load = sid.map_or("", |sid| sid.0.as_ref());
+        let proof = ctx.sign(&["open", challenge, &ctx.conversation, id, load]);
+        meta.insert(META.into(), json!({"conversationId":ctx.conversation,"proof":proof}));
+        *binding = Some(Binding {
+            id: id.into(),
+            sid: sid.cloned(),
+            opening: true,
+            cards: HashMap::new(),
+            operations: HashMap::new(),
+        });
+    }
+
+    pub(super) fn opened(&self, id: &str, sid: &SessionId) {
+        let mut state = self.binding.lock().unwrap();
+        if let Some(b) = state.as_mut().filter(|b| b.id == id) {
+            b.cards.clear();
+            b.opening = false;
+            b.sid = Some(sid.clone());
+        }
+    }
+
+    pub(super) fn abandon_open(&self, id: &str) {
+        let mut state = self.binding.lock().unwrap();
+        if state.as_ref().is_some_and(|b| b.opening && b.id == id) {
+            *state = None;
+        }
+    }
+
+    pub(crate) fn disable(&self) {
+        let mut binding = self.binding.lock().unwrap();
+        self.disabled.store(true, std::sync::atomic::Ordering::Relaxed);
+        *binding = None;
+    }
+
+    pub(crate) fn retire(&self) {
+        *self.binding.lock().unwrap() = None;
+    }
+
+    pub(crate) fn negotiated(&self) -> bool {
+        self.challenge.get().is_some()
+    }
+
+    pub(crate) fn stop(&self) {
+        let mut state = self.binding.lock().unwrap();
+        if let Some(b) = state.as_mut() {
+            if b.opening {
+                *state = None
+            } else {
+                b.cards.clear();
+                b.operations.clear();
+            }
+        }
+    }
+
+    pub(super) fn begin_operation(&self, id: &RequestId, method: &str, params: &mut Value, deadline: Instant) {
+        let purpose = match method {
+            "_aelix/session/profiles/use" => "profile-reselection",
+            "_aelix/session/selections/set" => "project-file-create",
+            _ => return,
+        };
+        if let Some(b) = self.binding.lock().unwrap().as_mut().filter(|b| !b.opening) {
+            let token = uuid::Uuid::new_v4().to_string();
+            params["_meta"] = json!({(META):{"operation":token}});
+            b.operations.insert(
+                id.clone(),
+                Operation {
+                    token,
+                    purpose,
+                    deadline,
+                },
+            );
+        }
+    }
+
+    pub(super) fn end_operation(&self, id: &RequestId) {
+        if let Some(b) = self.binding.lock().unwrap().as_mut()
+            && let Some(operation) = b.operations.remove(id)
+        {
+            b.cards.retain(|_, c| c.tag.operation != operation.token);
+        }
+    }
+
+    pub(super) fn withdraw(&self, rpc_id: &RequestId) {
+        if let Some(b) = self.binding.lock().unwrap().as_mut() {
+            b.cards.retain(|_, c| &c.rpc_id != rpc_id);
+        }
+    }
+
+    pub(super) fn register(self: &Arc<Self>, rpc_id: RequestId, mut request: RequestPermissionRequest) {
+        let Some(ctx) = &self.context else { return };
+        let Some(tag) = request
+            .meta
+            .take()
+            .and_then(|mut m| m.remove(META))
+            .and_then(|v| serde_json::from_value::<CardMeta>(v).ok())
+        else {
+            return;
+        };
+        let mut state = self.binding.lock().unwrap();
+        let Some(b) = state
+            .as_mut()
+            .filter(|b| b.id == tag.binding_id && b.sid.as_ref() == Some(&request.session_id))
+        else {
+            return;
+        };
+        let mut expires = Instant::now() + TTL;
+        if b.opening {
+            if tag.purpose != "profile-reselection" || tag.operation != "load" {
+                return;
+            }
+        } else {
+            let Some(operation) = b
+                .operations
+                .values()
+                .find(|op| op.token == tag.operation && op.purpose == tag.purpose)
+            else {
+                return;
+            };
+            expires = expires.min(operation.deadline);
+            if expires <= Instant::now() {
+                return;
+            }
+        }
+        let original_call = request.tool_call.tool_call_id.to_string();
+        // A replacement withdraws the old card even if the new one is malformed.
+        b.cards
+            .retain(|_, card| card.rpc_id != rpc_id && card.original_call != original_call);
+        if !matches!(&rpc_id, RequestId::Str(s) if !s.is_empty() && s.len() <= 128)
+            || !matches!(tag.purpose.as_str(), "profile-reselection" | "project-file-create")
+            || !nonce(&tag.nonce)
+            || b.cards.len() >= 16
+            || request.options.len() != 2
+            || !request
+                .options
+                .iter()
+                .any(|o| o.kind == PermissionOptionKind::AllowOnce && o.option_id.to_string() == "allow-once")
+            || !request
+                .options
+                .iter()
+                .any(|o| o.kind == PermissionOptionKind::RejectOnce && o.option_id.to_string() == "reject-once")
+            || request
+                .tool_call
+                .fields
+                .raw_input
+                .as_ref()
+                .and_then(|v| v["description"].as_str())
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            return;
+        }
+        let id = card_id(&ctx.key, uuid::Uuid::new_v4());
+        request.tool_call.tool_call_id = id.clone().into();
+        let event = permission_request_to_event_data(&request);
+        let mut confirmation = event.as_confirmation().unwrap();
+        confirmation.questions = None;
+        let weak = Arc::downgrade(self);
+        let timer_id = id.clone();
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep_until(expires).await;
+            if let Some(router) = weak.upgrade() {
+                router.remove(&timer_id);
+            }
+        })
+        .abort_handle();
+        b.cards.insert(
+            id.clone(),
+            Card {
+                rpc_id,
+                original_call,
+                tag,
+                confirmation: confirmation.clone(),
+                timer,
+                withdrawn: Default::default(),
+                expires,
+                receipt: None,
+                context: ctx.clone(),
+            },
+        );
+        // A load can be waiting before any turn owns a stream receiver.
+        // Publish directly, under the same lock as confirmation.remove.
+        ctx.bus.broadcast(WebSocketMessage::new(
+            "message.stream",
+            json!({
+                "user_id":ctx.owner, "conversation_id":ctx.conversation, "msg_id":id,
+                "turn_id":"", "type":"permission", "data":confirmation, "hidden":false
+            }),
+        ));
+    }
+
+    fn remove(&self, id: &str) {
+        if let Some(b) = self.binding.lock().unwrap().as_mut() {
+            b.cards.remove(id);
+        }
+    }
+
+    pub(crate) fn confirmations(&self) -> Vec<Confirmation> {
+        self.binding
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|b| b.cards.values())
+            .filter(|c| c.expires > Instant::now() && c.receipt.is_none())
+            .map(|c| c.confirmation.clone())
+            .collect()
+    }
+
+    pub(crate) fn confirm(
+        &self,
+        id: &str,
+        option: &str,
+        mut admission: RelayWriteAdmission,
+    ) -> Result<oneshot::Receiver<()>, RelayError> {
+        if !matches!(option, "allow-once" | "reject-once") {
+            return Err(RelayError::MethodDenied);
+        }
+        let mut state = self.binding.lock().unwrap();
+        let b = state.as_mut().ok_or(RelayError::StaleBinding)?;
+        let card = b
+            .cards
+            .get_mut(id)
+            .filter(|c| c.receipt.is_none() && c.expires > Instant::now())
+            .ok_or(RelayError::StaleBinding)?;
+        let ctx = &card.context;
+        let proof = ctx.sign(&[
+            "answer",
+            self.challenge.get().unwrap(),
+            &ctx.conversation,
+            &b.id,
+            b.sid.as_ref().unwrap().0.as_ref(),
+            &card.tag.operation,
+            &card.tag.purpose,
+            &card.tag.nonce,
+            option,
+        ]);
+        let line = json!({"jsonrpc":"2.0","id":card.rpc_id,"result":{"outcome":{"outcome":"selected","optionId":option},
+            "_meta":{(META):{"proof":proof}}}})
+        .to_string() + "\n";
+        admission.deadline = admission.deadline.min(card.expires);
+        let (tx, rx) = oneshot::channel();
+        let writer = self
+            .writer
+            .get()
+            .and_then(|w| w.upgrade())
+            .ok_or(RelayError::Unavailable)?;
+        writer
+            .try_send(StandardFrame {
+                line,
+                prompt_id: None,
+                manual: Some(Delivery {
+                    id: id.into(),
+                    withdrawn: card.withdrawn.clone(),
+                    admission,
+                }),
+            })
+            .map_err(|_| RelayError::RateLimited)?;
+        card.receipt = Some(tx);
+        Ok(rx)
+    }
+}
+
+pub(super) struct Delivery {
+    withdrawn: tokio_util::sync::CancellationToken,
+    id: String,
+    admission: RelayWriteAdmission,
+}
+
+impl Delivery {
+    pub(super) async fn write(
+        self,
+        writer: &mut (impl AsyncWrite + Unpin),
+        router: &BoundApprovals,
+        line: &str,
+    ) -> io::Result<()> {
+        let mut sent = 0;
+        let deadline = self.admission.deadline;
+        loop {
+            let lock = tokio::select! {
+                biased;
+                _ = self.withdrawn.cancelled() => None,
+                _ = tokio::time::sleep_until(deadline) => None,
+                lock = self.admission.acquire() => lock.ok(),
+            };
+            let mut poll = None;
+            if let Some(_database_fence) = lock {
+                std::future::poll_fn(|cx| {
+                    self.admission.commit(&mut || {
+                        let mut state = router.binding.lock().unwrap();
+                        let Some(binding) = state.as_mut() else { return };
+                        let Some(card) = binding.cards.get_mut(&self.id) else {
+                            return;
+                        };
+                        if Instant::now() >= deadline || card.receipt.as_ref().is_none_or(|r| r.is_closed()) {
+                            return;
+                        }
+                        poll = Some(Pin::new(&mut *writer).poll_write(cx, &line.as_bytes()[sent..]));
+                        if let Some(Poll::Ready(Ok(n))) = poll
+                            && sent + n == line.len()
+                        {
+                            let _ = card.receipt.take().unwrap().send(());
+                            binding.cards.remove(&self.id);
+                        }
+                    });
+                    Poll::Ready(())
+                })
+                .await;
+            }
+            match poll {
+                None => {
+                    router.remove(&self.id);
+                    // An unterminated partial frame must never be completed by a later write.
+                    return if sent == 0 {
+                        Ok(())
+                    } else {
+                        Err(io::Error::other("ACP approval retired during write"))
+                    };
+                }
+                Some(Poll::Ready(Ok(0))) => return Err(io::ErrorKind::WriteZero.into()),
+                Some(Poll::Ready(result)) => {
+                    sent += result?;
+                    if sent == line.len() {
+                        return Ok(());
+                    }
+                }
+                Some(Poll::Pending) => {
+                    tokio::time::sleep_until(deadline.min(Instant::now() + Duration::from_millis(5))).await
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

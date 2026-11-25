@@ -196,11 +196,16 @@ impl AcpProtocol {
         terminal_cwd: Option<std::path::PathBuf>,
         init_budget: InitBudget,
         relay_candidate: bool,
+        approval_context: Option<super::bound_approval::ApprovalContext>,
         standalone: bool,
         private_peer_diagnostics: bool,
     ) -> Result<Self, AcpError> {
         let alive = Arc::new(AtomicBool::new(true));
-        let relay = Arc::new(RelayConnection::new(relay_candidate, standalone));
+        let mut relay = RelayConnection::new(relay_candidate, standalone);
+        if relay_candidate && standalone {
+            relay.approvals = Arc::new(super::bound_approval::BoundApprovals::new(approval_context));
+        }
+        let relay = Arc::new(relay);
         let private_peer_diagnostics = private_peer_diagnostics || relay.offer_host_bytes;
         let replay_suppression = Arc::new(AtomicBool::new(false));
         let transcript = Arc::new(TranscriptCapture::default());
@@ -327,7 +332,7 @@ impl AcpProtocol {
         &self,
         mut req: NewSessionRequest,
     ) -> Result<(NewSessionResponse, Option<serde_json::Value>), AcpError> {
-        let nonce = self.relay.prepare_open(&mut req.meta);
+        let nonce = self.relay.prepare_open(&mut req.meta, None);
         let (response, models) = self
             .send_request_capturing_legacy_models(req, AGENT_METHOD_NAMES.session_new, None)
             .await?;
@@ -348,7 +353,7 @@ impl AcpProtocol {
         mut req: LoadSessionRequest,
     ) -> Result<(LoadSessionResponse, Option<serde_json::Value>, Option<Snapshot>), AcpError> {
         let _guard = ReplaySuppressionGuard::new(&self.replay_suppression);
-        let nonce = self.relay.prepare_open(&mut req.meta);
+        let nonce = self.relay.prepare_open(&mut req.meta, Some(&req.session_id));
         let sid = req.session_id.clone();
         let replay = if self.supports_transcript() {
             self.transcript.begin_load(sid.clone())
@@ -392,7 +397,7 @@ impl AcpProtocol {
 
     /// Fork an existing ACP session into a new session.
     pub async fn fork_session(&self, mut req: ForkSessionRequest) -> Result<ForkSessionResponse, AcpError> {
-        let nonce = self.relay.prepare_open(&mut req.meta);
+        let nonce = self.relay.prepare_open(&mut req.meta, None);
         let response = self.send_request(req, AGENT_METHOD_NAMES.session_fork).await?;
         self.transcript.set_session(
             response.session_id.clone(),
@@ -607,7 +612,16 @@ impl AcpProtocol {
         self.relay.input_history()
     }
 
+    pub(crate) fn stop_bound_approvals(&self) {
+        self.relay.stop_approvals();
+    }
+
+    pub(crate) fn bound_approvals(&self) -> &Arc<super::bound_approval::BoundApprovals> {
+        &self.relay.approvals
+    }
+
     pub(crate) fn invalidate_relay(&self) {
+        self.relay.approvals.disable();
         self.relay.invalidate();
     }
 
@@ -629,6 +643,7 @@ impl AcpProtocol {
     }
 
     fn signal_shutdown(&self) {
+        self.relay.approvals.disable();
         if let Some(tx) = self.shutdown_tx.lock().unwrap().take() {
             let _ = tx.send(());
         }
@@ -876,6 +891,8 @@ async fn run_sdk_background(
     let dialect_event_tx = event_tx.clone();
     let incoming_alive = Arc::clone(&alive);
     let eof_alive = Arc::clone(&alive);
+    let eof_approvals = relay.approvals.clone();
+    let failed_approvals = relay.approvals.clone();
     let wire_in = relay.clone();
     let candidate = relay.candidate;
     let stdout = FramedRead::new(stdout, acp_relay::stdio_codec(candidate));
@@ -901,12 +918,14 @@ async fn run_sdk_background(
         .map_err(std::io::Error::other)
         .inspect(move |line| {
             if line.is_err() {
+                failed_approvals.disable();
                 incoming_alive.store(false, Ordering::Release);
             }
         })
         .chain(futures_util::stream::poll_fn(move |_| {
             // Mark EOF before the SDK fails pending replies. This also makes
             // subsequent pre-dispatch connectivity checks reject immediately.
+            eof_approvals.disable();
             eof_alive.store(false, Ordering::Release);
             std::task::Poll::Ready(None)
         }))
@@ -920,6 +939,10 @@ async fn run_sdk_background(
                     Ok(line) if transcript.observe(&line) => return None,
                     Ok(line) if wire.candidate => match wire.classify_incoming(line)? {
                         acp_relay::IncomingFrame::Sdk(line) => Ok(line),
+                        acp_relay::IncomingFrame::Permission(id, request) => {
+                            wire.approvals.register(id, *request);
+                            return None;
+                        }
                         acp_relay::IncomingFrame::Reverse(request) => {
                             if reverse.try_send(request).is_err() {
                                 return Some(Err(std::io::Error::other("ACP reverse request queue full")));
@@ -1099,6 +1122,9 @@ async fn run_sdk_background(
                         acp_relay::META_KEY.into(),
                         serde_json::json!({ "version": 1, "notifications": false }),
                     );
+                    if handshake_relay.approvals.offered() {
+                        meta.insert(super::bound_approval::META.into(), serde_json::json!({"version":1}));
+                    }
                     if handshake_relay.offer_host_bytes {
                         meta.insert(super::byte_grants::META_KEY.into(), serde_json::json!({ "version": 1 }));
                     }

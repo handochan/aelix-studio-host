@@ -42,6 +42,12 @@ pub trait IWorkerTaskManager: Send + Sync {
         }
     }
 
+    /// Visit the current registration, including a builtin ACP manager waiting
+    /// for a manual card during factory warmup. Only approval APIs use this.
+    fn visit_approval_task(&self, conversation_id: &str, visit: &mut dyn FnMut(&AgentInstance, bool)) {
+        self.visit_task(conversation_id, &mut |a| visit(a, false));
+    }
+
     /// Get an existing task or build a new one if none exists.
     ///
     /// Concurrent callers with the same `conversation_id` block on a shared
@@ -97,11 +103,69 @@ struct ManagedAgentTask {
 /// initialises by running the factory, and that every subsequent caller
 /// awaits. Failed initialisations leave the cell empty so the next caller
 /// may retry; the slot itself is only removed on `kill` / `clear`.
-type TaskSlot = Arc<OnceCell<ManagedAgentTask>>;
+#[derive(Default)]
+struct TaskSlot {
+    ready: OnceCell<ManagedAgentTask>,
+    opening: Arc<OpeningApprovalSlot>,
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct OpeningApprovalSlot(std::sync::Mutex<OpeningApprovalState>);
+
+#[derive(Default, Debug)]
+struct OpeningApprovalState {
+    retired: bool,
+    agent: std::sync::Weak<crate::manager::acp::AcpAgentManager>,
+}
+
+impl OpeningApprovalSlot {
+    pub(crate) fn publish(&self, agent: &Arc<crate::manager::acp::AcpAgentManager>) -> Result<(), AgentError> {
+        let mut state = self.0.lock().unwrap();
+        if state.retired {
+            drop(state);
+            tokio::spawn(agent.kill_and_wait(None));
+            return Err(AgentError::conflict("ACP task retired during warmup"));
+        }
+        state.agent = Arc::downgrade(agent);
+        Ok(())
+    }
+
+    pub(crate) fn unpublish(&self, agent: &Arc<crate::manager::acp::AcpAgentManager>) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if state.agent.ptr_eq(&Arc::downgrade(agent)) {
+            state.agent = Default::default();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn check_current(&self) -> Result<(), AgentError> {
+        if self.0.lock().unwrap().retired {
+            Err(AgentError::conflict("ACP task retired during warmup"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl TaskSlot {
+    fn retire(&self) -> Option<AgentInstance> {
+        let mut state = self.opening.0.lock().unwrap();
+        state.retired = true;
+        let opening = std::mem::take(&mut state.agent).upgrade();
+        if let Some(agent) = &opening {
+            agent.disable_bound_approvals();
+        }
+        self.ready
+            .get()
+            .map(|task| task.agent.clone())
+            .or_else(|| opening.map(AgentInstance::Acp))
+    }
+}
 
 /// Default implementation of [`IWorkerTaskManager`] using a concurrent hash map.
 pub struct WorkerTaskManagerImpl {
-    tasks: DashMap<String, TaskSlot>,
+    tasks: DashMap<String, Arc<TaskSlot>>,
     factory: AgentFactory,
     active_leases: Arc<ActiveLeaseRegistry>,
     runtime_token_service: Option<Arc<RuntimeTokenService>>,
@@ -130,11 +194,13 @@ impl WorkerTaskManagerImpl {
     fn initialised_instance(&self, conversation_id: &str) -> Option<AgentInstance> {
         self.tasks
             .get(conversation_id)
-            .and_then(|slot| slot.get().map(|managed| managed.agent.clone()))
+            .and_then(|slot| slot.ready.get().map(|managed| managed.agent.clone()))
     }
 
     fn initialised_managed_task(&self, conversation_id: &str) -> Option<ManagedAgentTask> {
-        self.tasks.get(conversation_id).and_then(|slot| slot.get().cloned())
+        self.tasks
+            .get(conversation_id)
+            .and_then(|slot| slot.ready.get().cloned())
     }
 
     fn invalidate_runtime_tokens(&self, conversation_id: &str) {
@@ -177,9 +243,19 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
 
     fn visit_task(&self, conversation_id: &str, visit: &mut dyn FnMut(&AgentInstance)) {
         if let Some(slot) = self.tasks.get(conversation_id)
-            && let Some(task) = slot.get()
+            && let Some(task) = slot.ready.get()
         {
             visit(&task.agent);
+        }
+    }
+
+    fn visit_approval_task(&self, conversation_id: &str, visit: &mut dyn FnMut(&AgentInstance, bool)) {
+        if let Some(slot) = self.tasks.get(conversation_id) {
+            if let Some(managed) = slot.ready.get() {
+                visit(&managed.agent, false);
+            } else if let Some(agent) = slot.opening.0.lock().unwrap().agent.upgrade() {
+                visit(&AgentInstance::Acp(agent), true);
+            }
         }
     }
 
@@ -203,11 +279,7 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
         // synchronous and side-effect-free — only an empty OnceCell is
         // allocated on the miss path, so concurrent callers for the same id
         // all end up holding the same `Arc<OnceCell>`.
-        let slot: TaskSlot = self
-            .tasks
-            .entry(conversation_id.to_owned())
-            .or_insert_with(|| Arc::new(OnceCell::new()))
-            .clone();
+        let slot = self.tasks.entry(conversation_id.to_owned()).or_default().clone();
 
         // `OnceCell::get_or_try_init` serialises concurrent initialisers:
         // the first caller to reach it runs the factory, every other caller
@@ -215,7 +287,9 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
         // failure the cell stays empty so a later caller can retry.
         let factory = self.factory.clone();
         let runtime_capabilities = options.runtime_capabilities.clone();
+        options.opening_approval_slot = Some(slot.opening.clone());
         let managed = slot
+            .ready
             .get_or_try_init(|| async move {
                 let agent = factory(options).await?;
                 Ok::<ManagedAgentTask, AgentError>(ManagedAgentTask {
@@ -229,8 +303,9 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
 
     fn kill(&self, conversation_id: &str, reason: Option<AgentKillReason>) -> Result<(), AgentError> {
         if let Some((id, slot)) = self.tasks.remove(conversation_id) {
+            let agent = slot.retire();
             self.invalidate_runtime_tokens(&id);
-            let agent_type = slot.get().map(|managed| managed.agent.agent_type());
+            let agent_type = agent.as_ref().map(AgentInstance::agent_type);
             if matches!(reason, Some(AgentKillReason::IdleTimeout)) {
                 info!(
                     conversation_id = %id,
@@ -241,8 +316,8 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
             } else {
                 info!(conversation_id = %id, ?reason, "Killing agent task");
             }
-            if let Some(managed) = slot.get() {
-                managed.agent.kill(reason)?;
+            if let Some(agent) = agent {
+                agent.kill(reason)?;
             }
         }
         Ok(())
@@ -254,8 +329,9 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
         reason: Option<AgentKillReason>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
         if let Some((id, slot)) = self.tasks.remove(conversation_id) {
+            let agent = slot.retire();
             self.invalidate_runtime_tokens(&id);
-            let agent_type = slot.get().map(|managed| managed.agent.agent_type());
+            let agent_type = agent.as_ref().map(AgentInstance::agent_type);
             if matches!(reason, Some(AgentKillReason::IdleTimeout)) {
                 info!(
                     conversation_id = %id,
@@ -266,11 +342,12 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
             } else {
                 info!(conversation_id = %id, ?reason, "Killing agent task (awaitable)");
             }
-            if let Some(managed) = slot.get() {
-                return managed.agent.kill_and_wait(reason);
+            if let Some(agent) = agent {
+                return agent.kill_and_wait(reason);
             }
             return Box::pin(async move {
                 match slot
+                    .ready
                     .get_or_try_init(|| async { Err(AgentError::internal("task slot removed before initialization")) })
                     .await
                 {
@@ -294,10 +371,11 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
         let mut waits = Vec::new();
         for key in keys {
             if let Some((id, slot)) = self.tasks.remove(&key) {
+                let agent = slot.retire();
                 self.invalidate_runtime_tokens(&id);
                 info!(conversation_id = %id, "Clearing agent task");
-                if let Some(managed) = slot.get() {
-                    waits.push(managed.agent.kill_and_wait(None));
+                if let Some(agent) = agent {
+                    waits.push(agent.kill_and_wait(None));
                 }
             }
         }
@@ -305,13 +383,16 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
     }
 
     fn active_count(&self) -> usize {
-        self.tasks.iter().filter(|entry| entry.value().get().is_some()).count()
+        self.tasks
+            .iter()
+            .filter(|entry| entry.value().ready.get().is_some())
+            .count()
     }
 
     fn active_conversation_ids(&self) -> Vec<String> {
         self.tasks
             .iter()
-            .filter_map(|entry| entry.value().get().map(|_| entry.key().clone()))
+            .filter_map(|entry| entry.value().ready.get().map(|_| entry.key().clone()))
             .collect()
     }
 
@@ -320,7 +401,7 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
         self.tasks
             .iter()
             .filter_map(|entry| {
-                let agent = &entry.value().get()?.agent;
+                let agent = &entry.value().ready.get()?.agent;
                 let agent_type = agent.agent_type();
                 let status = agent.status();
                 let last_activity_at = agent.last_activity_at();
@@ -923,7 +1004,13 @@ mod tests {
         let insert = |id: &str, instance: AgentInstance| {
             let cell: OnceCell<ManagedAgentTask> = OnceCell::new();
             cell.set(managed_instance(instance)).ok();
-            mgr.tasks.insert(id.into(), Arc::new(cell));
+            mgr.tasks.insert(
+                id.into(),
+                Arc::new(TaskSlot {
+                    ready: cell,
+                    ..Default::default()
+                }),
+            );
         };
 
         // ACP + Finished + old activity → should be collected
@@ -985,7 +1072,13 @@ mod tests {
             MockAgent::new("conv-active", Some(ConversationStatus::Finished)).with_last_activity(now_ms() - 600_000),
         )))
         .ok();
-        mgr.tasks.insert("conv-active".into(), Arc::new(cell));
+        mgr.tasks.insert(
+            "conv-active".into(),
+            Arc::new(TaskSlot {
+                ready: cell,
+                ..Default::default()
+            }),
+        );
 
         let captured = capture_logs(tracing::Level::DEBUG, || {
             let idle = mgr.collect_idle(300_000);
@@ -1013,7 +1106,13 @@ mod tests {
                 .with_live_background_tasks(1),
         )))
         .ok();
-        mgr.tasks.insert("conv-bg".into(), Arc::new(cell));
+        mgr.tasks.insert(
+            "conv-bg".into(),
+            Arc::new(TaskSlot {
+                ready: cell,
+                ..Default::default()
+            }),
+        );
 
         let captured = capture_logs(tracing::Level::INFO, || {
             let idle = mgr.collect_idle(300_000);
@@ -1035,8 +1134,8 @@ mod tests {
         let now = now_ms();
         let agent =
             Arc::new(MockAgent::new("conv_idle", Some(ConversationStatus::Finished)).with_last_activity(now - 10_000));
-        let slot = Arc::new(OnceCell::new());
-        assert!(slot.set(managed_instance(AgentInstance::Mock(agent))).is_ok());
+        let slot = Arc::new(TaskSlot::default());
+        assert!(slot.ready.set(managed_instance(AgentInstance::Mock(agent))).is_ok());
         manager.tasks.insert("conv_idle".to_owned(), slot);
 
         let captured = capture_logs(tracing::Level::INFO, || {
@@ -1060,8 +1159,8 @@ mod tests {
             async { Err(AgentError::bad_gateway("not used")) }.boxed()
         }));
         let agent = Arc::new(MockAgent::new("conv_idle", Some(ConversationStatus::Finished)));
-        let slot = Arc::new(OnceCell::new());
-        assert!(slot.set(managed_instance(AgentInstance::Mock(agent))).is_ok());
+        let slot = Arc::new(TaskSlot::default());
+        assert!(slot.ready.set(managed_instance(AgentInstance::Mock(agent))).is_ok());
         manager.tasks.insert("conv_idle".to_owned(), slot);
 
         let captured = capture_logs(tracing::Level::INFO, || {

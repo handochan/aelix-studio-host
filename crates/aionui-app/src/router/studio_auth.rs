@@ -30,6 +30,15 @@ pub struct StudioAuth {
 }
 
 impl StudioAuth {
+    pub(crate) fn manual_approval_seed(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::new()
+            .chain_update(b"aelix/manualApproval/1 signing key\0")
+            .chain_update(self.secret)
+            .finalize()
+            .into()
+    }
+
     pub(crate) fn operator_id(&self) -> &'static str {
         OPERATOR
     }
@@ -49,9 +58,12 @@ impl StudioAuth {
             jwt: services.jwt_service.clone(),
             users: services.user_repo.clone(),
             runtime_tokens: services.runtime_token_service.clone(),
+            registry: services.agent_registry.clone(),
             cookies: services.cookie_config.clone(),
         };
-        router.layer(middleware::from_fn_with_state(Arc::new(state), admit))
+        router
+            .layer(axum::Extension(services.agent_registry.clone()))
+            .layer(middleware::from_fn_with_state(Arc::new(state), admit))
     }
 
     fn trusted(&self, headers: &HeaderMap) -> bool {
@@ -81,6 +93,7 @@ impl StudioAuth {
 
 struct AdmissionState {
     auth: StudioAuth,
+    registry: Arc<aionui_ai_agent::AgentRegistry>,
     jwt: Arc<JwtService>,
     users: Arc<dyn IUserRepository>,
     runtime_tokens: Arc<RuntimeTokenService>,
@@ -102,13 +115,24 @@ async fn admit(
     }
 
     let path = request.uri().path();
-    let acp_relay = path
+    let manual_reply = path
         .strip_prefix("/api/conversations/")
-        .and_then(|path| {
-            path.strip_suffix("/acp-extensions")
-                .or_else(|| path.strip_suffix("/byte-grants"))
-        })
-        .is_some_and(|id| !id.is_empty() && !id.contains('/'));
+        .and_then(|tail| tail.split_once("/confirmations/"))
+        .is_some_and(|(id, tail)| {
+            !id.is_empty()
+                && !id.contains('/')
+                && tail
+                    .strip_suffix("/confirm")
+                    .is_some_and(|id| state.registry.issued_bound_approval_id(id))
+        });
+    let acp_relay = manual_reply
+        || path
+            .strip_prefix("/api/conversations/")
+            .and_then(|path| {
+                path.strip_suffix("/acp-extensions")
+                    .or_else(|| path.strip_suffix("/byte-grants"))
+            })
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'));
     if acp_relay
         && (request.headers().contains_key(RUNTIME_TOKEN_HEADER)
             || request.headers().contains_key(RUNTIME_USER_ID_HEADER)
@@ -329,4 +353,19 @@ fn forbidden() -> ApiError {
 
 fn unavailable() -> ApiError {
     ApiError::Internal("Authentication service unavailable".into())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn protected_launch_derives_the_supervisor_interoperability_seed() {
+        let auth = super::StudioAuth::new(1, [b'0'; 64]);
+        assert_eq!(
+            auth.manual_approval_seed(),
+            [
+                11, 153, 169, 113, 242, 80, 202, 177, 172, 239, 50, 186, 63, 98, 214, 89, 54, 73, 219, 20, 38, 198, 95,
+                30, 77, 148, 229, 91, 201, 228, 96, 167
+            ]
+        );
+    }
 }

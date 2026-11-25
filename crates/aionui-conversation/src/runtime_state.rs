@@ -210,14 +210,17 @@ impl ConversationRuntimeStateService {
 
     /// Serialize the SDK handoff with delete, restart and shutdown admission.
     pub(crate) fn with_relay_admission<T>(&self, id: &str, dispatch: impl FnOnce() -> T) -> Option<T> {
+        self.with_approval_admission(id, |restarting| (!restarting).then(dispatch))
+            .flatten()
+    }
+
+    /// A restarting runtime may confirm only the replacement slot's opening load.
+    pub(crate) fn with_approval_admission<T>(&self, id: &str, dispatch: impl FnOnce(bool) -> T) -> Option<T> {
         let state = self.state.lock().ok()?;
-        if state.shutting_down
-            || state.deleting_conversations.contains(id)
-            || state.restarting_conversations.contains(id)
-        {
+        if state.shutting_down || state.deleting_conversations.contains(id) {
             return None;
         }
-        Some(dispatch())
+        Some(dispatch(state.restarting_conversations.contains(id)))
     }
 
     pub fn mark_deleting(&self, conversation_id: &str) -> bool {

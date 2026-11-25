@@ -1180,3 +1180,6 @@ mod byte_grants;
 
 #[path = "attachment_provenance.rs"]
 mod attachment_provenance;
+
+#[path = "bound_approval.rs"]
+mod bound_approval;

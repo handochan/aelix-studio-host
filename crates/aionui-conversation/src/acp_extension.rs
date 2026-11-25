@@ -151,6 +151,7 @@ impl ConversationService {
         agent: &Arc<AcpAgentManager>,
         browser_session: Option<(&aionui_common::WsSessionGuard, i64)>,
         deadline: Instant,
+        manual: bool,
     ) -> RelayWriteAdmission {
         let session_generation = browser_session.map(|(_, generation)| generation);
         let browser = browser_session.map(|(guard, _)| guard.clone());
@@ -166,8 +167,11 @@ impl ConversationService {
             let (Some(agent), Some(manager)) = (agent.upgrade(), manager.upgrade()) else {
                 return;
             };
-            runtime.with_relay_admission(&conversation, || {
-                manager.visit_task(&conversation, &mut |current| {
+            runtime.with_approval_admission(&conversation, |restarting| {
+                manager.visit_approval_task(&conversation, &mut |current, opening| {
+                    if (opening && !manual) || (restarting && !opening) {
+                        return;
+                    }
                     if let AgentInstance::Acp(current) = current
                         && Arc::ptr_eq(current, &agent)
                         && current.relay_owned_by(&owner)
@@ -190,6 +194,46 @@ impl ConversationService {
                     .await
             }
         })
+    }
+
+    pub(crate) async fn confirm_bound_approval(
+        &self,
+        access: &crate::AcpExtensionAdmission,
+        conversation: &str,
+        id: &str,
+        request: aionui_api_types::ConfirmRequest,
+    ) -> Result<(), ExtensionError> {
+        self.charge_acp_extension(&access.owner)?;
+        self.ensure_owned_conversation(&access.owner, conversation)
+            .await
+            .map_err(ExtensionError::Conversation)?;
+        let deadline = Instant::now() + std::time::Duration::from_secs(45);
+        let mut receipt = Err(RelayError::StaleBinding);
+        self.task_manager()
+            .visit_approval_task(conversation, &mut |instance, _opening| {
+                let AgentInstance::Acp(agent) = instance else { return };
+                if !agent.relay_owned_by(&access.owner) {
+                    return;
+                }
+                let admission = self.relay_write_admission(
+                    &access.owner,
+                    conversation,
+                    agent,
+                    access
+                        .browser_session
+                        .as_ref()
+                        .map(|(guard, generation)| (guard, *generation)),
+                    deadline,
+                    true,
+                );
+                receipt = agent.confirm_bound_approval(id, &request.data, request.always_allow, admission);
+            });
+        let receipt = receipt?;
+        tokio::time::timeout_at(deadline, receipt)
+            .await
+            .map_err(|_| RelayError::StaleBinding)?
+            .map_err(|_| RelayError::StaleBinding)?;
+        Ok(())
     }
 
     pub(crate) fn charge_acp_extension(&self, owner: &str) -> Result<(), ExtensionError> {
@@ -253,6 +297,7 @@ impl ConversationService {
                         agent,
                         browser_session,
                         Instant::now() + DEADLINE,
+                        false,
                     );
                     let files = request.refs.clone();
                     let source_owner = owner.to_owned();
@@ -320,7 +365,8 @@ impl ConversationService {
                         return Err(RelayError::MethodDenied.into());
                     }
                     let reservation = self.acp_extension_limits.reserve(owner, &request.binding_id)?;
-                    let admission = self.relay_write_admission(owner, conversation, agent, browser_session, deadline);
+                    let admission =
+                        self.relay_write_admission(owner, conversation, agent, browser_session, deadline, false);
                     let call = agent.relay_dispatch(request, admission)?;
                     Ok((call, reservation))
                 })

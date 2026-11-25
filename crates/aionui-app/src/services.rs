@@ -163,20 +163,14 @@ impl AppServices {
         launch: Option<&str>,
     ) -> anyhow::Result<Self> {
         let backend_binary_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("aelix-studio-host"));
-        Self::assemble(
-            database,
-            config,
-            backend_binary_path,
-            Some((auth.operator_id(), launch)),
-        )
-        .await
+        Self::assemble(database, config, backend_binary_path, Some((auth, launch))).await
     }
 
     async fn assemble(
         database: Database,
         config: &AppConfig,
         backend_binary_path: PathBuf,
-        studio: Option<(&str, Option<&str>)>,
+        studio: Option<(&crate::StudioAuth, Option<&str>)>,
     ) -> anyhow::Result<Self> {
         // `dunce`, not `std::fs`: this path is embedded into agent-facing config
         // files (e.g. antigravity's `.agents/hooks.json` command line, executed
@@ -285,7 +279,12 @@ impl AppServices {
         let agent_metadata_repo: Arc<dyn IAgentMetadataRepository> =
             Arc::new(SqliteAgentMetadataRepository::new(database.pool().clone()));
         let agent_registry = match studio {
-            Some((operator, launch)) => AgentRegistry::new_for_studio(agent_metadata_repo, operator.to_owned(), launch),
+            Some((auth, launch)) => {
+                let registry =
+                    AgentRegistry::new_for_studio(agent_metadata_repo, auth.operator_id().to_owned(), launch);
+                registry.enable_bound_approvals(auth.manual_approval_seed());
+                registry
+            }
             None => AgentRegistry::new(agent_metadata_repo),
         };
         agent_registry

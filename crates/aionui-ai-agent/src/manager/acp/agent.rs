@@ -284,6 +284,7 @@ async fn spawn_and_connect_acp_once(
         Some(std::path::PathBuf::from(&params.workspace.path)),
         crate::protocol::acp_init_budget::init_budget(&params.command_spec),
         relay_candidate,
+        params.approval_context.clone(),
         params.team_permission_mode.is_none(),
         studio_launch,
     );
@@ -1702,6 +1703,7 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
 
     #[tracing::instrument(skip_all, fields(conversation_id = %self.params.conversation_id))]
     async fn cancel(&self) -> Result<(), AgentError> {
+        self.stop_bound_approvals();
         info!("Cancelling ACP session");
         let session_id = self.session.read().await.session_id().map(ToOwned::to_owned);
         if let Some(sid) = &session_id {
@@ -1835,7 +1837,33 @@ impl AcpAgentManager {
     /// Pending ACP permission prompts recoverable through the conversation
     /// confirmation API.
     pub fn get_confirmations(&self) -> Vec<aionui_common::Confirmation> {
-        self.permission_router.get_confirmations()
+        let mut cards = self.permission_router.get_confirmations();
+        cards.extend(self.protocol.bound_approvals().confirmations());
+        cards
+    }
+
+    pub(crate) fn disable_bound_approvals(&self) {
+        self.protocol.bound_approvals().disable();
+    }
+
+    pub fn has_bound_approvals(&self) -> bool {
+        self.protocol.bound_approvals().negotiated()
+    }
+    pub fn stop_bound_approvals(&self) {
+        self.protocol.stop_bound_approvals();
+    }
+
+    pub fn confirm_bound_approval(
+        &self,
+        call_id: &str,
+        data: &Value,
+        always_allow: bool,
+        admission: crate::protocol::acp_relay::RelayWriteAdmission,
+    ) -> Result<tokio::sync::oneshot::Receiver<()>, crate::protocol::acp_relay::RelayError> {
+        let option = confirm_option_id(data)
+            .filter(|_| !always_allow)
+            .ok_or(crate::protocol::acp_relay::RelayError::MethodDenied)?;
+        self.protocol.bound_approvals().confirm(call_id, &option, admission)
     }
 
     /// Submit a permission response for a pending tool call. ACP confirms

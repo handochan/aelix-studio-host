@@ -117,6 +117,7 @@ pub struct AgentRegistry {
 
 struct StudioAelixState {
     operator: String,
+    approval_key: std::sync::OnceLock<Arc<ed25519_dalek::SigningKey>>,
     launch: Option<crate::studio_aelix::StudioAelixLaunch>,
     health: std::sync::Mutex<Option<StudioAelixHealth>>,
 }
@@ -149,6 +150,7 @@ impl AgentRegistry {
             ProbePolicy::default(),
             Some(StudioAelixState {
                 operator,
+                approval_key: Default::default(),
                 launch: descriptor.and_then(crate::studio_aelix::StudioAelixLaunch::parse_and_report),
                 health: std::sync::Mutex::new(None),
             }),
@@ -184,6 +186,26 @@ impl AgentRegistry {
             return Err(AgentError::forbidden("Builtin Aelix requires the Studio operator"));
         }
         Ok(())
+    }
+
+    /// The protected listener supplies a domain-separated seed derived from its launch credential.
+    pub fn enable_bound_approvals(&self, seed: [u8; 32]) {
+        if let Some(studio) = &self.studio_aelix {
+            studio
+                .approval_key
+                .get_or_init(|| Arc::new(ed25519_dalek::SigningKey::from_bytes(&seed)));
+        }
+    }
+
+    pub fn issued_bound_approval_id(&self, id: &str) -> bool {
+        self.studio_aelix
+            .as_ref()
+            .and_then(|studio| studio.approval_key.get())
+            .is_some_and(|key| crate::protocol::bound_approval::issued_by(key, id))
+    }
+
+    pub(crate) fn approval_key(&self, owner: &str) -> Option<Arc<ed25519_dalek::SigningKey>> {
+        self.studio_state_for(owner)?.approval_key.get().cloned()
     }
 
     pub(crate) fn studio_aelix_launch(&self, user_id: &str) -> Option<&crate::studio_aelix::StudioAelixLaunch> {
