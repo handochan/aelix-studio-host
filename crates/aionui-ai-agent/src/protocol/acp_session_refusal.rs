@@ -104,18 +104,12 @@ fn project(refusal: Refusal, on_wire: bool) -> Option<Value> {
         Refusal::RuntimeControlRequired { required } => *required == 1,
         Refusal::ManagedExtensionConflict {} => true,
         Refusal::ManagedExtensionNotApplied { extension_id, reason } => {
-            // verify_start uses the same closed reasons for startup and management.
-            matches!(
-                reason.as_str(),
-                "unexpectedly_loaded"
-                    | "load_failed"
-                    | "not_registered"
-                    | "activation_unverified"
-                    | "activation_failed"
-            ) && match extension_id {
-                Some(id) => valid_extension_id(id),
-                None => !on_wire,
-            }
+            // runtime/managed_extensions.py: verify_start without require_complete.
+            reason == "unexpectedly_loaded"
+                && match extension_id {
+                    Some(id) => valid_extension_id(id),
+                    None => !on_wire,
+                }
         }
     };
     valid.then(|| serde_json::to_value(refusal).ok()).flatten()
@@ -248,6 +242,23 @@ mod tests {
             let data = original(name);
             assert_eq!(from_wire(&data.to_string()), None, "{name:?}");
             assert_eq!(from_public_value(&data), None, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn ordinary_startup_accepts_only_unexpectedly_loaded_for_managed_extensions() {
+        for reason in [
+            "unexpectedly_loaded",
+            "load_failed",
+            "not_registered",
+            "activation_unverified",
+            "activation_failed",
+        ] {
+            let wire = json!({"kind":"managed_extension_not_applied","extensionId":"example:tool","reason":reason});
+            let public = json!({"kind":"managed_extension_not_applied","reason":reason});
+            let expected = (reason == "unexpectedly_loaded").then(|| public.clone());
+            assert_eq!(from_wire(&wire.to_string()), expected, "{reason}");
+            assert_eq!(from_public_value(&public), expected, "{reason}");
         }
     }
 }

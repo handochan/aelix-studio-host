@@ -58,7 +58,7 @@ Session open reaches the same startup checks through `session/load` and
 | `restrictions_unenforceable` | `methods`, array of unique strings from `agents/use`, `tools/set_active`, `permissions/set` | Filtered the array and could keep a partial or empty list | `{"kind":"restrictions_unenforceable","methods":["agents/use","tools/set_active"]}` |
 | `runtime_control_required` | `required`, integer `1` | Kind only | `{"kind":"runtime_control_required","required":1}` |
 | `managed_extension_conflict` | No other fields | Omitted | `{"kind":"managed_extension_conflict"}` |
-| `managed_extension_not_applied` | `extensionId`, 1–256 ASCII characters matching `[A-Za-z0-9][A-Za-z0-9_.:-]*`, and `reason`, a closed enum | Omitted | `{"kind":"managed_extension_not_applied","reason":"unexpectedly_loaded"}` |
+| `managed_extension_not_applied` | `extensionId`, 1–256 ASCII characters matching `[A-Za-z0-9][A-Za-z0-9_.:-]*`, and `reason:"unexpectedly_loaded"` | Omitted | `{"kind":"managed_extension_not_applied","reason":"unexpectedly_loaded"}` |
 | No kind | No data for generic startup refusals, including a missing MCP capability or an unconfirmed selector restore | Omitted | Omit `data` |
 
 The seven reselection reasons are `declined`, `cancelled`, `unanswered`,
@@ -71,9 +71,8 @@ and rejection of reserved names, path delimiters, non-displayable characters
 and credential markers. `profile_unavailable.profile` uses pinned native
 profile discovery's grammar, 1–64 ASCII characters matching
 `[a-z0-9]+(-[a-z0-9]+)*`. The host requires
-one to three distinct restriction methods. The managed extension reasons are
-`unexpectedly_loaded`, `load_failed`, `not_registered`, `activation_unverified`
-and `activation_failed`. Standard new/load only reaches `unexpectedly_loaded`.
+one to three distinct restriction methods. Standard new/load only reaches
+`unexpectedly_loaded` for this managed extension refusal.
 The host omits `extensionId` and all peer messages.
 [Reselection error construction](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/runtime/profile_reselection.py#L94-L117) ·
 [Restore reasons](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/runtime/studio_resources.py#L673-L706) ·
