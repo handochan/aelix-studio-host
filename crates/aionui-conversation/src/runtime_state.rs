@@ -22,6 +22,7 @@ pub struct ConversationRuntimeStateService {
 #[derive(Debug, Default)]
 struct ConversationRuntimeState {
     active_turns: HashMap<String, String>,
+    idle_openings: HashMap<String, Vec<Arc<AtomicBool>>>,
     ordered_message_times: HashMap<String, i64>,
     deleting_conversations: HashSet<String>,
     cancelling_conversations: HashSet<String>,
@@ -56,6 +57,59 @@ pub struct TurnClaim {
     state: Weak<ConversationRuntimeStateService>,
     released: bool,
     transcript_input: Option<aionui_db::AcpTranscriptInputGuard>,
+}
+
+/// One admitted ensure, warmup or replacement. The registration spans the
+/// interval when no task slot exists. Its owner removes only this generation.
+pub(crate) struct IdleOpening {
+    conversation: String,
+    state: Arc<ConversationRuntimeStateService>,
+    stopped: Arc<AtomicBool>,
+    restart: bool,
+}
+
+impl IdleOpening {
+    pub(crate) fn stop_flag(&self) -> Arc<AtomicBool> {
+        self.stopped.clone()
+    }
+
+    pub(crate) fn check(&self) -> Result<(), ConversationError> {
+        if self.stopped.load(Ordering::Acquire) {
+            Err(ConversationError::Busy {
+                reason: "Runtime opening was stopped".into(),
+            })
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for IdleOpening {
+    fn drop(&mut self) {
+        let mut state = self.state.state.lock().unwrap();
+        if let Some(openings) = state.idle_openings.get_mut(&self.conversation)
+            && let Some(index) = openings.iter().position(|g| Arc::ptr_eq(g, &self.stopped))
+        {
+            openings.swap_remove(index);
+            if openings.is_empty() {
+                state.idle_openings.remove(&self.conversation);
+            }
+            if self.restart {
+                state.restarting_conversations.remove(&self.conversation);
+                self.state.release_notify.notify_waiters();
+            }
+        }
+    }
+}
+
+impl ConversationRuntimeState {
+    fn stop_idle_openings(&self, conversation: &str) {
+        if let Some(openings) = self.idle_openings.get(conversation) {
+            for opening in openings {
+                opening.store(true, Ordering::Release);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,6 +385,9 @@ impl ConversationRuntimeStateService {
         if state.active_turns.get(conversation).map(String::as_str) != turn {
             return;
         }
+        if turn.is_none() {
+            state.stop_idle_openings(conversation);
+        }
         if let Some(turn) = turn {
             Self::turn_stop(&mut state, conversation, turn).store(true, Ordering::Release);
             info!(
@@ -372,6 +429,44 @@ impl ConversationRuntimeStateService {
             .state
             .lock()
             .map_err(|_| ConversationError::internal("conversation runtime state lock poisoned"))?;
+        Self::begin_restart_locked(&mut state, conversation_id)
+    }
+
+    pub(crate) fn admit_opening(
+        self: &Arc<Self>,
+        conversation: &str,
+        restart: bool,
+    ) -> Result<IdleOpening, ConversationError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| ConversationError::internal("conversation runtime state lock poisoned"))?;
+        if restart {
+            Self::begin_restart_locked(&mut state, conversation)?;
+            state.stop_idle_openings(conversation);
+        } else if state.restarting_conversations.contains(conversation) {
+            return Err(ConversationError::RuntimeRestarting {
+                conversation_id: conversation.into(),
+            });
+        }
+        let stopped = Arc::new(AtomicBool::new(false));
+        state
+            .idle_openings
+            .entry(conversation.to_owned())
+            .or_default()
+            .push(stopped.clone());
+        Ok(IdleOpening {
+            conversation: conversation.into(),
+            state: self.clone(),
+            stopped,
+            restart,
+        })
+    }
+
+    fn begin_restart_locked(
+        state: &mut ConversationRuntimeState,
+        conversation_id: &str,
+    ) -> Result<(), ConversationError> {
         if state.shutting_down {
             return Err(ConversationError::Busy {
                 reason: "conversation runtime is shutting down".into(),
@@ -477,6 +572,8 @@ impl ConversationRuntimeStateService {
     pub fn clear_conversation(&self, conversation_id: &str) {
         match self.state.lock() {
             Ok(mut state) => {
+                state.stop_idle_openings(conversation_id);
+                state.idle_openings.remove(conversation_id);
                 let had_active_turn = state.active_turns.remove(conversation_id).is_some();
                 let had_deleting = state.deleting_conversations.remove(conversation_id);
                 let had_cancelling = state.cancelling_conversations.remove(conversation_id);

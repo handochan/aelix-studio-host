@@ -13,7 +13,7 @@ use aionui_ai_agent::{
 use crate::message_cursor::{decode_message_cursor, encode_message_cursor};
 use crate::runtime_completion::RuntimeCompletionPublisher;
 use crate::runtime_persistence::{RuntimePersistenceCoordinator, RuntimeWriteKind};
-use crate::runtime_state::ConversationRuntimeStateService;
+use crate::runtime_state::{ConversationRuntimeStateService, IdleOpening};
 use aionui_api_types::{
     ASSISTANT_MCP_BINDING_CHANGED_EVENT, ApprovalCheckResponse, AssistantConversationOverridesRequest,
     AssistantMcpBindingChanged, CancelConversationResponse, CloneConversationRequest, ConfirmRequest,
@@ -4788,7 +4788,7 @@ impl ConversationService {
         task_manager: &Arc<dyn IWorkerTaskManager>,
     ) -> Result<(), ConversationError> {
         let _ = self
-            .ensure_runtime_agent(user_id, conversation_id, task_manager, "warmup")
+            .ensure_runtime_agent(user_id, conversation_id, task_manager, "warmup", None)
             .await?;
         debug!("Agent warmed up");
         Ok(())
@@ -4830,6 +4830,7 @@ impl ConversationService {
             });
         }
 
+        let opening = self.runtime_state.admit_opening(conversation_id, false)?;
         let _view_lifecycle = match lifecycle {
             Some((leases, _)) => Some(leases.lock_conversation(conversation_id).await),
             None => None,
@@ -4848,7 +4849,7 @@ impl ConversationService {
         }
         let pending_fork = self.awaiting_guarded_fork(user_id, &row).await?;
         let (agent, recovered) = self
-            .ensure_runtime_agent(user_id, conversation_id, task_manager, "runtime_ensure")
+            .ensure_runtime_agent(user_id, conversation_id, task_manager, "runtime_ensure", Some(&opening))
             .await?;
         let config_options = agent
             .get_config_options()
@@ -4936,7 +4937,7 @@ impl ConversationService {
             });
         }
 
-        self.runtime_state.begin_restart(conversation_id)?;
+        let opening = self.runtime_state.admit_opening(conversation_id, true)?;
         let restart_result = async {
             if let Some(turn_id) = self.runtime_state.active_turn_id_for(conversation_id) {
                 // `RuntimeRestart`, not a user stop: cancelling here is only a
@@ -4961,7 +4962,13 @@ impl ConversationService {
             self.runtime_state.clear_turn_state_for_restart(conversation_id);
 
             let (agent, recovered) = self
-                .ensure_runtime_agent(user_id, conversation_id, task_manager, "runtime_restart")
+                .ensure_runtime_agent(
+                    user_id,
+                    conversation_id,
+                    task_manager,
+                    "runtime_restart",
+                    Some(&opening),
+                )
                 .await?;
             let config_options = agent
                 .get_config_options()
@@ -4971,7 +4978,8 @@ impl ConversationService {
             Ok::<_, ConversationError>((recovered, config_options))
         }
         .await;
-        self.runtime_state.clear_restarting(conversation_id);
+        opening.check()?;
+        drop(opening);
         let (recovered, config_options) = restart_result?;
 
         Ok(EnsureConversationRuntimeResponse {
@@ -4987,6 +4995,7 @@ impl ConversationService {
         conversation_id: &str,
         task_manager: &Arc<dyn IWorkerTaskManager>,
         phase: &'static str,
+        admitted: Option<&IdleOpening>,
     ) -> Result<(AgentInstance, bool), ConversationError> {
         let row = self
             .conversation_repo
@@ -4996,6 +5005,17 @@ impl ConversationService {
                 id: conversation_id.to_owned(),
             })?;
 
+        // Warmup arrives without an earlier admission. Verify its owner above
+        // before revealing lifecycle state or starting asynchronous preparation.
+        let warmup;
+        let opening = match admitted {
+            Some(opening) => opening,
+            None => {
+                warmup = self.runtime_state.admit_opening(conversation_id, false)?;
+                &warmup
+            }
+        };
+        opening.check()?;
         reject_deprecated_runtime_row(&row)?;
 
         if let Some(agent) = task_manager.get_task(conversation_id) {
@@ -5009,7 +5029,11 @@ impl ConversationService {
         self.ensure_session_skill_view(&build_opts.context).await;
         let stored_workspace = build_opts.context.workspace.stored_path.clone();
         let backend = build_options_backend(&build_opts).map(str::to_owned);
-        let agent = match task_manager.get_or_build_task(conversation_id, build_opts).await {
+        opening.check()?;
+        build_opts.opening_turn_stop = Some(opening.stop_flag());
+        let built = task_manager.get_or_build_task(conversation_id, build_opts).await;
+        opening.check()?;
+        let agent = match built {
             Ok(agent) => agent,
             Err(err) => {
                 let send_error = AgentSendError::from_agent_error_ref_for_backend(&err, backend.as_deref());

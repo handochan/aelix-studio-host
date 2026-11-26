@@ -380,3 +380,6 @@ async fn protected_manual_approval_during_load_and_live_selection() {
     assert_eq!(frames[1]["id"], load);
     assert_eq!(frames[1]["result"]["outcome"]["outcome"], "cancelled");
 }
+
+#[path = "opening_stop.rs"]
+mod opening_stop;

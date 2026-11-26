@@ -18,9 +18,10 @@ impl Write for SecretInLogs {
 }
 
 async fn read(response: reqwest::Response, status: StatusCode) -> Value {
+    let path = response.url().path().to_owned();
     let actual = response.status();
     let body = response.json::<Value>().await.unwrap();
-    assert_eq!(actual, status, "{body}");
+    assert_eq!(actual, status, "{path} returned {body}");
     body
 }
 

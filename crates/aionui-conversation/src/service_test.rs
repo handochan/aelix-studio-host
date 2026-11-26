@@ -7326,6 +7326,8 @@ async fn warmup_wrong_user_returns_not_found() {
     let task_mgr: Arc<dyn IWorkerTaskManager> = Arc::new(MockTaskManager::new());
 
     let conv = svc.create("user_1", make_create_req()).await.unwrap();
+    // Restart state is private to the owner, including during warmup admission.
+    svc.runtime_state().begin_restart(&conv.id).unwrap();
     let err = svc.warmup("user_2", &conv.id, &task_mgr).await.unwrap_err();
     assert!(matches!(err, ConversationError::NotFound { .. }));
 }
