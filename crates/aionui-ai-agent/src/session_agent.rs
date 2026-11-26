@@ -1378,7 +1378,13 @@ impl IAgentTask for SessionAgentTask {
             session_id: self.runtime.session_id(),
         }));
         self.runtime.set_status(ConversationStatus::Running);
-        let receipt = self.backend.dispatch(cmd).await;
+        let receipt = tokio::select! {
+            biased;
+            // Force retirement owns the clean Finish and the process teardown.
+            // Drop any partial frame or wake handshake before it can resume.
+            _ = gate.retired() => return Ok(true),
+            receipt = self.backend.dispatch(cmd) => receipt,
+        };
         drop(submission);
         match receipt {
             Ok(_receipt) => Ok(true),

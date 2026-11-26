@@ -34,4 +34,6 @@ Stop covers idle ensure and restart from admission, including workspace preparat
 
 If Stop withdraws a visible load card, the factory interrupts warmup and tears down that provisional manager before the stopped restart settles. The peer can withhold its reply throughout. A subsequent independent ensure can acquire the saved session.
 
+Stop starts its 15-second deadline at admission. A ready sender normally finishes its submission handoff before the host dispatches Cancel. If either handoff stalls, the host aborts the partial write and retires the exact transport. Duplicate Stops share teardown. Cleanup continues after an HTTP disconnect. If teardown cannot be confirmed within a further 15 seconds, the request reports a timeout and releases its admission lease.
+
 The writer serializes authorization and generation checks with each physical pipe write through the terminating LF. Revocation after a partial write closes the transport. **ACP must discard an unterminated EOF tail even when the bytes form valid JSON.** Accept only a matching outstanding RPC ID, echoed nonce and offered choice in a complete frame. Consume the nonce once, recheck the worker, operation and candidate through native commit, and apply D16 refusal or recovery on decline, cancellation, expiry or mismatch. [ACP enablement](https://github.com/handochan/aelix-acp/issues/72)
