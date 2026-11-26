@@ -30,6 +30,13 @@ async fn protected_session_load_refusals_reach_studio() {
         }}
     });
     let valid = [
+        json!({
+            "kind": "profile_reselection_required", "reason": "invalid-record",
+            "recovery": {"action":"restore-original-and-reopen","original":{
+                "name":"Quiet","scope":"user",
+                "revision":"sha256:1db1f5963ef9139b31457b3d0d9ca7cf56ccda47688c029724745b86195f0c2a"
+            }}
+        }),
         reselection,
         json!({"kind":"profile_unavailable","profile":"quiet"}),
         json!({"kind":"restrictions_unenforceable","methods":["agents/use","tools/set_active"]}),

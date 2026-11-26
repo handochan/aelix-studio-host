@@ -65,16 +65,19 @@ The seven reselection reasons are `declined`, `cancelled`, `unanswered`,
 `changed-again`, `invalid-record`, `guard-unavailable` and `outcome-unknown`.
 The original is required and is nullable for `invalid-record`. ProfileRef has
 exactly `name`, `scope` (`bundled|user|project`) and `revision` (`sha256:`
-followed by 64 lowercase hexadecimal characters). D16 permits profile names up
-to 256 Unicode scalars. The host forwards the subset accepted by pinned native
-profile discovery, 1–64 ASCII characters matching `[a-z0-9]+(-[a-z0-9]+)*`.
-A name outside that grammar yields the generic refusal. The host requires
+followed by 64 lowercase hexadecimal characters). The original ref uses D16
+name validation, including a limit of 256 Unicode scalars, trimmed whitespace,
+and rejection of reserved names, path delimiters, non-displayable characters
+and credential markers. `profile_unavailable.profile` uses pinned native
+profile discovery's grammar, 1–64 ASCII characters matching
+`[a-z0-9]+(-[a-z0-9]+)*`. The host requires
 one to three distinct restriction methods. The managed extension reasons are
 `unexpectedly_loaded`, `load_failed`, `not_registered`, `activation_unverified`
 and `activation_failed`. Standard new/load only reaches `unexpectedly_loaded`.
 The host omits `extensionId` and all peer messages.
 [Reselection error construction](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/runtime/profile_reselection.py#L94-L117) ·
 [Restore reasons](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/runtime/studio_resources.py#L673-L706) ·
+[D16 profile name validation](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/runtime/profile_refs.py#L141-L150) ·
 [Native profile identifier rules](https://github.com/handochan/aelix-ai/blob/83714045/packages/aelix-coding-agent/src/aelix_coding_agent/agents/profile.py#L569-L589) ·
 [Managed extension checks](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/runtime/managed_extensions.py#L205-L214)
 

@@ -1,5 +1,8 @@
 //! Session startup refusal data from aelix-acp@31928497.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::Value;
 
@@ -84,7 +87,7 @@ fn project(refusal: Refusal, on_wire: bool) -> Option<Value> {
             ) && recovery.action == "restore-original-and-reopen"
                 && match &recovery.original {
                     OriginalProfile::Ref(profile) => {
-                        valid_profile_name(&profile.name)
+                        valid_original_profile_name(&profile.name)
                             && matches!(profile.scope.as_str(), "bundled" | "user" | "project")
                             && valid_revision(&profile.revision)
                     }
@@ -130,6 +133,31 @@ fn valid_profile_name(name: &str) -> bool {
         && !name.contains("--")
 }
 
+fn valid_original_profile_name(name: &str) -> bool {
+    // aelix-acp@31928497/src/aelix_acp/runtime/profile_refs.py: valid_name.
+    // The delimiter check rules out the path, URL and colon-key branches of
+    // ACP's redactor. Match the remaining credential markers using Python's
+    // word boundary (letters, numbers, underscore) and case-insensitive I.
+    static UNSAFE_NAME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?ix)
+            \p{C}
+            | (?:\A|[^\p{L}\p{N}_]) (?:
+                ["']? (?:ap[iİı][_\x20-]?key|password|passwd|secret|
+                    (?:access|refresh|auth)[_\x20-]?token|author[iİı]zat[iİı]on) ["']? [\x20\t]* =
+                | bearer [\x20\t]+
+                | (?:sk-(?:proj-|ant-)?|gh[pousr]_|g[iİı]thub_pat_|xox[baprs]-) [a-zİı0-9_-]{8,}
+            )"#,
+        )
+        .expect("valid D16 name redaction pattern")
+    });
+    (1..=256).contains(&name.chars().count())
+        && name == name.trim()
+        && !matches!(name, "." | ".." | "--none")
+        && !name.contains(['/', '\\', ':'])
+        && !UNSAFE_NAME.is_match(name)
+}
+
 fn valid_revision(revision: &str) -> bool {
     revision.strip_prefix("sha256:").is_some_and(|hash| {
         hash.len() == 64
@@ -169,4 +197,57 @@ fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Re
     }
 
     deserializer.deserialize_map(Object(std::marker::PhantomData))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn original_profile_identity_uses_d16_name_rules() {
+        let original = |name: &str| {
+            json!({
+                "kind":"profile_reselection_required", "reason":"invalid-record",
+                "recovery":{"action":"restore-original-and-reopen","original":{
+                    "name":name,"scope":"user","revision":format!("sha256:{}", "a".repeat(64))
+                }}
+            })
+        };
+        for name in [
+            "Quiet",
+            "한국어 Review",
+            "review-sketch",
+            "tasksk-abcdefgh",
+            &"한".repeat(256),
+        ] {
+            let data = original(name);
+            assert_eq!(from_wire(&data.to_string()), Some(data.clone()), "{name:?}");
+            assert_eq!(from_public_value(&data), Some(data), "{name:?}");
+        }
+        for name in [
+            "",
+            " Quiet ",
+            ".",
+            "..",
+            "--none",
+            "/tmp/Quiet",
+            r"C:\Quiet",
+            "C:Quiet",
+            "a\nQuiet",
+            "Quiet\u{200b}",
+            "Quiet\u{e000}",
+            "Quiet\u{0378}",
+            "API Key = example",
+            "Bearer example",
+            "sk-proj-abcdefgh",
+            "prefix \u{0301}ghp_abcdefgh",
+            "authorİzatıon = example",
+            &"한".repeat(257),
+        ] {
+            let data = original(name);
+            assert_eq!(from_wire(&data.to_string()), None, "{name:?}");
+            assert_eq!(from_public_value(&data), None, "{name:?}");
+        }
+    }
 }
