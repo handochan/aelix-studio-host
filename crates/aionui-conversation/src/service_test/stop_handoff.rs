@@ -195,7 +195,7 @@ async fn stop_handoff_pins_successor_and_preserves_acknowledged_watchdog() {
     let mut claim = state.try_claim_turn("conv", "old").unwrap();
     let agent = AgentInstance::Mock(Arc::new(MockAgent::new("conv")));
     let ready = || match state.admit_stop("conv", "old", true, || Some(agent.clone())) {
-        StopAction::Ready(stop) => stop.lease,
+        StopAction::Ready(_, _, lease) => lease,
         _ => panic!("expected ready Stop"),
     };
     let accepted = ready();
@@ -227,18 +227,12 @@ fn stop_targets_the_actual_sender_after_registry_removal() {
     let _claim = state.try_claim_turn("conv", "t").unwrap();
     let sender = AgentInstance::Mock(Arc::new(MockAgent::new("conv")));
     let gate = state.turn_dispatch("conv", "t");
-    let _submitting = state.register_sender("conv", &gate, &sender).unwrap();
+    assert!(state.register_sender("conv", &gate, &sender));
     match state.admit_stop("conv", "t", true, || None) {
-        StopAction::Ready(stop) => {
-            let agent = stop.targets;
-            let stopped = stop.dispatch;
-            assert_eq!(agent.len(), 1);
-            assert!(std::ptr::addr_eq(agent[0].as_task(), sender.as_task()));
+        StopAction::Ready(agent, stopped, _) => {
+            assert!(std::ptr::addr_eq(agent.as_task(), sender.as_task()));
             assert!(Arc::ptr_eq(&gate, &stopped) && stopped.is_stopped());
         }
         _ => panic!("the live sender must receive Cancel even after eviction"),
     }
 }
-
-#[path = "stalled_submission.rs"]
-mod stalled_submission;

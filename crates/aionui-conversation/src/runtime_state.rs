@@ -44,7 +44,7 @@ struct TurnStop {
     gate: Arc<TurnDispatch>,
     deferred: bool,
     acknowledged: bool,
-    senders: Vec<Weak<AgentInstance>>,
+    sender: Option<AgentInstance>,
 }
 
 impl std::fmt::Debug for TurnStop {
@@ -52,7 +52,7 @@ impl std::fmt::Debug for TurnStop {
         f.debug_struct("TurnStop")
             .field("turn_id", &self.turn_id)
             .field("stopped", &self.gate.is_stopped())
-            .field("sender_registrations", &self.senders.len())
+            .field("sender", &self.sender.as_ref().map(AgentInstance::agent_type))
             .finish_non_exhaustive()
     }
 }
@@ -60,14 +60,8 @@ impl std::fmt::Debug for TurnStop {
 pub(crate) enum StopAction {
     Unmatched,
     Idle,
-    Deferred,
-    Ready(ReadyStop),
-}
-
-pub(crate) struct ReadyStop {
-    pub targets: Vec<Arc<AgentInstance>>,
-    pub dispatch: Arc<TurnDispatch>,
-    pub lease: StopLease,
+    Deferred(Arc<TurnDispatch>),
+    Ready(AgentInstance, Arc<TurnDispatch>, StopLease),
 }
 
 pub(crate) struct StopLease {
@@ -435,7 +429,7 @@ impl ConversationRuntimeStateService {
                 gate: Arc::default(),
                 deferred: false,
                 acknowledged: false,
-                senders: Vec::new(),
+                sender: None,
             });
         if stop.turn_id != turn {
             stop.gate.stop();
@@ -444,7 +438,7 @@ impl ConversationRuntimeStateService {
                 gate: Arc::default(),
                 deferred: false,
                 acknowledged: false,
-                senders: Vec::new(),
+                sender: None,
             };
         }
         stop
@@ -462,21 +456,23 @@ impl ConversationRuntimeStateService {
 
     /// Pin the submitting agent even if a concurrent eviction removes its
     /// task slot. Only the matching live turn can register a sender.
-    pub(crate) fn register_sender(
-        &self,
-        id: &str,
-        gate: &Arc<TurnDispatch>,
-        agent: &AgentInstance,
-    ) -> Option<Arc<AgentInstance>> {
+    pub(crate) fn register_sender(&self, id: &str, gate: &Arc<TurnDispatch>, agent: &AgentInstance) -> bool {
         let mut state = self.state.lock().unwrap();
-        let stop = state
-            .turn_stops
-            .get_mut(id)
-            .filter(|s| Arc::ptr_eq(gate, &s.gate) && !gate.is_stopped())?;
-        stop.senders.retain(|sender| sender.strong_count() != 0);
-        let owner = Arc::new(agent.clone());
-        stop.senders.push(Arc::downgrade(&owner));
-        Some(owner)
+        if let Some(stop) = state.turn_stops.get_mut(id)
+            && Arc::ptr_eq(gate, &stop.gate)
+            && !gate.is_stopped()
+        {
+            stop.sender = Some(agent.clone());
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn finish_send(&self, id: &str, gate: &Arc<TurnDispatch>) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(stop) = state.turn_stops.get_mut(id).filter(|s| Arc::ptr_eq(gate, &s.gate)) {
+            stop.sender = None;
+        }
     }
 
     pub fn defer_cancel(&self, conversation: &str, turn: &str) {
@@ -524,44 +520,27 @@ impl ConversationRuntimeStateService {
         let stop = Self::turn_stop(&mut state, conversation, turn);
         stop.gate.stop();
         let registered = lookup_and_withdraw();
-        // The stream may already have settled while dispatch still owns a
-        // partial write. Both halves retain the registration until they exit.
-        let mut targets: Vec<Arc<AgentInstance>> = Vec::new();
-        for sender in stop.senders.iter().filter_map(Weak::upgrade) {
-            if !targets
-                .iter()
-                .any(|other| std::ptr::addr_eq(sender.as_task(), other.as_task()))
-            {
-                targets.push(sender);
-            }
-        }
-        if targets.is_empty() {
-            if let Some(agent) = registered {
-                targets.push(Arc::new(agent));
-            } else if !stop.gate.is_retired() {
-                // No preflight or submission exists. Marking the gate above
-                // prevents a newly published agent from starting one.
-                stop.deferred = true;
-                info!(
-                    conversation_id = conversation,
-                    turn_id = turn,
-                    "cancel deferred until the agent registers"
-                );
-                return StopAction::Deferred;
-            }
-        }
+        let Some(agent) = stop.sender.clone().or(registered) else {
+            stop.deferred = true;
+            info!(
+                conversation_id = conversation,
+                turn_id = turn,
+                "cancel deferred until the agent registers"
+            );
+            return StopAction::Deferred(stop.gate.clone());
+        };
         let gate = stop.gate.clone();
         state.cancelling_conversations.insert(conversation.to_owned());
         *state.pending_stops.entry(conversation.to_owned()).or_default() += 1;
-        StopAction::Ready(ReadyStop {
-            targets,
-            dispatch: gate,
-            lease: StopLease {
+        StopAction::Ready(
+            agent,
+            gate,
+            StopLease {
                 state: self.clone(),
                 conversation: conversation.to_owned(),
                 turn_id: turn.to_owned(),
             },
-        })
+        )
     }
 
     fn check_stop_handoff(state: &ConversationRuntimeState, conversation: &str) -> Result<(), ConversationError> {

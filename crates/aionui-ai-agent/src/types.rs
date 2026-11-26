@@ -8,14 +8,12 @@ use serde::{Deserialize, Serialize};
 use crate::session_context::AgentSessionContext;
 
 /// A single turn's Stop marker survives factory warmup, backend preflight,
-/// replay and continuations. Stop orders Cancel after the backend receipt.
-/// A stalled write is abandoned only with retirement of the exact transport.
+/// replay and continuations. Stop drains the short submission critical section
+/// before cancelling an already dispatched prompt.
 #[derive(Debug, Default)]
 pub struct TurnDispatch {
     stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
     submission: tokio::sync::Mutex<()>,
-    retired: tokio_util::sync::CancellationToken,
-    teardown: std::sync::OnceLock<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl TurnDispatch {
@@ -30,42 +28,6 @@ impl TurnDispatch {
     }
     pub async fn drain_submission(&self) {
         drop(self.submission.lock().await);
-    }
-
-    /// Coalesce timeout teardown for duplicate Stops. Detach the exact
-    /// transport synchronously, abort a pending write, and let cleanup outlive
-    /// the HTTP caller (including a caller that times out awaiting teardown).
-    pub fn retire_submission<F>(&self, detach: impl FnOnce() -> F) -> tokio::sync::watch::Receiver<bool>
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        self.teardown
-            .get_or_init(|| {
-                self.retired.cancel();
-                let shutdown = detach();
-                let (done, completion) = tokio::sync::watch::channel(false);
-                tokio::spawn(async move {
-                    shutdown.await;
-                    done.send_replace(true);
-                });
-                completion
-            })
-            .clone()
-    }
-
-    /// Serialize Cancel writes behind Send and behind one another. A forced
-    /// retirement makes a partially written stream unusable for every waiter.
-    pub async fn cancel_permit(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
-        let guard = self.submission.lock().await;
-        (!self.is_retired()).then_some(guard)
-    }
-
-    pub fn is_retired(&self) -> bool {
-        self.retired.is_cancelled()
-    }
-
-    pub async fn retired(&self) {
-        self.retired.cancelled().await;
     }
 
     pub(crate) async fn enter(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {

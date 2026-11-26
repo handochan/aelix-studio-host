@@ -347,10 +347,10 @@ impl ConversationTurnOrchestrator {
                     }
                 }
             }
-            let Some(sender) = runtime_state.register_sender(&input.conv_id, &dispatch, &agent) else {
+            if !runtime_state.register_sender(&input.conv_id, &dispatch, &agent) {
                 return Err(self.settle_stopped(&input.user_id, &input.conv_id, &input.turn_id, &msg_id));
-            };
-            let send_agent = sender.clone();
+            }
+            let send_agent = agent.clone();
             let conv_id_send = input.conv_id.clone();
             let turn_id_for_send = input.turn_id.clone();
             let feedback_user_id = input.user_id.clone();
@@ -413,7 +413,7 @@ impl ConversationTurnOrchestrator {
                 }
                 result=relay.consume_with_send_error(rx,send_error_rx)=>result
             };
-            drop(sender);
+            runtime_state.finish_send(&input.conv_id, &dispatch);
             aggregate_summary.merge(&outcome.attempt);
 
             if let Some(session_key) = agent.get_session_key() {

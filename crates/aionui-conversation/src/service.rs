@@ -66,7 +66,7 @@ use crate::turn_orchestrator::{ConversationTurnOrchestrator, ConversationTurnSta
 use std::sync::RwLock;
 
 pub(crate) const MAX_SYSTEM_RESPONSE_CONTINUATIONS_PER_TURN: usize = 4;
-pub(crate) const ACP_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+const ACP_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 const LEGACY_CONVERSATION_ARCHIVED_MESSAGE: &str =
     "This historical conversation can no longer be continued. Please start a new conversation.";
 const DEPRECATED_AGENT_TYPE_MESSAGE: &str = "This agent type is no longer supported for new conversations.";
@@ -4463,7 +4463,6 @@ impl ConversationService {
             })?;
 
         use crate::runtime_state::StopAction;
-        let deadline = tokio::time::Instant::now() + ACP_CANCEL_DRAIN_TIMEOUT;
         let action = self.runtime_state.admit_stop(
             conversation_id,
             turn_id,
@@ -4474,9 +4473,10 @@ impl ConversationService {
                 ready
             },
         );
-        let stop = match action {
-            StopAction::Ready(stop) => stop,
-            StopAction::Deferred => {
+        let (agent, dispatch, lease) = match action {
+            StopAction::Ready(agent, dispatch, lease) => (agent, dispatch, lease),
+            StopAction::Deferred(dispatch) => {
+                dispatch.drain_submission().await;
                 self.notify_turn_cancelled(user_id, conversation_id, turn_id, cause)
                     .await;
                 return Ok(CancelConversationResponse {
@@ -4489,18 +4489,42 @@ impl ConversationService {
                 });
             }
         };
-        // The admitted Stop owns its watchdog and lease even if the HTTP
-        // caller goes away while the writer is blocked.
-        tokio::spawn(crate::stop_supervisor::supervise(
-            self.runtime_state(),
-            task_manager.clone(),
-            conversation_id.to_owned(),
-            turn_id.to_owned(),
-            stop,
-            deadline,
-        ))
-        .await
-        .map_err(|_| ConversationError::internal("Stop supervisor did not complete"))??;
+        // A Send already in the short handoff section must reach its backend
+        // before Cancel. Queued and preflighting sends see the stopped gate.
+        dispatch.drain_submission().await;
+        if let Err(e) = agent.cancel().await {
+            warn!(conversation_id, turn_id, error = %ErrorChain(&e), "Failed to cancel agent");
+            return Err(e.into());
+        }
+
+        lease.acknowledge();
+        // The watchdog is runtime-agnostic — it only checks whether the turn is
+        // still claimed and kills the task. agy cancels by killing its per-turn
+        // child, but nothing guarantees the pump drains, and without this net a
+        // stuck cancel leaves the conversation wedged with no way back.
+        if matches!(agent.agent_type(), AgentType::Acp | AgentType::Antigravity) {
+            let runtime_state = self.runtime_state();
+            let task_manager = Arc::clone(task_manager);
+            let conv_id = conversation_id.to_owned();
+            let active_turn = turn_id.to_owned();
+
+            tokio::spawn(async move {
+                tokio::time::sleep(ACP_CANCEL_DRAIN_TIMEOUT).await;
+                if let Some(shutdown) = runtime_state.with_cancelling_turn(&conv_id, &active_turn, || {
+                    task_manager.retire_cancelled_task(&conv_id, &agent)
+                }) {
+                    warn!(
+                        conversation_id = %conv_id,
+                        turn_id = %active_turn,
+                        timeout_ms = ACP_CANCEL_DRAIN_TIMEOUT.as_millis() as u64,
+                        "CLI agent cancel did not drain before timeout; killing task"
+                    );
+                    shutdown.await;
+                }
+            });
+        }
+
+        drop(lease);
         info!(conversation_id, turn_id, "Stream cancel acknowledged");
         self.notify_turn_cancelled(user_id, conversation_id, turn_id, cause)
             .await;
