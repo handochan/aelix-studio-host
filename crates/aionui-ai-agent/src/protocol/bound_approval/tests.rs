@@ -212,3 +212,161 @@ async fn malformed_current_replacement_withdraws_queued_reply() {
         assert!(receipt.await.is_err());
     }
 }
+
+// Force exactly the JSON body into the real child stdin. The transport still
+// owns the handle and must close it on revocation before the newline.
+struct HoldNewline {
+    pipe: crate::capability::cli_process::AgentStdin,
+    parked: Arc<tokio::sync::Notify>,
+    release: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl AsyncWrite for HoldNewline {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        if bytes == b"\n" && !self.release.load(std::sync::atomic::Ordering::Acquire) {
+            self.parked.notify_one();
+            return Poll::Pending;
+        }
+        let part = if bytes.len() > 1 {
+            bytes.strip_suffix(b"\n").unwrap_or(bytes)
+        } else {
+            bytes
+        };
+        Pin::new(&mut self.pipe).poll_write(cx, part)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.pipe).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.pipe).poll_shutdown(cx)
+    }
+}
+
+const CHILD_DIR: &str = "AELIX_HOST76_TEST_PIPE_DIR";
+
+#[test]
+fn manual_approval_lf_reader_fixture() {
+    use std::io::BufRead;
+    let Some(dir) = std::env::var_os(CHILD_DIR) else { return };
+    let dir = std::path::PathBuf::from(dir);
+    let mut input = std::io::stdin().lock();
+    let mut frame = Vec::new();
+    input.read_until(b'\n', &mut frame).unwrap();
+    std::fs::write(dir.join("raw"), &frame).unwrap();
+    if frame.ends_with(b"\n") {
+        let value: Value = serde_json::from_slice(&frame).unwrap();
+        std::fs::write(
+            dir.join("choice"),
+            value["result"]["outcome"]["optionId"].as_str().unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+// The existing Windows MSVC staging job selects acp_relay_windows_child_stdin_.
+// Also exercise the same production driver and child on the development OS.
+#[tokio::test]
+async fn acp_relay_windows_child_stdin_manual_reply_requires_authority_through_lf() {
+    use crate::capability::cli_process::CliAgentProcess;
+    use crate::protocol::acp_relay_writer::{finish, sink_with_reverse};
+    use aionui_common::{CommandSpec, EnvVar, WsSessionGuard};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for scenario in ["retire", "revoke", "confirmed"] {
+        let dir = tempfile::tempdir().unwrap();
+        let process = CliAgentProcess::spawn_sdk(
+            CommandSpec {
+                command: std::env::current_exe().unwrap(),
+                args: vec![
+                    "--exact".into(),
+                    "protocol::bound_approval::tests::manual_approval_lf_reader_fixture".into(),
+                ],
+                env: vec![EnvVar {
+                    name: CHILD_DIR.into(),
+                    value: dir.path().to_str().unwrap().into(),
+                }],
+                cwd: None,
+            },
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        let (pipe, _stdout) = process.take_stdio().await.unwrap();
+        let relay = Arc::new(connected());
+        let mut meta = None;
+        let _opening = relay.prepare_open(&mut meta, Some(&SessionId::new("saved")));
+        let parked = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
+        let (local, mut error) = mpsc::unbounded_channel();
+        let (sink, driver) = sink_with_reverse(
+            HoldNewline {
+                pipe,
+                parked: parked.clone(),
+                release: release.clone(),
+            },
+            relay.clone(),
+            local,
+            alive.clone(),
+            mpsc::channel(1).1,
+        );
+        register(
+            &relay,
+            &card(meta.as_ref().unwrap()[META_KEY]["bindingId"].as_str().unwrap()),
+        );
+        let id = relay.approvals.confirmations()[0].id.clone();
+        let valid = Arc::new(AtomicBool::new(true));
+        let token = valid.clone();
+        let guard = WsSessionGuard::new(move || token.load(Ordering::Acquire), || std::future::ready(true));
+        let access = RelayWriteAdmission::new(Some(guard.clone()), Instant::now() + TTL, move |write| {
+            guard.while_current(write)
+        });
+        let receipt = relay.approvals.confirm(&id, "allow-once", access).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), parked.notified())
+            .await
+            .unwrap();
+        match scenario {
+            "retire" => relay.invalidate(),
+            "revoke" => valid.store(false, Ordering::Release),
+            _ => (),
+        }
+        release.store(true, Ordering::Release);
+        let accepted = scenario == "confirmed";
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(10), receipt)
+                .await
+                .unwrap()
+                .is_ok(),
+            accepted
+        );
+        if !accepted {
+            let err = tokio::time::timeout(Duration::from_secs(10), error.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err.to_string(), "ACP approval retired during write");
+        }
+        drop(sink);
+        finish(driver, true).await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), process.wait_for_exit())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+        let bytes = std::fs::read(dir.path().join("raw")).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["result"]["_meta"][META]["nonce"],
+            "bb".repeat(32)
+        );
+        assert_eq!(bytes.ends_with(b"\n"), accepted);
+        let choice = dir.path().join("choice");
+        assert_eq!(choice.exists(), accepted);
+        if accepted {
+            assert_eq!(std::fs::read_to_string(choice).unwrap(), "allow-once");
+        }
+    }
+}
