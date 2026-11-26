@@ -331,9 +331,10 @@ pub(super) async fn build(
     if arc.has_bound_approvals()
         && let Some(slot) = opening
     {
-        slot.publish(&arc)?;
+        let stopped = slot.publish(&arc)?;
         let registration = OpeningRegistration {
             slot,
+            stopped,
             agent: Some(arc.clone()),
         };
         opening_registration = Some(registration);
@@ -347,52 +348,75 @@ pub(super) async fn build(
         catalog_tx,
     );
 
-    // Desired (mode/model/config) are seeded from `params.session_snapshot`
-    // inside `AcpAgentManager::new`. The CLI-assigned session id is still
-    // loaded here so the first turn after a task rebuild takes the resume
-    // path.
-    if let Some(sid) = build_context.session_id {
-        arc.set_session_id(sid).await;
-    }
+    let prepare = async {
+        // Desired (mode/model/config) are seeded from `params.session_snapshot`
+        // inside `AcpAgentManager::new`. The CLI-assigned session id is still
+        // loaded here so the first turn after a task rebuild takes the resume
+        // path.
+        if let Some(sid) = build_context.session_id {
+            arc.set_session_id(sid).await;
+        }
 
-    // Open the ACP session eagerly so runtime preparation returns only after
-    // session/new (or claude-meta-resume / session/load) and the first
-    // reconcile pass have completed. Matches aionrs factory behaviour:
-    // the caller sees "warmed up" == "ready for PUT /mode | /model".
-    arc.warmup_session().await?;
-    arc.enforce_team_permission_mode().await?;
+        // Open the ACP session eagerly so runtime preparation returns only after
+        // session/new (or claude-meta-resume / session/load) and the first
+        // reconcile pass have completed. Matches aionrs factory behaviour:
+        // the caller sees "warmed up" == "ready for PUT /mode | /model".
+        arc.warmup_session().await?;
+        arc.enforce_team_permission_mode().await?;
 
-    let instance = AgentInstance::Acp(Arc::clone(&arc));
+        // Hand the service the domain event receiver so it can
+        // persist user intent changes without reverse-engineering
+        // them from CLI observations.
+        deps.acp_agent_service
+            .attach(ctx.user_id, ctx.conversation_id, domain_rx)
+            .await;
 
-    // Hand the service the domain event receiver so it can
-    // persist user intent changes without reverse-engineering
-    // them from CLI observations.
-    deps.acp_agent_service
-        .attach(ctx.user_id, ctx.conversation_id, domain_rx)
-        .await;
-
-    if let Some(registration) = &mut opening_registration {
-        registration.slot.finish_warmup()?;
+        Ok(())
+    };
+    if let Some(mut registration) = opening_registration {
+        // The peer can be waiting for a permission that Stop just withdrew.
+        // Wake every remaining provisional await and reap this manager before
+        // the OnceCell admits the next attempt against the same saved session.
+        let result = tokio::select! {
+            biased;
+            _ = registration.stopped.cancelled() => Err(AgentError::conflict("ACP task stopped during warmup")),
+            result = prepare => result.and_then(|()| registration.slot.finish_warmup()),
+        };
+        if let Err(error) = result {
+            if let Some(shutdown) = registration.take_shutdown() {
+                shutdown.await;
+            }
+            return Err(error);
+        }
         registration.agent.take();
+    } else {
+        prepare.await?;
     }
-    Ok(instance)
+    Ok(AgentInstance::Acp(arc))
 }
 
 /// Own the provisional process across every await until the task is ready.
 struct OpeningRegistration {
+    stopped: tokio_util::sync::CancellationToken,
     slot: Arc<crate::task_manager::OpeningApprovalSlot>,
     agent: Option<Arc<AcpAgentManager>>,
 }
 
+impl OpeningRegistration {
+    fn take_shutdown(&mut self) -> Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>> {
+        let agent = self.agent.take()?;
+        // Slot retirement may already have taken ownership of the same child.
+        self.slot.unpublish(&agent).then(|| {
+            agent.disable_bound_approvals();
+            agent.kill_and_wait(None)
+        })
+    }
+}
+
 impl Drop for OpeningRegistration {
     fn drop(&mut self) {
-        if let Some(agent) = self.agent.take()
-            && self.slot.unpublish(&agent)
-        {
-            agent.disable_bound_approvals();
-            // kill_and_wait starts teardown synchronously; the tracker can hold
-            // the last Arc while its child is exiting.
-            tokio::spawn(agent.kill_and_wait(None));
+        if let Some(shutdown) = self.take_shutdown() {
+            tokio::spawn(shutdown);
         }
     }
 }

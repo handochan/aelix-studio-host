@@ -56,6 +56,10 @@ for raw in sys.stdin.buffer:
         send(id=rpc, result={"_meta": {relay: {"bindingId": binding}}})
         legacy_card("ordinary-legacy-tool")
     elif method == "session/load":
+        if (root / "exclusive-load").exists():
+            import fcntl
+            session_lease = (root / "exclusive-load").open("rb")
+            fcntl.flock(session_lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
         assert params["sessionId"] == session
         binding = params["_meta"][relay]["bindingId"]
         assert tag not in params["_meta"]

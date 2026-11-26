@@ -139,7 +139,7 @@ pub(crate) struct OpeningApprovalSlot(std::sync::Mutex<OpeningApprovalState>);
 #[derive(Default, Debug)]
 struct OpeningApprovalState {
     retired: bool,
-    stopped: bool,
+    stopped: tokio_util::sync::CancellationToken,
     attempted: bool,
     warmed: bool,
     agent: std::sync::Weak<crate::manager::acp::AcpAgentManager>,
@@ -150,21 +150,25 @@ impl OpeningApprovalSlot {
     /// between initial slot reservation and the first poll already belongs to this one.
     fn begin_attempt(&self, turn_stop: Option<&std::sync::atomic::AtomicBool>) {
         let mut state = self.0.lock().unwrap();
-        state.stopped = (!state.attempted && state.stopped)
-            || turn_stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Acquire));
+        if state.attempted {
+            state.stopped = Default::default();
+        }
+        if turn_stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Acquire)) {
+            state.stopped.cancel();
+        }
         state.attempted = true;
         state.warmed = false;
     }
 
     pub(crate) fn stop(&self) {
-        let mut state = self.0.lock().unwrap();
+        let state = self.0.lock().unwrap();
         if state.warmed {
             if let Some(agent) = state.agent.upgrade() {
                 agent.stop_bound_approvals();
             }
             return;
         }
-        state.stopped = true;
+        state.stopped.cancel();
         if let Some(agent) = state.agent.upgrade() {
             // Invalidate existing cards and every future prepare_open on this
             // provisional manager, including the gap immediately after publish.
@@ -172,15 +176,18 @@ impl OpeningApprovalSlot {
         }
     }
 
-    pub(crate) fn publish(&self, agent: &Arc<crate::manager::acp::AcpAgentManager>) -> Result<(), AgentError> {
+    pub(crate) fn publish(
+        &self,
+        agent: &Arc<crate::manager::acp::AcpAgentManager>,
+    ) -> Result<tokio_util::sync::CancellationToken, AgentError> {
         let mut state = self.0.lock().unwrap();
-        if state.retired || state.stopped {
+        if state.retired || state.stopped.is_cancelled() {
             drop(state);
             tokio::spawn(agent.kill_and_wait(None));
             return Err(AgentError::conflict("ACP task retired during warmup"));
         }
         state.agent = Arc::downgrade(agent);
-        Ok(())
+        Ok(state.stopped.clone())
     }
 
     pub(crate) fn unpublish(&self, agent: &Arc<crate::manager::acp::AcpAgentManager>) -> bool {
@@ -194,7 +201,7 @@ impl OpeningApprovalSlot {
 
     pub(crate) fn finish_warmup(&self) -> Result<(), AgentError> {
         let mut state = self.0.lock().unwrap();
-        if state.retired || state.stopped {
+        if state.retired || state.stopped.is_cancelled() {
             Err(AgentError::conflict("ACP task retired during warmup"))
         } else {
             state.warmed = true;
@@ -207,6 +214,7 @@ impl TaskSlot {
     fn retire(&self) -> Option<AgentInstance> {
         let mut state = self.opening.0.lock().unwrap();
         state.retired = true;
+        state.stopped.cancel();
         let opening = std::mem::take(&mut state.agent).upgrade();
         if let Some(agent) = &opening {
             agent.disable_bound_approvals();

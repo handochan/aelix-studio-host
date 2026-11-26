@@ -71,7 +71,7 @@ async fn independent_load(host: &StudioHost, root: &str) -> String {
     card
 }
 
-async fn idle_stop_before_slot(restart: bool) {
+async fn saved_conversation() -> (tempfile::TempDir, StudioHost, String) {
     let dir = tempfile::tempdir().unwrap();
     let db = fixture(dir.path()).await;
     std::fs::copy(
@@ -84,6 +84,11 @@ async fn idle_stop_before_slot(restart: bool) {
     sqlx::query("INSERT INTO acp_session(conversation_id,agent_source,agent_id,session_id,session_status,session_config,last_active_at)
         VALUES(?,'builtin','builtin-aelix','saved','idle','{}',1) ON CONFLICT(conversation_id) DO UPDATE SET session_id='saved'")
         .bind(&id).execute(db.pool()).await.unwrap();
+    (dir, host, id)
+}
+
+async fn idle_stop_before_slot(restart: bool) {
+    let (_dir, host, id) = saved_conversation().await;
     let root = format!("{}/api/conversations/{id}", host.url);
     if restart {
         independent_load(&host, &root).await;
@@ -197,4 +202,75 @@ async fn idle_stop_before_restart_replacement_slot() {
 #[tokio::test]
 async fn idle_stop_before_ensure_build_slot() {
     idle_stop_before_slot(false).await
+}
+
+#[tokio::test]
+async fn stop_reaps_visible_opening_without_a_peer_reply() {
+    let (dir, host, id) = saved_conversation().await;
+    // Each peer must actually exit before another can load the saved session.
+    std::fs::write(dir.path().join("exclusive-load"), []).unwrap();
+    let root = format!("{}/api/conversations/{id}", host.url);
+    independent_load(&host, &root).await;
+    let request = host
+        .client
+        .post(format!("{root}/runtime/restart"))
+        .header(PRIVATE_HEADER, FIXTURE_TOKEN);
+    let mut restart = tokio::spawn(async move { request.send().await.unwrap() });
+    let withdrawn = pending(&host, &root, "profile-reselection").await;
+    read(
+        host.client
+            .post(format!("{root}/cancel"))
+            .header(PRIVATE_HEADER, FIXTURE_TOKEN)
+            .json(&json!({"turn_id":""}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    code(
+        host.client
+            .post(format!("{root}/confirmations/{withdrawn}/confirm"))
+            .header(PRIVATE_HEADER, FIXTURE_TOKEN)
+            .json(&json!({"msg_id":withdrawn,"data":"allow-once"}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::CONFLICT,
+        "EXT_STALE_BINDING",
+    )
+    .await;
+    let settled = tokio::time::timeout(Duration::from_secs(6), &mut restart).await;
+    let Ok(result) = settled else {
+        let status = host
+            .client
+            .post(format!("{root}/runtime/ensure"))
+            .header(PRIVATE_HEADER, FIXTURE_TOKEN)
+            .send()
+            .await
+            .unwrap()
+            .status();
+        host.tasks
+            .kill_and_wait(&id, Some(AgentKillReason::RuntimeRestart))
+            .await;
+        panic!("withdrawn load still holds restart; independent ensure returned {status}");
+    };
+    let error = result.unwrap();
+    assert_eq!(error.status(), StatusCode::CONFLICT);
+    assert!(
+        error.json::<Value>().await.unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .contains("Runtime opening was stopped")
+    );
+    let fresh = independent_load(&host, &root).await;
+    assert_ne!(fresh, withdrawn);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("peer-replies"))
+            .unwrap()
+            .lines()
+            .count(),
+        2,
+        "only the initial and independent loads received choices"
+    );
 }
