@@ -320,6 +320,15 @@ pub(super) async fn build(
     let skill_mgr = deps.skill_manager.clone();
     let catalog_tx = deps.agent_registry.catalog_sender();
 
+    // Reserve before spawning the validated builtin. The conversation's
+    // receipt is shared across replacement task slots and cancelled requests.
+    let provisional = match opening {
+        Some(slot) if params.approval_context.is_some() => {
+            let permit = slot.reserve(&ctx.conversation_id).await?;
+            Some((slot, permit))
+        }
+        _ => None,
+    };
     let (agent, domain_rx, notification_rx) = AcpAgentManager::build(Arc::new(params), skill_mgr, &catalog_tx).await?;
 
     let arc = Arc::new(
@@ -328,10 +337,8 @@ pub(super) async fn build(
             .with_conversation_repository(deps.conversation_repo.clone()),
     );
     let mut opening_registration = None;
-    if arc.has_bound_approvals()
-        && let Some(slot) = opening
-    {
-        let stopped = slot.publish(&arc)?;
+    if let Some((slot, permit)) = provisional.filter(|_| arc.has_bound_approvals()) {
+        let stopped = slot.publish(&arc, permit).await?;
         let registration = OpeningRegistration {
             slot,
             stopped,
@@ -384,7 +391,7 @@ pub(super) async fn build(
         };
         if let Err(error) = result {
             if let Some(shutdown) = registration.take_shutdown() {
-                shutdown.await;
+                shutdown.wait().await?;
             }
             return Err(error);
         }
@@ -403,21 +410,15 @@ struct OpeningRegistration {
 }
 
 impl OpeningRegistration {
-    fn take_shutdown(&mut self) -> Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>> {
-        let agent = self.agent.take()?;
-        // Slot retirement may already have taken ownership of the same child.
-        self.slot.unpublish(&agent).then(|| {
-            agent.disable_bound_approvals();
-            agent.kill_and_wait(None)
-        })
+    fn take_shutdown(&mut self) -> Option<crate::opening_reap::Reap> {
+        self.slot.reap(&self.agent.take()?)
     }
 }
 
 impl Drop for OpeningRegistration {
     fn drop(&mut self) {
-        if let Some(shutdown) = self.take_shutdown() {
-            tokio::spawn(shutdown);
-        }
+        // Starting the reap synchronously leaves its completion in the slot.
+        self.take_shutdown();
     }
 }
 

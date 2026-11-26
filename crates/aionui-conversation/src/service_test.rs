@@ -10028,3 +10028,6 @@ mod session_mentions_integration {
 
 #[path = "service_test/stop_handoff.rs"]
 mod stop_handoff;
+
+#[path = "service_test/stop_dispatch.rs"]
+mod stop_dispatch;

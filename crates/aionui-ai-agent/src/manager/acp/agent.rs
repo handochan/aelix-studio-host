@@ -1753,7 +1753,11 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
 }
 
 impl AcpAgentManager {
-    fn start_kill(&self, reason: Option<AgentKillReason>, graceful: bool) -> tokio::task::JoinHandle<()> {
+    fn start_kill(
+        &self,
+        reason: Option<AgentKillReason>,
+        graceful: bool,
+    ) -> tokio::task::JoinHandle<Result<(), AgentError>> {
         info!(
             conversation_id = %self.params.conversation_id,
             ?reason,
@@ -1811,7 +1815,8 @@ impl AcpAgentManager {
             if let Some(drain) = drain {
                 drain.await;
             }
-            match process.kill(grace).await {
+            let killed = process.kill(grace).await;
+            match &killed {
                 Ok(()) => {
                     if idle_timeout {
                         info!(
@@ -1835,12 +1840,20 @@ impl AcpAgentManager {
                         process_group_id,
                         elapsed_ms = now_ms().saturating_sub(started_at),
                         result = "error",
-                        error = %ErrorChain(&e),
+                        error = %ErrorChain(e),
                         "Idle kill: ACP process shutdown completed"
                     );
                 }
             }
+            killed
         })
+    }
+
+    /// Only the provisional Studio writer needs a checked result for its
+    /// successor. Preserve the normal ready-task kill and cancel interfaces.
+    pub(crate) fn reap_provisional(&self, permit: crate::opening_reap::OpeningPermit) -> crate::opening_reap::Reap {
+        let process = self.process.clone();
+        permit.reap(self.start_kill(None, true), move || process.exit_status().is_some())
     }
 
     pub fn kill_and_wait(
@@ -1851,6 +1864,11 @@ impl AcpAgentManager {
         Box::pin(async move {
             let _ = process_shutdown.await;
         })
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) async fn hold_session_preflight(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.session_lock.lock().await
     }
 
     /// Pending ACP permission prompts recoverable through the conversation

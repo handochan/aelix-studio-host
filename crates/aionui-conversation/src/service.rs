@@ -4473,10 +4473,9 @@ impl ConversationService {
                 ready
             },
         );
-        let (agent, dispatch, lease) = match action {
-            StopAction::Ready(agent, dispatch, lease) => (agent, dispatch, lease),
-            StopAction::Deferred(dispatch) => {
-                dispatch.drain_submission().await;
+        let (agent, lease) = match action {
+            StopAction::Ready(agent, lease) => (agent, lease),
+            StopAction::Deferred => {
                 self.notify_turn_cancelled(user_id, conversation_id, turn_id, cause)
                     .await;
                 return Ok(CancelConversationResponse {
@@ -4489,9 +4488,6 @@ impl ConversationService {
                 });
             }
         };
-        // A Send already in the short handoff section must reach its backend
-        // before Cancel. Queued and preflighting sends see the stopped gate.
-        dispatch.drain_submission().await;
         if let Err(e) = agent.cancel().await {
             warn!(conversation_id, turn_id, error = %ErrorChain(&e), "Failed to cancel agent");
             return Err(e.into());
@@ -4959,9 +4955,9 @@ impl ConversationService {
             Ok::<_, ConversationError>((recovered, config_options))
         }
         .await;
+        let (recovered, config_options) = restart_result?;
         opening.check()?;
         drop(opening);
-        let (recovered, config_options) = restart_result?;
 
         Ok(EnsureConversationRuntimeResponse {
             recovered,
@@ -5013,6 +5009,9 @@ impl ConversationService {
         opening.check()?;
         build_opts.opening_turn_stop = Some(opening.stop_flag());
         let built = task_manager.get_or_build_task(conversation_id, build_opts).await;
+        if matches!(built, Err(AgentError::ProvisionalReapUnconfirmed)) {
+            return Err(AgentError::ProvisionalReapUnconfirmed.into());
+        }
         opening.check()?;
         let agent = match built {
             Ok(agent) => agent,
@@ -5100,7 +5099,7 @@ pub(crate) fn agent_error_top_level_code(error: &AgentError) -> &'static str {
         AgentError::Unauthorized(_) => "UNAUTHORIZED",
         AgentError::Forbidden(_) => "FORBIDDEN",
         AgentError::NotFound(_) => "NOT_FOUND",
-        AgentError::Conflict(_) => "CONFLICT",
+        AgentError::ProvisionalReapUnconfirmed | AgentError::Conflict(_) => "CONFLICT",
         AgentError::BadGateway(_) | AgentError::Acp(_) => "BAD_GATEWAY",
         AgentError::Timeout(_) => "TIMEOUT",
         AgentError::RateLimited => "RATE_LIMITED",

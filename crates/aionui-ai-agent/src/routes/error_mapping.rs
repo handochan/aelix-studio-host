@@ -17,6 +17,7 @@ pub(crate) fn agent_error_to_api_error(err: AgentError) -> ApiError {
         AgentError::Unauthorized(message) => ApiError::Unauthorized(message),
         AgentError::Forbidden(message) => ApiError::Forbidden(message),
         AgentError::NotFound(message) => ApiError::NotFound(message),
+        AgentError::ProvisionalReapUnconfirmed => ApiError::Conflict(err.to_string()),
         AgentError::Conflict(message) => ApiError::Conflict(message),
         AgentError::BadGateway(message) => ApiError::BadGateway(message),
         AgentError::Timeout(message) => ApiError::Timeout(message),

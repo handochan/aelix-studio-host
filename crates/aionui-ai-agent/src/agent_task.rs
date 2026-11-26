@@ -96,7 +96,10 @@ pub trait IAgentTask: Send + Sync {
         data: SendMessageData,
         gate: &crate::types::TurnDispatch,
     ) -> Result<bool, AgentSendError> {
-        Ok(gate.start(self.send_message(data)).await.transpose()?.is_some())
+        let Some(send) = gate.handoff(|| self.send_message(data)) else {
+            return Ok(false);
+        };
+        send.await.map(|()| true)
     }
 
     /// Stop the current streaming response without killing the agent.

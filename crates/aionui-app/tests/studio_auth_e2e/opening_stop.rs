@@ -274,3 +274,84 @@ async fn stop_reaps_visible_opening_without_a_peer_reply() {
         "only the initial and independent loads received choices"
     );
 }
+
+#[tokio::test]
+async fn aborted_restart_waiter_keeps_exclusive_reap_before_retry() {
+    let (dir, host, id) = saved_conversation().await;
+    let root = format!("{}/api/conversations/{id}", host.url);
+    std::fs::write(dir.path().join("exclusive-load"), []).unwrap();
+    independent_load(&host, &root).await;
+    // Run the actual service future so aborting it drops the initializer,
+    // rather than relying on an HTTP disconnect to cancel a server handler.
+    let restart = tokio::spawn({
+        let svc = host.conversations.clone();
+        let manager = host.tasks.clone();
+        let id = id.clone();
+        async move { svc.restart_runtime("system_default_user", &id, &manager).await }
+    });
+    let _visible = pending(&host, &root, "profile-reselection").await;
+    std::fs::write(dir.path().join("hold-at-eof"), []).unwrap();
+
+    // Keep the kernel child alive at EOF. Wall time drives the real pipe and
+    // filesystem; the host's virtual grace timer must not kill it mid-check.
+    tokio::time::pause();
+    let (resume_clock, blocked) = std::sync::mpsc::channel::<()>();
+    let clock_guard = tokio::task::spawn_blocking(move || blocked.recv_timeout(Duration::from_secs(12)));
+    read(
+        host.client
+            .post(format!("{root}/cancel"))
+            .header(PRIVATE_HEADER, FIXTURE_TOKEN)
+            .json(&json!({"turn_id":""}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    let marker = dir.path().join("reaping");
+    tokio::task::spawn_blocking(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !marker.exists() {
+            assert!(std::time::Instant::now() < deadline, "peer did not enter reap");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    })
+    .await
+    .unwrap();
+    restart.abort();
+    assert!(restart.await.unwrap_err().is_cancelled());
+    assert!(!host.conversations.runtime_state().is_restarting(&id));
+
+    let mut ensure = tokio::spawn({
+        let r = host
+            .client
+            .post(format!("{root}/runtime/ensure"))
+            .header(PRIVATE_HEADER, FIXTURE_TOKEN);
+        async move { r.send().await.unwrap() }
+    });
+    // With the original implementation the replacement attempts flock while
+    // the old peer is held here and exits; that ensure can never succeed.
+    tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_secs(1)))
+        .await
+        .unwrap();
+    std::fs::write(dir.path().join("release-reap"), []).unwrap();
+    resume_clock.send(()).unwrap();
+    clock_guard.await.unwrap().unwrap();
+    tokio::time::resume();
+    let card = tokio::select! {
+        result = &mut ensure => panic!("successor finished before obtaining its independent card: {:?}", result.unwrap().status()),
+        card = pending(&host, &root, "profile-reselection") => card,
+    };
+    read(
+        host.client
+            .post(format!("{root}/confirmations/{card}/confirm"))
+            .header(PRIVATE_HEADER, FIXTURE_TOKEN)
+            .json(&json!({"msg_id":card,"data":"allow-once"}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    read(ensure.await.unwrap(), StatusCode::OK).await;
+}

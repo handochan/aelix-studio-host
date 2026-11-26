@@ -89,3 +89,12 @@ for raw in sys.stdin.buffer:
         send(id=outer, result=result)
     elif method:
         send(id=rpc, result={})
+
+# The cancellation regression aborts the service request after its peer has
+# received EOF, while this exact process still owns the exclusive load lock.
+if (root / "hold-at-eof").exists():
+    import time
+    (root / "reaping").touch()
+    until = time.monotonic() + 15
+    while not (root / "release-reap").exists() and time.monotonic() < until:
+        time.sleep(0.005)

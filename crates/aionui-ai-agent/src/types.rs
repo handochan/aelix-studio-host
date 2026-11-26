@@ -7,13 +7,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::session_context::AgentSessionContext;
 
-/// A single turn's Stop marker survives factory warmup, backend preflight,
-/// replay and continuations. Stop drains the short submission critical section
-/// before cancelling an already dispatched prompt.
+/// Order a turn's Stop marker with the synchronous handoff to its backend.
+/// Backends own their writes and cancellation once the command is handed off.
 #[derive(Debug, Default)]
 pub struct TurnDispatch {
     stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    submission: tokio::sync::Mutex<()>,
+    handoff: std::sync::Mutex<()>,
 }
 
 impl TurnDispatch {
@@ -21,31 +20,15 @@ impl TurnDispatch {
         self.stopped.clone()
     }
     pub fn stop(&self) {
+        let _handoff = self.handoff.lock().unwrap();
         self.stopped.store(true, std::sync::atomic::Ordering::Release);
     }
     pub fn is_stopped(&self) -> bool {
         self.stopped.load(std::sync::atomic::Ordering::Acquire)
     }
-    pub async fn drain_submission(&self) {
-        drop(self.submission.lock().await);
-    }
-
-    pub(crate) async fn enter(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
-        let guard = self.submission.lock().await;
-        (!self.is_stopped()).then_some(guard)
-    }
-
-    /// For a directly polled engine, install its cancellation waiter and
-    /// enter the engine before releasing Stop. Subsequent polls own cleanup.
-    pub(crate) async fn start<F: Future>(&self, future: F) -> Option<F::Output> {
-        let guard = self.enter().await?;
-        let mut future = std::pin::pin!(future);
-        let first = futures_util::poll!(future.as_mut());
-        drop(guard);
-        Some(match first {
-            std::task::Poll::Ready(out) => out,
-            std::task::Poll::Pending => future.await,
-        })
+    pub(crate) fn handoff<T>(&self, submit: impl FnOnce() -> T) -> Option<T> {
+        let _handoff = self.handoff.lock().unwrap();
+        (!self.is_stopped()).then(submit)
     }
 }
 

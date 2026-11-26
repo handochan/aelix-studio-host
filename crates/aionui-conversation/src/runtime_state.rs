@@ -60,8 +60,8 @@ impl std::fmt::Debug for TurnStop {
 pub(crate) enum StopAction {
     Unmatched,
     Idle,
-    Deferred(Arc<TurnDispatch>),
-    Ready(AgentInstance, Arc<TurnDispatch>, StopLease),
+    Deferred,
+    Ready(AgentInstance, StopLease),
 }
 
 pub(crate) struct StopLease {
@@ -527,14 +527,12 @@ impl ConversationRuntimeStateService {
                 turn_id = turn,
                 "cancel deferred until the agent registers"
             );
-            return StopAction::Deferred(stop.gate.clone());
+            return StopAction::Deferred;
         };
-        let gate = stop.gate.clone();
         state.cancelling_conversations.insert(conversation.to_owned());
         *state.pending_stops.entry(conversation.to_owned()).or_default() += 1;
         StopAction::Ready(
             agent,
-            gate,
             StopLease {
                 state: self.clone(),
                 conversation: conversation.to_owned(),

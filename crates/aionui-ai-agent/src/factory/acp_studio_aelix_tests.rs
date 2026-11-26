@@ -311,9 +311,10 @@ async fn studio_launch_child() {
         let manager = Arc::new(manager);
         manager.set_session_id("saved".to_owned()).await;
         let slot = Arc::new(crate::task_manager::OpeningApprovalSlot::default());
+        let permit = slot.reserve("saved").await.unwrap();
         if case == "stopped-before-publish" {
             slot.stop();
-            assert!(slot.publish(&manager).is_err());
+            assert!(slot.publish(&manager, permit).await.is_err());
             assert!(!workspace.join("sent-card").exists());
             return;
         }
@@ -323,7 +324,7 @@ async fn studio_launch_child() {
             let slot = slot.clone();
             let manager = manager.clone();
             async move {
-                slot.publish(&manager).unwrap();
+                slot.publish(&manager, permit).await.unwrap();
                 published.send(()).unwrap();
                 wait_resume.await.unwrap();
                 manager.warmup_session().await
@@ -361,7 +362,6 @@ async fn studio_launch_child() {
 
 async fn verify_stop_before_sdk_handoff(manager: &AcpAgentManager, workspace: &std::path::Path) {
     use crate::agent_task::IAgentTask;
-    use crate::protocol::events::AgentStreamEvent;
     use crate::types::{SendMessageData, TurnDispatch};
     let message = |text: &str| SendMessageData {
         content: text.to_owned(),
@@ -373,16 +373,13 @@ async fn verify_stop_before_sdk_handoff(manager: &AcpAgentManager, workspace: &s
         inject_skills: vec![],
     };
     let gate = TurnDispatch::default();
-    let held = gate.enter().await.unwrap();
-    let mut events = manager.subscribe();
+    let held = manager.hold_session_preflight().await;
     let send = manager.send_with_dispatch(message("withdrawn-prompt"), &gate);
     tokio::pin!(send);
-    tokio::select! {
-        result=&mut send => panic!("prompt returned before reaching the held submission gate: {result:?}"),
-        seen=tokio::time::timeout(Duration::from_secs(5),async {
-            while !matches!(events.recv().await.unwrap(),AgentStreamEvent::Start(_)) {}
-        }) => seen.expect("preflight must reach Start"),
-    }
+    assert!(
+        futures_util::poll!(send.as_mut()).is_pending(),
+        "preflight must park before the SDK handoff"
+    );
     gate.stop();
     drop(held);
     send.await.unwrap();

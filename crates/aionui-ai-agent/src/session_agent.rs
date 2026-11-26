@@ -1365,21 +1365,19 @@ impl IAgentTask for SessionAgentTask {
                 client_msg_id: Some(data.msg_id),
             },
         };
-        let Some(submission) = gate.enter().await else {
+        let Some(send) = gate.handoff(|| {
+            // Publish Start before submitting the command, preserving stream order.
+            let _ = self.runtime.tx.send(AgentStreamEvent::Start(StartEventData {
+                session_id: self.runtime.session_id(),
+            }));
+            self.runtime.set_status(ConversationStatus::Running);
+            self.backend.dispatch(cmd)
+        }) else {
             return Ok(false);
         };
-        // Emit the turn-start lifecycle frame BEFORE dispatch, exactly like the ACP
-        // path (agent_session_flow.rs emits Start{session_id} right before prompt()).
-        // The backend's own turn-start signal (claude/codex PromptAccepted) arrives
-        // AFTER the first text delta, so it cannot drive an at-the-front Start — the
-        // send call is the correct, ordering-stable anchor. session_id is None on the
-        // very first turn (backend not yet bound) and filled on every subsequent turn.
-        let _ = self.runtime.tx.send(AgentStreamEvent::Start(StartEventData {
-            session_id: self.runtime.session_id(),
-        }));
-        self.runtime.set_status(ConversationStatus::Running);
-        let receipt = self.backend.dispatch(cmd).await;
-        drop(submission);
+        // The backend owns the command. Stop can use its existing Cancel path
+        // while pipe space or the receipt is pending.
+        let receipt = send.await;
         match receipt {
             Ok(_receipt) => Ok(true),
             // Dead resume anchor surfaced at DISPATCH time (codex rejected the
@@ -6917,7 +6915,7 @@ mod pump_tests {
     }
 
     #[tokio::test]
-    async fn stop_waits_for_session_backend_submission_receipt() {
+    async fn stop_marks_turn_while_session_backend_receipt_is_pending() {
         use crate::agent_task::IAgentTask;
         use crate::types::TurnDispatch;
         struct HeldReceipt {
@@ -6976,15 +6974,10 @@ mod pump_tests {
         });
         peer.entered.notified().await;
         gate.stop();
-        let mut drain = std::pin::pin!(gate.drain_submission());
-        assert!(
-            futures_util::poll!(&mut drain).is_pending(),
-            "Stop cannot overtake the pending receipt"
-        );
+        assert!(!task.send_with_dispatch(message, &gate).await.unwrap());
+        assert!(!send.is_finished());
         peer.release.notify_one();
         assert!(send.await.unwrap().unwrap());
-        drain.await;
-        assert!(!task.send_with_dispatch(message, &gate).await.unwrap());
         assert_eq!(peer.sends.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 

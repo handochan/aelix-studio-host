@@ -589,7 +589,16 @@ impl AcpAgentManager {
                     .begin_hidden_prompt(&request.session_id, &request.prompt)?;
                 Some((id, repo, capture))
             });
-        let Some(submission) = gate.enter().await else {
+        let result = self
+            .protocol
+            .prompt(
+                request,
+                data.turn_id.as_deref(),
+                hidden.as_ref().map(|(_, _, capture)| capture),
+                gate,
+            )
+            .await;
+        let Some(result) = result.transpose() else {
             // No SDK request was made. Preserve one-shot rules for the next
             // independent prompt just as for a confirmed pre-dispatch refusal.
             if let Some(prelude) = consumed_prelude {
@@ -609,15 +618,6 @@ impl AcpAgentManager {
                 session_id: sid.to_owned(),
             });
         };
-        let result = self
-            .protocol
-            .prompt(
-                request,
-                data.turn_id.as_deref(),
-                hidden.as_ref().map(|(_, _, capture)| capture),
-                submission,
-            )
-            .await;
         // Save a verified user entry even when the turn fails or is
         // cancelled. On an interrupted input loop, a lone matching receipt
         // could instead belong to an injected input (native harness/core.py).

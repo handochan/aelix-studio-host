@@ -195,7 +195,7 @@ async fn stop_handoff_pins_successor_and_preserves_acknowledged_watchdog() {
     let mut claim = state.try_claim_turn("conv", "old").unwrap();
     let agent = AgentInstance::Mock(Arc::new(MockAgent::new("conv")));
     let ready = || match state.admit_stop("conv", "old", true, || Some(agent.clone())) {
-        StopAction::Ready(_, _, lease) => lease,
+        StopAction::Ready(_, lease) => lease,
         _ => panic!("expected ready Stop"),
     };
     let accepted = ready();
@@ -229,9 +229,9 @@ fn stop_targets_the_actual_sender_after_registry_removal() {
     let gate = state.turn_dispatch("conv", "t");
     assert!(state.register_sender("conv", &gate, &sender));
     match state.admit_stop("conv", "t", true, || None) {
-        StopAction::Ready(agent, stopped, _) => {
+        StopAction::Ready(agent, _) => {
             assert!(std::ptr::addr_eq(agent.as_task(), sender.as_task()));
-            assert!(Arc::ptr_eq(&gate, &stopped) && stopped.is_stopped());
+            assert!(gate.is_stopped());
         }
         _ => panic!("the live sender must receive Cancel even after eviction"),
     }

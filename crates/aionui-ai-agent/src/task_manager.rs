@@ -12,6 +12,7 @@ use tracing::{debug, info, warn};
 use crate::active_lease::ActiveLeaseRegistry;
 use crate::agent_task::AgentInstance;
 use crate::error::AgentError;
+use crate::opening_reap::{OpeningPermit, OpeningReaps, Reap};
 use crate::runtime_token::{RuntimeTokenScope, RuntimeTokenService, TEAM_RUNTIME_TOKEN_SESSION_GENERATION};
 use crate::types::{AIONUI_RUNTIME_TOKEN_ENV, BuildTaskOptions, RuntimeCapabilities};
 
@@ -134,7 +135,10 @@ struct TaskSlot {
 }
 
 #[derive(Default, Debug)]
-pub(crate) struct OpeningApprovalSlot(std::sync::Mutex<OpeningApprovalState>);
+pub(crate) struct OpeningApprovalSlot {
+    state: std::sync::Mutex<OpeningApprovalState>,
+    reaps: OpeningReaps,
+}
 
 #[derive(Default, Debug)]
 struct OpeningApprovalState {
@@ -142,15 +146,47 @@ struct OpeningApprovalState {
     stopped: tokio_util::sync::CancellationToken,
     attempted: bool,
     warmed: bool,
+    permit: Option<OpeningPermit>,
+    reap: Option<Reap>,
     agent: std::sync::Weak<crate::manager::acp::AcpAgentManager>,
 }
 
+impl OpeningApprovalState {
+    fn start_reap(&mut self, agent: &crate::manager::acp::AcpAgentManager) -> Option<Reap> {
+        if let Some(permit) = self.permit.take() {
+            agent.disable_bound_approvals();
+            self.reap = Some(agent.reap_provisional(permit));
+        }
+        self.reap.clone()
+    }
+}
+
 impl OpeningApprovalSlot {
+    pub(crate) async fn reserve(&self, id: &str) -> Result<OpeningPermit, AgentError> {
+        self.reaps.reserve(id).await
+    }
+
+    fn ready(&self) -> Result<(), AgentError> {
+        let mut state = self.state.lock().unwrap();
+        if state.retired && state.reap.is_some() {
+            return Err(AgentError::conflict("ACP task retired during warmup"));
+        }
+        // The ready cell is now published. All later retirement follows the
+        // existing ready-task path.
+        if let Some(permit) = state.permit.take() {
+            permit.ready();
+        }
+        Ok(())
+    }
+
     /// OnceCell serializes builders. A retry gets a fresh generation. A Stop
     /// between initial slot reservation and the first poll already belongs to this one.
     fn begin_attempt(&self, turn_stop: Option<&std::sync::atomic::AtomicBool>) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         if state.attempted {
+            // The prior attempt has finished reaping before a retry enters.
+            state.agent = Default::default();
+            state.reap = None;
             state.stopped = Default::default();
         }
         if turn_stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Acquire)) {
@@ -161,7 +197,7 @@ impl OpeningApprovalSlot {
     }
 
     pub(crate) fn stop(&self) {
-        let state = self.0.lock().unwrap();
+        let state = self.state.lock().unwrap();
         if state.warmed {
             if let Some(agent) = state.agent.upgrade() {
                 agent.stop_bound_approvals();
@@ -176,31 +212,46 @@ impl OpeningApprovalSlot {
         }
     }
 
-    pub(crate) fn publish(
+    pub(crate) async fn publish(
         &self,
         agent: &Arc<crate::manager::acp::AcpAgentManager>,
+        mut permit: OpeningPermit,
     ) -> Result<tokio_util::sync::CancellationToken, AgentError> {
-        let mut state = self.0.lock().unwrap();
-        if state.retired || state.stopped.is_cancelled() {
-            drop(state);
-            tokio::spawn(agent.kill_and_wait(None));
-            return Err(AgentError::conflict("ACP task retired during warmup"));
-        }
-        state.agent = Arc::downgrade(agent);
-        Ok(state.stopped.clone())
+        let reap = {
+            let mut state = self.state.lock().unwrap();
+            if !state.retired && !state.stopped.is_cancelled() {
+                permit.publish();
+                state.permit = Some(permit);
+                state.reap = None;
+                state.agent = Arc::downgrade(agent);
+                return Ok(state.stopped.clone());
+            }
+            let reap = agent.reap_provisional(permit);
+            state.reap = Some(reap.clone());
+            reap
+        };
+        reap.wait().await?;
+        Err(AgentError::conflict("ACP task retired during warmup"))
     }
 
-    pub(crate) fn unpublish(&self, agent: &Arc<crate::manager::acp::AcpAgentManager>) -> bool {
-        let mut state = self.0.lock().unwrap();
+    pub(crate) fn reap(&self, agent: &Arc<crate::manager::acp::AcpAgentManager>) -> Option<Reap> {
+        let mut state = self.state.lock().unwrap();
         if state.agent.ptr_eq(&Arc::downgrade(agent)) {
-            state.agent = Default::default();
-            return true;
+            state.start_reap(agent)
+        } else {
+            None
         }
-        false
+    }
+
+    fn wait_for_reap(&self) -> Option<BoxFuture<'static, ()>> {
+        let reap = self.state.lock().unwrap().reap.clone()?;
+        Some(Box::pin(async move {
+            let _ = reap.wait().await;
+        }))
     }
 
     pub(crate) fn finish_warmup(&self) -> Result<(), AgentError> {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         if state.retired || state.stopped.is_cancelled() {
             Err(AgentError::conflict("ACP task retired during warmup"))
         } else {
@@ -212,11 +263,16 @@ impl OpeningApprovalSlot {
 
 impl TaskSlot {
     fn retire(&self) -> Option<AgentInstance> {
-        let mut state = self.opening.0.lock().unwrap();
+        let mut state = self.opening.state.lock().unwrap();
         state.retired = true;
         state.stopped.cancel();
-        let opening = std::mem::take(&mut state.agent).upgrade();
+        let opening = state.agent.upgrade();
         if let Some(agent) = &opening {
+            if state.start_reap(agent).is_some() {
+                // A provisional reap owns the exact child and the admission
+                // for its successor, even when this map entry is removed.
+                return None;
+            }
             agent.disable_bound_approvals();
         }
         self.ready
@@ -229,6 +285,7 @@ impl TaskSlot {
 /// Default implementation of [`IWorkerTaskManager`] using a concurrent hash map.
 pub struct WorkerTaskManagerImpl {
     tasks: DashMap<String, Arc<TaskSlot>>,
+    opening_reaps: OpeningReaps,
     factory: AgentFactory,
     active_leases: Arc<ActiveLeaseRegistry>,
     runtime_token_service: Option<Arc<RuntimeTokenService>>,
@@ -242,6 +299,7 @@ impl WorkerTaskManagerImpl {
     pub fn new_with_active_leases(factory: AgentFactory, active_leases: Arc<ActiveLeaseRegistry>) -> Self {
         Self {
             tasks: DashMap::new(),
+            opening_reaps: Default::default(),
             factory,
             active_leases,
             runtime_token_service: None,
@@ -316,7 +374,7 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
         if let Some(slot) = self.tasks.get(conversation_id) {
             if let Some(managed) = slot.ready.get() {
                 visit(&managed.agent, false);
-            } else if let Some(agent) = slot.opening.0.lock().unwrap().agent.upgrade() {
+            } else if let Some(agent) = slot.opening.state.lock().unwrap().agent.upgrade() {
                 visit(&AgentInstance::Acp(agent), true);
             }
         }
@@ -356,7 +414,19 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
         // synchronous and side-effect-free — only an empty OnceCell is
         // allocated on the miss path, so concurrent callers for the same id
         // all end up holding the same `Arc<OnceCell>`.
-        let slot = self.tasks.entry(conversation_id.to_owned()).or_default().clone();
+        let slot = self
+            .tasks
+            .entry(conversation_id.to_owned())
+            .or_insert_with(|| {
+                Arc::new(TaskSlot {
+                    ready: OnceCell::new(),
+                    opening: Arc::new(OpeningApprovalSlot {
+                        state: Default::default(),
+                        reaps: self.opening_reaps.clone(),
+                    }),
+                })
+            })
+            .clone();
 
         // `OnceCell::get_or_try_init` serialises concurrent initialisers:
         // the first caller to reach it runs the factory, every other caller
@@ -368,6 +438,7 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
         let managed = slot
             .ready
             .get_or_try_init(|| async move {
+                opening.reaps.wait_previous(conversation_id).await?;
                 opening.begin_attempt(options.opening_turn_stop.as_deref());
                 options.opening_approval_slot = Some(opening);
                 let agent = factory(options).await?;
@@ -377,6 +448,7 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
                 })
             })
             .await?;
+        slot.opening.ready()?;
         Ok(managed.agent.clone())
     }
 
@@ -424,6 +496,9 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
             if let Some(agent) = agent {
                 return agent.kill_and_wait(reason);
             }
+            if let Some(reap) = slot.opening.wait_for_reap() {
+                return reap;
+            }
             return Box::pin(async move {
                 match slot
                     .ready
@@ -454,6 +529,7 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
         self.invalidate_runtime_tokens(id);
         slot.retire()
             .map(|agent| agent.kill_and_wait(Some(AgentKillReason::UserCancelTimeout)))
+            .or_else(|| slot.opening.wait_for_reap())
     }
 
     async fn clear(&self) {
@@ -466,6 +542,8 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
                 info!(conversation_id = %id, "Clearing agent task");
                 if let Some(agent) = agent {
                     waits.push(agent.kill_and_wait(None));
+                } else if let Some(reap) = slot.opening.wait_for_reap() {
+                    waits.push(reap);
                 }
             }
         }

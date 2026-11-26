@@ -429,8 +429,8 @@ impl AcpProtocol {
         req: PromptRequest,
         turn_id: Option<&str>,
         hidden: Option<&CaptureGuard<'_, HiddenInputStage>>,
-        submission: tokio::sync::MutexGuard<'_, ()>,
-    ) -> Result<PromptResponse, AcpError> {
+        gate: &crate::types::TurnDispatch,
+    ) -> Result<Option<PromptResponse>, AcpError> {
         // A failure observed before handing the prompt to the SDK retains the
         // existing retry policy. After handoff there is no delivery receipt:
         // connection loss cannot prove that the agent did not execute it.
@@ -455,17 +455,20 @@ impl AcpProtocol {
             let relay = self.relay.clone();
             let turn_id = turn_id.to_owned();
             let reply_turn = turn_id.clone();
-            let registered = self.relay.begin_prompt(&sid, &turn_id, || {
-                let sent = send();
-                let id = sent.id().clone();
-                let registered = sent.on_receiving_result(async move |result| {
-                    relay.end_prompt(&reply_turn);
-                    let _ = tx.send(result);
-                    Ok(())
-                });
-                (id, registered)
-            });
-            drop(submission);
+            let Some(registered) = gate.handoff(|| {
+                self.relay.begin_prompt(&sid, &turn_id, || {
+                    let sent = send();
+                    let id = sent.id().clone();
+                    let registered = sent.on_receiving_result(async move |result| {
+                        relay.end_prompt(&reply_turn);
+                        let _ = tx.send(result);
+                        Ok(())
+                    });
+                    (id, registered)
+                })
+            }) else {
+                return Ok(None);
+            };
             let result = match registered {
                 Ok(()) => rx
                     .await
@@ -475,14 +478,15 @@ impl AcpProtocol {
             self.relay.end_prompt(&turn_id);
             result
         } else {
-            let sent = send();
-            drop(submission);
+            let Some(sent) = gate.handoff(send) else {
+                return Ok(None);
+            };
             sent.block_task().await
         };
         if !self.private_peer_diagnostics() {
             log_agent_response(method, &json_or_err(&rsp));
         }
-        rsp.map_err(|err| {
+        rsp.map(Some).map_err(|err| {
             let transport_closed = agent_client_protocol::is_incoming_transport_closed(&err) || !self.is_connected();
             self.map_sdk_error(err, method).after_prompt_dispatch(transport_closed)
         })
