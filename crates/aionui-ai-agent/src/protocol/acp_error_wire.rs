@@ -60,7 +60,7 @@ struct ProviderCause {
 #[derive(Deserialize)]
 struct ResponseEnvelope<'a> {
     jsonrpc: String,
-    id: RequestId,
+    id: Option<RequestId>,
     #[serde(default, borrow)]
     error: Option<&'a RawValue>,
     #[serde(default, deserialize_with = "member_present")]
@@ -147,19 +147,23 @@ fn sanitize_aelix_reply(
     if !raw.trim_start().starts_with('{') {
         return None;
     }
-    let envelope: ResponseEnvelope<'_> = serde_json::from_str(raw).ok()?;
-    if envelope.jsonrpc != "2.0" || envelope.id == RequestId::Null {
-        return None;
-    }
+    let envelope = match serde_json::from_str::<ResponseEnvelope<'_>>(raw) {
+        Ok(envelope) if envelope.jsonrpc == "2.0" => envelope,
+        _ => {
+            let (id, kind) = malformed_version_reply(raw)?;
+            return correlate(&id).then(|| kind.redact(id, false, false).to_string());
+        }
+    };
+    let id = envelope.id.filter(|id| *id != RequestId::Null)?;
     let Some(error) = envelope.error else {
         if !envelope.method && envelope.result && normalized.is_some_and(|value| value.get("error").is_none()) {
-            correlate(&envelope.id);
+            correlate(&id);
         }
         return None;
     };
     if !error.get().trim_start().starts_with('{') {
         return is_refusal_sequence(error)
-            .then(|| malformed_refusal_reply(envelope.id, envelope.method, envelope.result).to_string());
+            .then(|| malformed_refusal_reply(id, envelope.method, envelope.result).to_string());
     }
     // Identify the error from the raw code independently of data. A duplicated
     // data member or tag is ambiguous, so it cannot opt out of redaction.
@@ -168,18 +172,13 @@ fn sanitize_aelix_reply(
     let data = raw_error_data(error);
     let hybrid = envelope.method || envelope.result;
     if header.code == -32004 {
-        if has_message && !hybrid && !correlate(&envelope.id) {
+        if has_message && !hybrid && !correlate(&id) {
             return None;
         }
         let reply = if has_message {
-            refusal_reply(
-                envelope.id,
-                envelope.method,
-                envelope.result,
-                data.and_then(wire_refusal),
-            )
+            refusal_reply(id, envelope.method, envelope.result, data.and_then(wire_refusal))
         } else {
-            malformed_refusal_reply(envelope.id, envelope.method, envelope.result)
+            malformed_refusal_reply(id, envelope.method, envelope.result)
         };
         return Some(reply.to_string());
     }
@@ -188,22 +187,14 @@ fn sanitize_aelix_reply(
     }
     if header.code != -33002 || is_unrelated_provider_kind(raw_error_kind(data).as_deref()) {
         if !hybrid && normalized.is_some_and(|value| value["error"]["message"].is_string()) {
-            correlate(&envelope.id);
+            correlate(&id);
         }
         return None;
     }
-    if !hybrid && !correlate(&envelope.id) {
+    if !hybrid && !correlate(&id) {
         return None;
     }
-    Some(
-        provider_reply(
-            envelope.id,
-            envelope.method,
-            envelope.result,
-            data.and_then(wire_provider_cause),
-        )
-        .to_string(),
-    )
+    Some(provider_reply(id, envelope.method, envelope.result, data.and_then(wire_provider_cause)).to_string())
 }
 
 fn provider_reply(id: RequestId, method: bool, result: bool, cause: Option<Value>) -> Value {
@@ -270,6 +261,7 @@ pub(super) enum PublicReply {
     ProviderFailure,
     Refusal,
     MalformedRefusal,
+    MalformedVersion { provider_failure: bool },
 }
 
 impl PublicReply {
@@ -286,13 +278,43 @@ impl PublicReply {
             Self::ProviderFailure => provider_reply(id, method, result, None),
             Self::Refusal => refusal_reply(id, method, result, None),
             Self::MalformedRefusal => malformed_refusal_reply(id, method, result),
+            // Keep the existing generic provider classification for a
+            // malformed header on a -33002 reply.
+            Self::MalformedVersion { provider_failure: true } => provider_reply(id, false, false, None),
+            Self::MalformedVersion {
+                provider_failure: false,
+            } => refusal_reply(id, false, false, None),
         }
     }
 }
 
+pub(super) fn malformed_version_reply(line: &str) -> Option<(RequestId, PublicReply)> {
+    // Keep correlation independent of the version and peer payload. A failed
+    // session open may be waiting on an unbounded SDK reply.
+    #[derive(Deserialize)]
+    struct Version {
+        jsonrpc: String,
+    }
+
+    let members: BTreeMap<String, &RawValue> = serde_json::from_str(line).ok()?;
+    let raw_error = members.get("error")?;
+    if serde_json::from_str::<Version>(line).is_ok_and(|v| v.jsonrpc == "2.0") {
+        return None;
+    }
+    let id: RequestId = serde_json::from_str(members.get("id")?.get()).ok()?;
+    let provider_failure = serde_json::from_str::<BTreeMap<String, &RawValue>>(raw_error.get())
+        .ok()
+        .and_then(|error| serde_json::from_str::<i32>(error.get("code")?.get()).ok())
+        == Some(-33002);
+    (id != RequestId::Null).then_some((id, PublicReply::MalformedVersion { provider_failure }))
+}
+
 pub(super) fn normalized_public_reply(reply: &Value, raw: Option<&str>) -> Option<(RequestId, PublicReply)> {
     if reply["jsonrpc"] != "2.0" {
-        return None;
+        let id = RequestId::deserialize(&reply["id"]).ok()?;
+        let error = reply.get("error")?;
+        let provider_failure = error["code"].as_i64() == Some(-33002);
+        return (id != RequestId::Null).then_some((id, PublicReply::MalformedVersion { provider_failure }));
     }
     let error = &reply["error"];
     let kind = if error.get(0).and_then(Value::as_i64) == Some(-32004) {
@@ -325,6 +347,9 @@ fn raw_reply_allows_unrelated_provider_kind(line: &str) -> bool {
 }
 
 pub(super) fn undecodable_public_reply(line: &str) -> Option<(RequestId, PublicReply)> {
+    if let Some(reply) = malformed_version_reply(line) {
+        return Some(reply);
+    }
     // Like the SDK's Value decoder, the maps keep the last occurrence of a
     // header member. RawValue lets us read those headers even when a number
     // inside the error data is out of range for Value.
@@ -366,7 +391,12 @@ fn sanitize_normalized_aelix_reply(
     };
     let method = reply.get("method").is_some();
     let result = reply.get("result").is_some();
-    if !matches!(kind, PublicReply::MalformedRefusal) && !method && !result && !correlate(&id) {
+    let settles_request = match kind {
+        PublicReply::MalformedVersion { .. } => true,
+        PublicReply::MalformedRefusal => false,
+        _ => !method && !result,
+    };
+    if settles_request && !correlate(&id) {
         return false;
     }
     // Value can synthesize replies or collapse ambiguous keys. Keep only the
@@ -634,6 +664,43 @@ mod tests {
         let (output, completed) = sanitize_public_errors(line.clone(), serde_json::from_str(&line).ok(), None);
         assert_eq!(output, line);
         assert!(completed.is_empty());
+    }
+
+    #[test]
+    fn malformed_reply_version_redacts_and_completes_only_pending_aelix_requests() {
+        for version in [
+            r#""jsonrpc":2,"#,
+            "",
+            r#""jsonrpc":{},"#,
+            r#""jsonrpc":2,"jsonrpc":"2.0","#,
+        ] {
+            let line = format!(
+                r#"{{{version}"id":1,"error":{{"code":-32004,"message":"/private/message","data":{{"secret":1e400}}}}}}"#
+            );
+            let normalized = serde_json::from_str(&line).ok();
+            let (rewritten, completed) = sanitize_public_errors(
+                line.clone(),
+                normalized.clone(),
+                Some(&|id| *id == RequestId::Number(1)),
+            );
+            assert_eq!(completed, HashSet::from([RequestId::Number(1)]), "{version}");
+            assert_eq!(
+                serde_json::from_str::<Value>(&rewritten).unwrap(),
+                json!({"jsonrpc":"2.0","id":1,"error":{"code":-32004,"message":ACP_REQUEST_FAILED}})
+            );
+            let (unrelated, completed) = sanitize_public_errors(line.clone(), normalized, Some(&|_| false));
+            assert_eq!(unrelated, line);
+            assert!(completed.is_empty());
+        }
+        let line = session_refusal_line(r#"{"kind":"profile_unavailable","profile":"quiet"}"#)
+            .replace(r#""jsonrpc":"2.0""#, r#""jsonrpc":2"#);
+        let (rewritten, _) = sanitize_public_errors(line.clone(), serde_json::from_str(&line).ok(), Some(&|_| true));
+        assert_eq!(
+            serde_json::from_str::<Value>(&rewritten).unwrap()["error"],
+            json!({"code":-32004,"message":ACP_REQUEST_FAILED})
+        );
+        let (legacy_other_peer, _) = sanitize_public_errors(line.clone(), serde_json::from_str(&line).ok(), None);
+        assert_eq!(legacy_other_peer, line);
     }
 
     fn project_aelix_reply(line: String, normalized: Option<Value>) -> String {

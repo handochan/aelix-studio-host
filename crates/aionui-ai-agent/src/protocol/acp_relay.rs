@@ -629,6 +629,14 @@ impl RelayConnection {
             }
             return Some(IncomingFrame::Sdk("{}".into()));
         };
+        if header.method.is_some()
+            && self.is_aelix_peer()
+            && let Some(id) = header.id.as_ref()
+            && self.legacy_request_pending(id)
+            && super::acp_error_wire::malformed_version_reply(&line).is_some_and(|(reply_id, _)| reply_id == *id)
+        {
+            return self.finish_standard_reply(id, line);
+        }
         let method = header.method_name();
         if let Some(name) = method.as_deref()
             && name.starts_with("_aelix/host/")
@@ -694,6 +702,9 @@ impl RelayConnection {
         }
         // When strict header parsing leaves no ID, only a public Aelix
         // reply can use the fallback, and its ID must be a standard request.
+        if let Some((id, _)) = super::acp_error_wire::malformed_version_reply(line) {
+            return Some(id);
+        }
         match serde_json::from_str::<Value>(line) {
             Ok(reply) if reply.get("method").is_none() && reply.get("result").is_none() => {
                 super::acp_error_wire::normalized_public_reply(&reply, Some(line)).map(|(id, _)| id)

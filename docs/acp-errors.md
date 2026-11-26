@@ -89,6 +89,12 @@ connection could expose the peer message and unfiltered data. The existing
 [Prompt model precondition](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/wire/errors.py#L67-L80) ·
 [Extension management refusals](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/runtime/extensions.py#L53-L86)
 
+A version-invalid Aelix refusal with an error member and a pending standard
+request ID completes that request with a host-authored `-32004` and omits
+`data`. This discards the peer bytes before tracing and settles the request
+even when the peer sends no replacement reply. A recognized provider failure
+keeps its existing generic `-33002` classification.
+
 Use the following envelope at `message.stream` `data.data`, history `tips`
 `content.error`, and HTTP 502 `details`. The examples in the table replace
 the entire `data` member.
