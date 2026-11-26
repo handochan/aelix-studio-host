@@ -619,7 +619,7 @@ impl RelayConnection {
             .is_some_and(|prompt| prompt.receiving_on_wire);
         let frame_bytes = line.len();
         let Ok(header) = serde_json::from_str::<FrameHeader>(&line) else {
-            if let Some(id) = self.provider_reply_id_without_wire_id(&line) {
+            if let Some(id) = self.public_reply_id_without_wire_id(&line) {
                 return self.finish_standard_reply(&id, line);
             }
             // ACP stdio uses one JSON object per line. Never pass a batch or
@@ -658,7 +658,7 @@ impl RelayConnection {
             return Some(IncomingFrame::Sdk(line));
         }
         let Some(id) = header.id else {
-            if let Some(id) = self.provider_reply_id_without_wire_id(&line) {
+            if let Some(id) = self.public_reply_id_without_wire_id(&line) {
                 return self.finish_standard_reply(&id, line);
             }
             return Some(IncomingFrame::Sdk(line));
@@ -688,17 +688,17 @@ impl RelayConnection {
         Some(IncomingFrame::Sdk(sdk_ack(&id)))
     }
 
-    fn provider_reply_id_without_wire_id(&self, line: &str) -> Option<RequestId> {
+    fn public_reply_id_without_wire_id(&self, line: &str) -> Option<RequestId> {
         if !self.is_aelix_peer() {
             return None;
         }
-        // When strict header parsing leaves no ID, only an Aelix provider
+        // When strict header parsing leaves no ID, only a public Aelix
         // reply can use the fallback, and its ID must be a standard request.
         match serde_json::from_str::<Value>(line) {
             Ok(reply) if reply.get("method").is_none() && reply.get("result").is_none() => {
-                super::acp_error_wire::normalized_provider_reply_id(&reply, Some(line))
+                super::acp_error_wire::normalized_public_reply(&reply, Some(line)).map(|(id, _)| id)
             }
-            Err(_) => super::acp_error_wire::undecodable_provider_reply_id(line),
+            Err(_) => super::acp_error_wire::undecodable_public_reply(line).map(|(id, _)| id),
             Ok(_) => None,
         }
     }

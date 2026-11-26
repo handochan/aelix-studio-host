@@ -15,7 +15,7 @@ use crate::runtime_completion::RuntimeCompletionPublisher;
 use crate::runtime_persistence::{RuntimePersistenceCoordinator, RuntimeWriteKind};
 use crate::runtime_state::ConversationRuntimeStateService;
 use aionui_api_types::{
-    ASSISTANT_MCP_BINDING_CHANGED_EVENT, ApprovalCheckResponse, AssistantConversationOverridesRequest,
+    ASSISTANT_MCP_BINDING_CHANGED_EVENT, AgentErrorCode, ApprovalCheckResponse, AssistantConversationOverridesRequest,
     AssistantMcpBindingChanged, CancelConversationResponse, CloneConversationRequest, ConfirmRequest,
     ConfirmationListResponse, ConversationArtifactKind, ConversationArtifactListResponse, ConversationArtifactResponse,
     ConversationArtifactStatus, ConversationListResponse, ConversationMcpStatus, ConversationMcpStatusKind,
@@ -4339,8 +4339,16 @@ impl ConversationService {
         };
 
         let msg_id = row.msg_id.clone().unwrap_or_else(|| row.id.clone());
-        let content_value: serde_json::Value =
-            serde_json::from_str(&row.content).unwrap_or_else(|_| serde_json::Value::String(row.content.clone()));
+        let (event_type, content_value) = if err.code() == Some(AgentErrorCode::UserAgentOperationRefused) {
+            // A refusal during session open precedes StreamRelay. Publish
+            // the same structured terminal event a prompt refusal would use.
+            ("error", serde_json::json!(err.stream_error()))
+        } else {
+            (
+                row.r#type.as_str(),
+                serde_json::from_str(&row.content).unwrap_or_else(|_| serde_json::Value::String(row.content.clone())),
+            )
+        };
         self.broadcaster.broadcast(WebSocketMessage::new(
             "message.stream",
             serde_json::json!({
@@ -4348,7 +4356,7 @@ impl ConversationService {
                 "conversation_id": row.conversation_id,
                 "msg_id": msg_id,
                 "turn_id": turn_id,
-                "type": row.r#type,
+                "type": event_type,
                 "data": content_value,
                 "position": row.position,
                 "status": row.status,

@@ -1743,6 +1743,63 @@ mod tests {
     }
 
     #[test]
+    fn projected_session_refusal_is_safe_in_sdk_trace() {
+        use agent_client_protocol::schema::v1::SessionId;
+        use serde_json::{Value, json};
+
+        let log = capture_logs(tracing::Level::TRACE, || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (send, receive) = mpsc::channel(1);
+                let outgoing = futures_util::sink::unfold(send, |send, line: String| async move {
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    let refusal = json!({"jsonrpc":"2.0","id":request["id"],"diagnostic":"/private/envelope",
+                        "error":{"code":-32004,"message":"/private/message",
+                            "data":{"kind":"profile_unavailable","profile":"quiet"}}});
+                    let (line, completed) = super::super::acp_error_wire::sanitize_public_errors(
+                        refusal.to_string(),
+                        Some(refusal),
+                        Some(&|_| true),
+                    );
+                    assert_eq!(completed.len(), 1);
+                    send.send(Ok(line)).await.unwrap();
+                    Ok::<_, std::io::Error>(send)
+                });
+                let incoming = futures_util::stream::unfold(receive, |mut receive| async {
+                    receive.recv().await.map(|line| (line, receive))
+                });
+                let lines = Lines::new(Box::pin(outgoing), Box::pin(incoming));
+                Client
+                    .builder()
+                    .connect_with(lines, async move |connection: ConnectionTo<Agent>| {
+                        let error = connection
+                            .send_request(LoadSessionRequest::new(SessionId::new("s"), "/workspace"))
+                            .block_task()
+                            .await
+                            .unwrap_err();
+                        assert_eq!(i32::from(error.code), -32004);
+                        assert_eq!(
+                            error.data,
+                            Some(json!({"kind":"profile_unavailable","profile":"quiet"}))
+                        );
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+            });
+        });
+        assert!(
+            log.lines()
+                .any(|line| line.contains("Received JSON-RPC message") && line.contains("profile_unavailable"))
+        );
+        assert!(!log.contains("/private/message"));
+        assert!(!log.contains("/private/envelope"));
+    }
+
+    #[test]
     fn replay_suppression_guard_sets_and_clears_flag() {
         let flag = AtomicBool::new(false);
         assert!(!flag.load(Ordering::Acquire));

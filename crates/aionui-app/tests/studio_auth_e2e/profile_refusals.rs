@@ -1,0 +1,196 @@
+use super::*;
+
+fn refusal_body(data: Value) -> Value {
+    let mut body = json!({
+        "message": "The Agent cannot perform this operation",
+        "protocol_code": -32004,
+        "code": "USER_AGENT_OPERATION_REFUSED",
+        "ownership": "user_agent",
+        "detail": "ACP request failed",
+        "retryable": false,
+        "feedback_recommended": false
+    });
+    if !data.is_null() {
+        body["data"] = data;
+    }
+    body
+}
+
+#[tokio::test]
+async fn protected_session_load_refusals_reach_studio() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    std::fs::write(dir.join("relay-calls.host-bytes-enabled"), "").unwrap();
+    let host = start_relay_host(dir, fixture(dir).await).await;
+    let reselection = json!({
+        "kind": "profile_reselection_required", "reason": "unanswered",
+        "recovery": {"action":"restore-original-and-reopen", "original":{
+            "name":"quiet", "scope":"user",
+            "revision":"sha256:1db1f5963ef9139b31457b3d0d9ca7cf56ccda47688c029724745b86195f0c2a"
+        }}
+    });
+    let valid = [
+        reselection,
+        json!({"kind":"profile_unavailable","profile":"quiet"}),
+        json!({"kind":"restrictions_unenforceable","methods":["agents/use","tools/set_active"]}),
+        json!({"kind":"runtime_control_required","required":1}),
+        json!({"kind":"managed_extension_conflict"}),
+        json!({"kind":"managed_extension_not_applied","reason":"unexpectedly_loaded"}),
+    ];
+    let mut cases: Vec<_> = valid
+        .into_iter()
+        .map(|public| {
+            let mut wire = public.clone();
+            if wire["kind"] == "managed_extension_not_applied" {
+                wire["extensionId"] = json!("operator:private-extension");
+            }
+            (wire.to_string(), public)
+        })
+        .collect();
+    cases.push((
+        r#"{"kind":"profile_reselection_required","reason":"invalid-record","recovery":{"action":"restore-original-and-reopen","original":"/private/profile.md","original":null}}"#.into(),
+        Value::Null,
+    ));
+    cases.push((
+        r#"{"kind":"runtime_control_required","required":1e400}"#.into(),
+        Value::Null,
+    ));
+    for (wire, public) in cases {
+        let id = create(&host, dir, "builtin-aelix").await;
+        let root = format!("{}/api/conversations/{id}", host.url);
+        ensure_and_discover(&host, &root).await;
+        host.tasks.kill_and_wait(&id, None).await;
+        let frame = format!(
+            r#"{{"jsonrpc":"2.0","id":"fixture-rpc-id","error":{{"code":-32004,"message":"private-h1-standard-refusal","data":{wire}}}}}"#
+        );
+        std::fs::write(dir.join("relay-calls.load-refusal"), frame).unwrap();
+        let expected = refusal_body(public);
+        let response = read(
+            host.client
+                .post(format!("{root}/runtime/ensure"))
+                .header(PRIVATE_HEADER, FIXTURE_TOKEN)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::BAD_GATEWAY,
+        )
+        .await;
+        assert_eq!(response["details"], expected, "{wire}");
+        let expected_tip = json!({
+            "type":"error", "content":expected["message"], "source":"send_failed",
+            "code":expected["code"], "details":expected["detail"], "error":expected
+        });
+        byte_grants::assert_studio_error(&host, &id, expected, expected_tip).await;
+        host.tasks.kill_and_wait(&id, None).await;
+    }
+}
+
+#[tokio::test]
+async fn legacy_session_load_refusal_reaches_http_details() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let host = start_relay_host(dir, fixture(dir).await).await;
+    let id = create(&host, dir, "custom-aelix").await;
+    let ensure = || {
+        host.client
+            .post(format!("{}/api/conversations/{id}/runtime/ensure", host.url))
+            .header(PRIVATE_HEADER, FIXTURE_TOKEN)
+    };
+    read(ensure().send().await.unwrap(), StatusCode::OK).await;
+    host.tasks.kill_and_wait(&id, None).await;
+    let data = json!({"kind":"profile_unavailable","profile":"quiet"});
+    let frame = json!({"jsonrpc":"2.0","id":"fixture-rpc-id","diagnostic":"/private/envelope",
+        "error":{"code":-32004,"message":"/private/message","data":data}});
+    std::fs::write(dir.join("relay-calls.load-refusal"), frame.to_string()).unwrap();
+    let rejected = read(ensure().send().await.unwrap(), StatusCode::BAD_GATEWAY).await;
+    assert_eq!(rejected["details"], refusal_body(data));
+}
+
+#[tokio::test]
+async fn protected_session_new_preserves_the_runtime_control_version() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    std::fs::write(dir.join("relay-calls.host-bytes-enabled"), "").unwrap();
+    let data = json!({"kind":"runtime_control_required","required":1});
+    std::fs::write(dir.join("relay-calls.recovery-fixture"), data.to_string()).unwrap();
+    let host = start_relay_host(dir, fixture(dir).await).await;
+    let id = create(&host, dir, "builtin-aelix").await;
+    let root = format!("{}/api/conversations/{id}", host.url);
+    let response = read(
+        host.client
+            .post(format!("{root}/runtime/ensure"))
+            .header(PRIVATE_HEADER, FIXTURE_TOKEN)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::BAD_GATEWAY,
+    )
+    .await;
+    assert_eq!(response["details"], refusal_body(data));
+}
+
+#[tokio::test]
+async fn protected_resource_relay_keeps_result_conflicts_and_code_only_errors() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    std::fs::write(dir.join("relay-calls.host-bytes-enabled"), "").unwrap();
+    std::fs::write(dir.join("relay-calls.resource-refusals"), "").unwrap();
+    let host = start_relay_host(dir, fixture(dir).await).await;
+    let id = create(&host, dir, "builtin-aelix").await;
+    let root = format!("{}/api/conversations/{id}", host.url);
+    let binding = ensure_and_discover(&host, &root).await;
+    let post = |method: &str, payload: Value| {
+        host.client
+            .post(format!("{root}/acp-extensions"))
+            .header(PRIVATE_HEADER, FIXTURE_TOKEN)
+            .json(&json!({"method":format!("_aelix/session/{method}"),"bindingId":binding,"payload":payload}))
+    };
+    let profile = json!({"name":"quiet","scope":"user","revision":format!("sha256:{}", "a".repeat(64))});
+    let request_id = "019aa123-0001-7000-8000-000000000001";
+    let conflict = read(
+        post("profiles/use", json!({"profile":profile,"requestId":request_id}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        conflict["data"]["result"],
+        json!({
+            "accepted":false,"reason":"profile-changed","recorded":profile,"candidate":null,"differences":[],
+            "recovery":{"action":"restore-original-and-reopen","original":profile}
+        })
+    );
+    let denied = read(
+        post(
+            "selections/set",
+            json!({"scope":"global","kind":"skill","changes":[{"key":"review","on":false}],
+            "requestId":request_id}),
+        )
+        .send()
+        .await
+        .unwrap(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    assert_eq!(
+        denied,
+        json!({"success":false,"code":"EXT_AGENT_ERROR",
+        "error":"ACP agent rejected the extension request","details":{"rpcCode":-33102}})
+    );
+    let unknown = read(
+        post("tools/set-active", json!({"names":[],"requestId":request_id}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::BAD_GATEWAY,
+    )
+    .await;
+    assert_eq!(
+        unknown,
+        json!({"success":false,"code":"EXT_OUTCOME_UNKNOWN",
+        "error":"ACP extension outcome is unknown","details":{"retryable":false}})
+    );
+    host.tasks.kill_and_wait(&id, None).await;
+}

@@ -527,12 +527,9 @@ async fn byte_grant_rpc_refusals_preserve_safe_studio_recovery_context() {
             json!({"kind":"restrictions_unenforceable","methods":[
                 "agents/use", sensitive, "tools/set_active", "permissions/set", "permissions/set"
             ]}),
-            json!({"kind":"restrictions_unenforceable","methods":["agents/use","tools/set_active","permissions/set"]}),
+            Value::Null,
         ),
-        (
-            json!({"kind":"profile_unavailable","profile":sensitive}),
-            json!({"kind":"profile_unavailable","profile":"saved session profile"}),
-        ),
+        (json!({"kind":"profile_unavailable","profile":sensitive}), Value::Null),
         (
             json!({"kind":"extension_owned_by_launch","source":sensitive}),
             json!({"kind":"extension_owned_by_launch","source":"launch-managed extension"}),
@@ -553,7 +550,11 @@ async fn byte_grant_rpc_refusals_preserve_safe_studio_recovery_context() {
         .await;
         assert_eq!(rejection["code"], "USER_AGENT_OPERATION_REFUSED");
         assert_eq!(rejection["details"]["protocol_code"], -32004);
-        assert_eq!(rejection["details"]["data"], expected);
+        if expected.is_null() {
+            assert!(rejection["details"].get("data").is_none());
+        } else {
+            assert_eq!(rejection["details"]["data"], expected);
+        }
         assert!(!rejection.to_string().contains("private-h1-"));
         assert!(!rejection.to_string().contains("private-extension.py"));
         host.tasks.kill_and_wait(&id, None).await;
@@ -857,6 +858,11 @@ async fn provider_causes_survive_studio_http_error_mapping() {
 }
 
 async fn assert_studio_turn_error(host: &StudioHost, id: &str, expected: Value) {
+    let expected_tip = json!({"type": "error", "content": expected["message"], "error": expected});
+    assert_studio_error(host, id, expected, expected_tip).await;
+}
+
+pub(super) async fn assert_studio_error(host: &StudioHost, id: &str, expected: Value, expected_tip: Value) {
     let root = format!("{}/api/conversations/{id}", host.url);
     let mut upgrade = host.upgrade();
     upgrade
@@ -923,8 +929,5 @@ async fn assert_studio_turn_error(host: &StudioHost, id: &str, expected: Value) 
     let tip = tips.next().expect("the completed error must be in history");
     assert!(tips.next().is_none(), "duplicate error tip");
     assert_eq!(live_error, expected);
-    assert_eq!(
-        tip["content"],
-        json!({"type": "error", "content": expected["message"], "error": expected}),
-    );
+    assert_eq!(tip["content"], expected_tip);
 }

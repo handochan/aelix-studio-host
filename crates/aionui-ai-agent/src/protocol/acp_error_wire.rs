@@ -10,7 +10,8 @@ use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
 use serde_json::{Value, json, value::RawValue};
 
 use super::error::{
-    ACP_REQUEST_FAILED, MODEL_SELECTION_REQUIRED, TURN_FAILED_AFTER_DISPATCH, safe_provider_cause, turn_failure_data,
+    ACP_REQUEST_FAILED, MODEL_SELECTION_REQUIRED, TURN_FAILED_AFTER_DISPATCH, safe_application_data,
+    safe_provider_cause, turn_failure_data,
 };
 
 #[derive(Deserialize, Serialize)]
@@ -73,10 +74,10 @@ fn member_present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D:
 }
 
 #[derive(Deserialize)]
-struct ErrorHeader {
+struct ErrorHeader<'a> {
     code: i32,
-    #[serde(rename = "message")]
-    _message: String,
+    #[serde(default, borrow)]
+    message: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -90,11 +91,11 @@ struct ErrorTag {
     kind: String,
 }
 
-fn raw_provider_data(error: &RawValue) -> Option<&RawValue> {
+fn raw_error_data(error: &RawValue) -> Option<&RawValue> {
     serde_json::from_str::<ErrorData<'_>>(error.get()).ok()?.data
 }
 
-fn raw_provider_kind(data: Option<&RawValue>) -> Option<String> {
+fn raw_error_kind(data: Option<&RawValue>) -> Option<String> {
     let data = data?.get();
     if !data.trim_start().starts_with('{') {
         return None;
@@ -113,7 +114,13 @@ fn wire_reply(raw: &str, code: i32) -> Option<WireReply<'_>> {
 
 fn valid_model_selection_refusal(raw: &str) -> bool {
     wire_reply(raw, -32004)
-        .and_then(|reply| serde_json::from_str::<ModelSelectionRefusal>(reply.error.data?.get()).ok())
+        .and_then(|reply| reply.error.data)
+        .is_some_and(valid_model_selection_data)
+}
+
+fn valid_model_selection_data(raw: &RawValue) -> bool {
+    serde_json::from_str::<ModelSelectionRefusal>(raw.get())
+        .ok()
         .is_some_and(|data| data.kind == MODEL_SELECTION_REQUIRED && data.config_id == "model" && !data.retryable)
 }
 
@@ -132,7 +139,7 @@ fn wire_provider_cause(data: &RawValue) -> Option<Value> {
     safe_provider_cause(&cause.kind, cause.retryable)
 }
 
-fn sanitize_provider_reply(
+fn sanitize_aelix_reply(
     raw: &str,
     normalized: Option<&Value>,
     correlate: &mut dyn FnMut(&RequestId) -> bool,
@@ -151,14 +158,35 @@ fn sanitize_provider_reply(
         return None;
     };
     if !error.get().trim_start().starts_with('{') {
-        return None;
+        return is_refusal_sequence(error)
+            .then(|| malformed_refusal_reply(envelope.id, envelope.method, envelope.result).to_string());
     }
     // Identify the error from the raw code independently of data. A duplicated
     // data member or tag is ambiguous, so it cannot opt out of redaction.
-    let header: ErrorHeader = serde_json::from_str(error.get()).ok()?;
-    let data = raw_provider_data(error);
+    let header: ErrorHeader<'_> = serde_json::from_str(error.get()).ok()?;
+    let has_message = header.message.is_some_and(is_string);
+    let data = raw_error_data(error);
     let hybrid = envelope.method || envelope.result;
-    if header.code != -33002 || is_unrelated_provider_kind(raw_provider_kind(data).as_deref()) {
+    if header.code == -32004 {
+        if has_message && !hybrid && !correlate(&envelope.id) {
+            return None;
+        }
+        let reply = if has_message {
+            refusal_reply(
+                envelope.id,
+                envelope.method,
+                envelope.result,
+                data.and_then(wire_refusal),
+            )
+        } else {
+            malformed_refusal_reply(envelope.id, envelope.method, envelope.result)
+        };
+        return Some(reply.to_string());
+    }
+    if !has_message {
+        return None;
+    }
+    if header.code != -33002 || is_unrelated_provider_kind(raw_error_kind(data).as_deref()) {
         if !hybrid && normalized.is_some_and(|value| value["error"]["message"].is_string()) {
             correlate(&envelope.id);
         }
@@ -179,9 +207,40 @@ fn sanitize_provider_reply(
 }
 
 fn provider_reply(id: RequestId, method: bool, result: bool, cause: Option<Value>) -> Value {
-    let mut reply = json!({"jsonrpc":"2.0", "id":id, "error":{
-        "code": -33002, "message": ACP_REQUEST_FAILED, "data": turn_failure_data(cause),
-    }});
+    redacted_reply(id, method, result, -33002, Some(turn_failure_data(cause)))
+}
+
+fn refusal_reply(id: RequestId, method: bool, result: bool, data: Option<Value>) -> Value {
+    redacted_reply(id, method, result, -32004, data)
+}
+
+fn malformed_refusal_reply(id: RequestId, method: bool, result: bool) -> Value {
+    // Preserve SDK rejection of an invalid message without exposing its bytes.
+    let mut reply = refusal_reply(id, method, result, None);
+    reply["error"]["message"] = Value::Null;
+    reply
+}
+
+fn is_string(raw: &RawValue) -> bool {
+    serde_json::from_str::<String>(raw.get()).is_ok()
+}
+
+fn is_refusal_sequence(raw: &RawValue) -> bool {
+    // The SDK's Error struct accepts positional arrays. They are not JSON-RPC
+    // error objects and must not carry peer bytes or confirm a refusal.
+    raw.get().trim_start().starts_with('[')
+        && serde_json::from_str::<Vec<&RawValue>>(raw.get())
+            .ok()
+            .and_then(|fields| serde_json::from_str::<i32>(fields.first()?.get()).ok())
+            == Some(-32004)
+}
+
+fn redacted_reply(id: RequestId, method: bool, result: bool, code: i32, data: Option<Value>) -> Value {
+    let mut error = json!({"code":code,"message":ACP_REQUEST_FAILED});
+    if let Some(data) = data {
+        error["data"] = data;
+    }
+    let mut reply = json!({"jsonrpc":"2.0", "id":id, "error":error});
     // Preserve the SDK's rejection of hybrids without retaining their payloads.
     if method {
         reply["method"] = Value::Null;
@@ -192,20 +251,68 @@ fn provider_reply(id: RequestId, method: bool, result: bool, cause: Option<Value
     reply
 }
 
-pub(super) fn normalized_provider_reply_id(reply: &Value, raw: Option<&str>) -> Option<RequestId> {
-    if reply["jsonrpc"] != "2.0"
-        || reply["error"]["code"].as_i64() != Some(-33002)
-        || !reply["error"]["message"].is_string()
-    {
+fn wire_refusal(raw: &RawValue) -> Option<Value> {
+    if let Some(data) = super::acp_session_refusal::from_wire(raw.get()) {
+        return Some(data);
+    }
+    // Keep the existing model and extension diagnostics. Session-startup
+    // refusals must pass the strict raw schema above without a Value fallback.
+    match raw_error_kind(Some(raw))?.as_str() {
+        MODEL_SELECTION_REQUIRED if valid_model_selection_data(raw) => (),
+        "studio_extension_management_required" | "extension_owned_by_launch" | "client_action_required" => (),
+        _ => return None,
+    }
+    let data = serde_json::from_str(raw.get()).ok()?;
+    safe_application_data(-32004, Some(&data))
+}
+
+pub(super) enum PublicReply {
+    ProviderFailure,
+    Refusal,
+    MalformedRefusal,
+}
+
+impl PublicReply {
+    fn refusal(has_message: bool) -> Self {
+        if has_message {
+            Self::Refusal
+        } else {
+            Self::MalformedRefusal
+        }
+    }
+
+    fn redact(self, id: RequestId, method: bool, result: bool) -> Value {
+        match self {
+            Self::ProviderFailure => provider_reply(id, method, result, None),
+            Self::Refusal => refusal_reply(id, method, result, None),
+            Self::MalformedRefusal => malformed_refusal_reply(id, method, result),
+        }
+    }
+}
+
+pub(super) fn normalized_public_reply(reply: &Value, raw: Option<&str>) -> Option<(RequestId, PublicReply)> {
+    if reply["jsonrpc"] != "2.0" {
         return None;
     }
-    if is_unrelated_provider_kind(reply["error"]["data"]["kind"].as_str())
-        && raw.is_none_or(raw_reply_allows_unrelated_provider_kind)
-    {
-        return None;
-    }
+    let error = &reply["error"];
+    let kind = if error.get(0).and_then(Value::as_i64) == Some(-32004) {
+        PublicReply::MalformedRefusal
+    } else {
+        let has_message = error["message"].is_string();
+        match error["code"].as_i64()? {
+            -32004 => PublicReply::refusal(has_message),
+            -33002
+                if has_message
+                    && (!is_unrelated_provider_kind(error["data"]["kind"].as_str())
+                        || !raw.is_none_or(raw_reply_allows_unrelated_provider_kind)) =>
+            {
+                PublicReply::ProviderFailure
+            }
+            _ => return None,
+        }
+    };
     let id = RequestId::deserialize(&reply["id"]).ok()?;
-    (id != RequestId::Null).then_some(id)
+    (id != RequestId::Null).then_some((id, kind))
 }
 
 fn raw_reply_allows_unrelated_provider_kind(line: &str) -> bool {
@@ -214,10 +321,10 @@ fn raw_reply_allows_unrelated_provider_kind(line: &str) -> bool {
         .and_then(|envelope| envelope.get("error").copied());
     // The normalized view may synthesize a reply with no direct raw error.
     // When raw data is available, duplicated data or kind cannot opt out.
-    error.is_none_or(|error| is_unrelated_provider_kind(raw_provider_kind(raw_provider_data(error)).as_deref()))
+    error.is_none_or(|error| is_unrelated_provider_kind(raw_error_kind(raw_error_data(error)).as_deref()))
 }
 
-pub(super) fn undecodable_provider_reply_id(line: &str) -> Option<RequestId> {
+pub(super) fn undecodable_public_reply(line: &str) -> Option<(RequestId, PublicReply)> {
     // Like the SDK's Value decoder, the maps keep the last occurrence of a
     // header member. RawValue lets us read those headers even when a number
     // inside the error data is out of range for Value.
@@ -226,35 +333,45 @@ pub(super) fn undecodable_provider_reply_id(line: &str) -> Option<RequestId> {
         return None;
     }
     let raw_error = envelope.get("error")?;
-    let error: BTreeMap<String, &RawValue> = serde_json::from_str(raw_error.get()).ok()?;
     let member = |object: &BTreeMap<String, &RawValue>, key| serde_json::from_str::<Value>(object.get(key)?.get()).ok();
-    if member(&envelope, "jsonrpc")? != "2.0"
-        || member(&error, "code")?.as_i64() != Some(-33002)
-        || !member(&error, "message")?.is_string()
-        || is_unrelated_provider_kind(raw_provider_kind(raw_provider_data(raw_error)).as_deref())
-    {
+    if member(&envelope, "jsonrpc")? != "2.0" {
         return None;
     }
+    let kind = if is_refusal_sequence(raw_error) {
+        PublicReply::MalformedRefusal
+    } else {
+        let error: BTreeMap<String, &RawValue> = serde_json::from_str(raw_error.get()).ok()?;
+        let has_message = error.get("message").is_some_and(|raw| is_string(raw));
+        match member(&error, "code")?.as_i64()? {
+            -32004 => PublicReply::refusal(has_message),
+            -33002
+                if has_message && !is_unrelated_provider_kind(raw_error_kind(raw_error_data(raw_error)).as_deref()) =>
+            {
+                PublicReply::ProviderFailure
+            }
+            _ => return None,
+        }
+    };
     let id = RequestId::deserialize(member(&envelope, "id")?).ok()?;
-    (id != RequestId::Null).then_some(id)
+    (id != RequestId::Null).then_some((id, kind))
 }
 
-fn sanitize_normalized_provider_reply(
+fn sanitize_normalized_aelix_reply(
     reply: &mut Value,
     raw: Option<&str>,
     correlate: &mut dyn FnMut(&RequestId) -> bool,
 ) -> bool {
-    let Some(id) = normalized_provider_reply_id(reply, raw) else {
+    let Some((id, kind)) = normalized_public_reply(reply, raw) else {
         return false;
     };
     let method = reply.get("method").is_some();
     let result = reply.get("result").is_some();
-    if !method && !result && !correlate(&id) {
+    if !matches!(kind, PublicReply::MalformedRefusal) && !method && !result && !correlate(&id) {
         return false;
     }
     // Value can synthesize replies or collapse ambiguous keys. Keep only the
-    // generic error when the recognized reply lacks a directly validated cause.
-    *reply = provider_reply(id, method, result, None);
+    // generic error when the recognized reply lacks directly validated data.
+    *reply = kind.redact(id, method, result);
     true
 }
 
@@ -299,14 +416,13 @@ fn recover_undecodable_model_refusal(line: &str) -> Option<String> {
     serde_json::to_string(&reply).ok()
 }
 
-fn recover_undecodable_provider_reply(line: &str, correlate: &mut dyn FnMut(&RequestId) -> bool) -> Option<String> {
-    let id = undecodable_provider_reply_id(line)?;
-    correlate(&id).then(|| provider_reply(id, false, false, None).to_string())
+fn recover_undecodable_aelix_reply(line: &str, correlate: &mut dyn FnMut(&RequestId) -> bool) -> Option<String> {
+    let (id, kind) = undecodable_public_reply(line)?;
+    (matches!(kind, PublicReply::MalformedRefusal) || correlate(&id)).then(|| kind.redact(id, false, false).to_string())
 }
 
-/// Project provider failures from raw replies for the initialized Aelix peer.
-/// Use the SDK's normalized view to identify model refusals, but validate their
-/// data against the original JSON, which retains duplicate keys and types.
+/// Project public application errors from raw replies for the initialized Aelix
+/// peer. The original JSON retains duplicate keys and types.
 pub(super) fn sanitize_public_errors(
     line: String,
     normalized: Option<Value>,
@@ -348,15 +464,15 @@ fn project_public_errors(
                 let normalized = serde_json::from_str::<Value>(raw).ok();
                 let rewritten = correlate_aelix_reply
                     .as_mut()
-                    .and_then(|correlate| sanitize_provider_reply(raw, normalized.as_ref(), *correlate))
+                    .and_then(|correlate| sanitize_aelix_reply(raw, normalized.as_ref(), *correlate))
                     .or_else(|| match normalized {
                         Some(mut reply) => (correlate_aelix_reply.as_mut().is_some_and(|correlate| {
-                            sanitize_normalized_provider_reply(&mut reply, Some(raw), *correlate)
+                            sanitize_normalized_aelix_reply(&mut reply, Some(raw), *correlate)
                         }) || sanitize_model_refusal(&mut reply, Some(raw)))
                         .then(|| reply.to_string()),
                         None => correlate_aelix_reply
                             .as_mut()
-                            .and_then(|correlate| recover_undecodable_provider_reply(raw, *correlate))
+                            .and_then(|correlate| recover_undecodable_aelix_reply(raw, *correlate))
                             .or_else(|| recover_undecodable_model_refusal(raw)),
                     });
                 match rewritten {
@@ -374,14 +490,14 @@ fn project_public_errors(
         return line;
     }
     if let Some(correlate) = correlate_aelix_reply.as_mut()
-        && let Some(reply) = sanitize_provider_reply(&line, normalized.as_ref(), *correlate)
+        && let Some(reply) = sanitize_aelix_reply(&line, normalized.as_ref(), *correlate)
     {
         return reply;
     }
     let Some(mut normalized) = normalized else {
         // A syntactically valid data object can also fail Value decoding.
         return correlate_aelix_reply
-            .and_then(|correlate| recover_undecodable_provider_reply(&line, correlate))
+            .and_then(|correlate| recover_undecodable_aelix_reply(&line, correlate))
             .or_else(|| recover_undecodable_model_refusal(&line))
             .unwrap_or(line);
     };
@@ -392,13 +508,13 @@ fn project_public_errors(
         for reply in entries {
             changed |= correlate_aelix_reply
                 .as_mut()
-                .is_some_and(|correlate| sanitize_normalized_provider_reply(reply, None, *correlate))
+                .is_some_and(|correlate| sanitize_normalized_aelix_reply(reply, None, *correlate))
                 || sanitize_model_refusal(reply, None);
         }
         changed
     } else {
         correlate_aelix_reply
-            .is_some_and(|correlate| sanitize_normalized_provider_reply(&mut normalized, Some(&line), correlate))
+            .is_some_and(|correlate| sanitize_normalized_aelix_reply(&mut normalized, Some(&line), correlate))
             || sanitize_model_refusal(&mut normalized, Some(&line))
     };
     if changed { normalized.to_string() } else { line }
@@ -407,6 +523,118 @@ fn project_public_errors(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn session_refusal_line(data: &str) -> String {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"error":{{"code":-32004,"message":"/private/peer-message","data":{data}}}}}"#
+        )
+    }
+
+    #[test]
+    fn profile_reselection_reasons_and_original_references_are_public() {
+        let revision = format!("sha256:{}", "a".repeat(64));
+        for reason in [
+            "declined",
+            "cancelled",
+            "unanswered",
+            "changed-again",
+            "invalid-record",
+            "guard-unavailable",
+            "outcome-unknown",
+        ] {
+            let data = json!({"kind":"profile_reselection_required","reason":reason,
+            "recovery":{"action":"restore-original-and-reopen","original":{
+                "name":"quiet-review","scope":"project","revision":revision,
+            }}});
+            let line = session_refusal_line(&data.to_string());
+            let output = project_aelix_reply(line.clone(), serde_json::from_str(&line).ok());
+            let output: Value = serde_json::from_str(&output).unwrap();
+            assert_eq!(
+                output["error"],
+                json!({"code":-32004,"message":ACP_REQUEST_FAILED,"data":data})
+            );
+        }
+        let data = json!({"kind":"profile_reselection_required","reason":"invalid-record",
+            "recovery":{"action":"restore-original-and-reopen","original":null}});
+        let line = session_refusal_line(&data.to_string());
+        let output = project_aelix_reply(line.clone(), serde_json::from_str(&line).ok());
+        assert_eq!(serde_json::from_str::<Value>(&output).unwrap()["error"]["data"], data);
+    }
+
+    #[test]
+    fn malformed_session_refusal_data_is_removed_before_sdk_dispatch() {
+        let revision = format!(r#""sha256:{}""#, "a".repeat(64));
+        let valid_ref = format!(r#"{{"name":"quiet","scope":"user","revision":{revision}}}"#);
+        let profile_recovery = |reason: &str, recovery: &str| {
+            format!(r#"{{"kind":"profile_reselection_required","reason":{reason},"recovery":{recovery}}}"#)
+        };
+        let recovery = |original: &str| format!(r#"{{"action":"restore-original-and-reopen","original":{original}}}"#);
+        let invalid = [
+            r#"{"kind":"profile_unavailable","profile":"/private/quiet"}"#.into(),
+            r#"{"kind":"profile_unavailable","profile":"C:quiet"}"#.into(),
+            r#"{"kind":"profile_unavailable","profile":"../quiet"}"#.into(),
+            r#"{"kind":"profile_unavailable","profile":"free text"}"#.into(),
+            r#"{"kind":"profile_unavailable","profile":false}"#.into(),
+            r#"{"kind":"profile_unavailable","profile":"quiet","profile":"quiet"}"#.into(),
+            format!(r#"{{"kind":"profile_unavailable","profile":"{}"}}"#, "a".repeat(65)),
+            r#"{"kind":"restrictions_unenforceable","methods":["tools/set_active","tools/set_active"]}"#.into(),
+            r#"{"kind":"restrictions_unenforceable","methods":["tools/set_active","/private/path"]}"#.into(),
+            r#"{"kind":"restrictions_unenforceable","methods":"tools/set_active"}"#.into(),
+            r#"{"kind":"runtime_control_required","required":1.0}"#.into(),
+            r#"{"kind":"runtime_control_required","required":1e400}"#.into(),
+            r#"{"kind":"runtime_control_required","required":true}"#.into(),
+            r#"{"kind":"runtime_control_required","required":2}"#.into(),
+            r#"{"kind":"managed_extension_conflict","private":"/private/path"}"#.into(),
+            r#"{"kind":"managed_extension_not_applied","reason":"unexpectedly_loaded"}"#.into(),
+            r#"{"kind":"managed_extension_not_applied","reason":"unexpectedly_loaded","extensionId":null}"#.into(),
+            r#"{"kind":"managed_extension_not_applied","reason":"/private/path","extensionId":"some-extension"}"#
+                .into(),
+            profile_recovery(r#""invalid-record""#, r#"["restore-original-and-reopen",null]"#),
+            profile_recovery(r#"{"invalid-record":null}"#, &recovery("null")),
+            profile_recovery(r#""none""#, &recovery("null")),
+            profile_recovery(r#""declined""#, &recovery("null")),
+            profile_recovery(r#""invalid-record""#, r#"{"action":"restore-original-and-reopen"}"#),
+            profile_recovery(
+                r#""invalid-record""#,
+                &recovery(&format!(r#"["quiet","user",{revision}]"#)),
+            ),
+            profile_recovery(
+                r#""cancelled""#,
+                &recovery(&valid_ref.replace(r#""user""#, r#""system""#)),
+            ),
+            profile_recovery(r#""cancelled""#, &recovery(&valid_ref.replace("sha256:", "sha512:"))),
+            profile_recovery(
+                r#""cancelled""#,
+                &recovery(&valid_ref.replace("quiet", "/private/quiet.md")),
+            ),
+            profile_recovery(
+                r#""cancelled""#,
+                &recovery(&valid_ref.replace(r#""name":"quiet""#, r#""na\u006de":"first","name":"quiet""#)),
+            ),
+            profile_recovery(
+                r#""cancelled""#,
+                &recovery(&valid_ref).replace("restore-original-and-reopen", "reopen"),
+            ),
+        ];
+        for data in invalid {
+            let line = session_refusal_line(&data);
+            let output = project_aelix_reply(line.clone(), serde_json::from_str(&line).ok());
+            let output: Value = serde_json::from_str(&output).unwrap();
+            assert_eq!(
+                output["error"],
+                json!({"code":-32004,"message":ACP_REQUEST_FAILED}),
+                "{data}"
+            );
+        }
+    }
+
+    #[test]
+    fn profile_refusal_projection_requires_an_aelix_peer() {
+        let line = session_refusal_line(r#"{"kind":"profile_unavailable","profile":"quiet"}"#);
+        let (output, completed) = sanitize_public_errors(line.clone(), serde_json::from_str(&line).ok(), None);
+        assert_eq!(output, line);
+        assert!(completed.is_empty());
+    }
 
     fn project_aelix_reply(line: String, normalized: Option<Value>) -> String {
         sanitize_public_errors(line, normalized, Some(&|_| true)).0
@@ -702,7 +930,11 @@ mod tests {
         assert_eq!(actual[1]["error"]["code"], -32004);
         assert_eq!(actual[1]["error"]["message"], ACP_REQUEST_FAILED);
         assert!(actual[1]["error"].get("data").is_none());
-        assert_eq!(actual[2], original[2]);
+        assert_eq!(
+            actual[2]["error"],
+            json!({"code":-32004,"message":ACP_REQUEST_FAILED,
+            "data": original[2]["error"]["data"]})
+        );
         assert_eq!(actual[3], original[3]);
     }
 
@@ -733,28 +965,43 @@ mod tests {
     fn recovery_does_not_make_malformed_envelopes_into_error_responses() {
         let data =
             r#"{"kind":"model_selection_required","availableModels":{"$serde_json::private::RawValue":"invalid"}}"#;
-        for frame in [
-            format!(
-                r#"{{"jsonrpc":"2.0","id":1,"method":null,"error":{{"code":-32004,"message":"raw","data":{data}}}}}"#
-            ),
-            format!(
-                r#"{{"jsonrpc":"2.0","id":1,"result":null,"error":{{"code":-32004,"message":"raw","data":{data}}}}}"#
-            ),
-            format!(r#"{{"jsonrpc":"2.0","id":1,"error":[-32004,"raw",{data}]}}"#),
-            format!(r#"{{"jsonrpc":"2.0","id":1,"error":{{"code":-32004,"message":null,"data":{data}}}}}"#),
-        ] {
+        for hybrid in ["method", "result"] {
+            let frame = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"{hybrid}":null,"error":{{"code":-32004,"message":"raw","data":{data}}}}}"#
+            );
             assert!(serde_json::from_str::<Value>(&frame).is_err());
-            assert_eq!(project_aelix_reply(frame.clone(), None), frame);
+            let output: Value = serde_json::from_str(&project_aelix_reply(frame, None)).unwrap();
+            assert_eq!(output.get(hybrid), Some(&Value::Null), "must remain a hybrid");
+            assert_eq!(output["error"], json!({"code":-32004,"message":ACP_REQUEST_FAILED}));
         }
+        let frame = format!(r#"{{"jsonrpc":"2.0","id":1,"error":[-32004,"raw",{data}]}}"#);
+        assert!(serde_json::from_str::<Value>(&frame).is_err());
+        let output: Value = serde_json::from_str(&project_aelix_reply(frame, None)).unwrap();
+        assert_eq!(output["error"], json!({"code":-32004,"message":null}));
     }
 
     #[test]
-    fn sanitization_preserves_a_missing_or_non_string_error_message() {
+    fn positional_aelix_refusal_is_redacted_without_admitting_it_as_an_error() {
+        let line = r#"{"jsonrpc":"2.0","id":1,"error":[-32004,"/private/message",{"kind":"profile_unavailable","profile":"quiet"}]}"#;
+        let normalized: Value = serde_json::from_str(line).unwrap();
+        assert!(agent_client_protocol::Error::deserialize(&normalized["error"]).is_ok());
+        let (output, completed) = sanitize_public_errors(line.into(), Some(normalized), Some(&|_| true));
+        assert!(completed.is_empty());
+        let output: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(output["error"], json!({"code":-32004,"message":null}));
+        assert!(agent_client_protocol::Error::deserialize(&output["error"]).is_err());
+    }
+
+    #[test]
+    fn aelix_refusal_with_invalid_message_is_redacted_and_still_invalid() {
         let data = r#"{"kind":"model_selection_required","configId":"model","availableModels":2,"retryable":false}"#;
-        for message in ["", r#""message":null,"#] {
+        for message in ["", r#""message":{"private":"peer-text"},"#, r#""message":null,"#] {
             let frame = format!(r#"{{"jsonrpc":"2.0","id":1,"error":{{{message}"code":-32004,"data":{data}}}}}"#);
             let normalized: Value = serde_json::from_str(&frame).unwrap();
-            assert_eq!(project_aelix_reply(frame.clone(), Some(normalized)), frame);
+            let (output, completed) = sanitize_public_errors(frame, Some(normalized), Some(&|_| true));
+            assert!(completed.is_empty());
+            let output: Value = serde_json::from_str(&output).unwrap();
+            assert_eq!(output["error"], json!({"code":-32004,"message":null}));
         }
     }
 }

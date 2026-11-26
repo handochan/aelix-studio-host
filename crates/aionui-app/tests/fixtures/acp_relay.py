@@ -28,6 +28,9 @@ byte_exchange = None
 host_bytes_enabled = counter.with_suffix(".host-bytes-enabled").exists()
 diagnostic_fixture = counter.with_suffix(".diagnostic-fixture").exists()
 attachment_fixture = counter.with_suffix(".attachment-fixture").exists()
+resource_methods = {
+    "_aelix/session/profiles/use", "_aelix/session/tools/set-active", "_aelix/session/selections/set",
+} if counter.with_suffix(".resource-refusals").exists() else set()
 raw_marker = "private-h1-standard-raw"
 escaped_marker = 'private-h1-standard-"quoted"\\끝'
 
@@ -160,10 +163,15 @@ while True:
                                            "_aelix/session/probe/finish", "_aelix/session/probe/write",
                                            "_aelix/session/requests/lookup", "_aelix/session/probe/hold",
                                            "_aelix/session/probe/clock", "_aelix/session/probe/pause",
-                                           "_aelix/session/probe/burst", "_aelix/session/probe/queued", *byte_methods],
+                                           "_aelix/session/probe/burst", "_aelix/session/probe/queued", *byte_methods,
+                                           *sorted(resource_methods)],
                 "notifications": []}}},
         })
     elif method in ("session/new", "session/load", "session/fork"):
+        refusal = counter.with_suffix(".load-refusal")
+        if method == "session/load" and refusal.exists():
+            print(refusal.read_text(encoding="utf-8").replace('"fixture-rpc-id"', encode(rpc_id)), flush=True)
+            continue
         provider_failure = counter.with_suffix(".provider-setup-failure")
         if provider_failure.exists():
             send_provider_failure(rpc_id, provider_failure)
@@ -256,7 +264,16 @@ while True:
         body = params["payload"]
         with counter.open("a", encoding="utf-8") as calls:
             calls.write(method + "\n")
-        if method.endswith(("/echo", "/queued")):
+        if method in resource_methods:
+            if method.endswith("/profiles/use"):
+                ref = body["profile"]
+                result(rpc_id, {"accepted": False, "reason": "profile-changed", "recorded": ref, "candidate": None,
+                                "differences": [], "recovery": {"action": "restore-original-and-reopen", "original": ref}})
+            else:
+                code = -33102 if method.endswith("/selections/set") else -33100
+                send({"id": rpc_id, "error": {"code": code, "message": escaped_marker,
+                                             "data": {"private": raw_marker}}})
+        elif method.endswith(("/echo", "/queued")):
             result(rpc_id, body.get("value"))
         elif method.endswith("/size"):
             frame = {"jsonrpc": "2.0", "id": rpc_id, "result": {"rpcId": rpc_id, "value": "한\"\\"}}
