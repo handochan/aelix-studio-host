@@ -194,3 +194,29 @@ async fn v45_upgrade_rekeys_a_logical_id_collision_and_its_references() {
 async fn v45_upgrade_rekeys_a_combined_collision_and_its_references() {
     collision_upgrade("builtin-aelix", "builtin-aelix").await;
 }
+
+#[tokio::test]
+async fn manual_approval_upgrade_removes_only_the_connection_marker() {
+    let db = init_database_memory().await.unwrap();
+    let old = serde_json::json!({"load_session":true,"_meta":{"aelix/manualApproval":{"version":1,"challenge":"old"},"sibling/cap":{"version":2}}});
+    sqlx::query("UPDATE agent_metadata SET agent_capabilities=? WHERE agent_id='builtin-aelix'")
+        .bind(old.to_string())
+        .execute(db.pool())
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        sqlx::raw_sql(include_str!("../migrations/049_remove_connection_manual_approval.sql"))
+            .execute(db.pool())
+            .await
+            .unwrap();
+    }
+    let clean: String =
+        sqlx::query_scalar("SELECT agent_capabilities FROM agent_metadata WHERE agent_id='builtin-aelix'")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&clean).unwrap(),
+        serde_json::json!({"load_session":true,"_meta":{"sibling/cap":{"version":2}}})
+    );
+}

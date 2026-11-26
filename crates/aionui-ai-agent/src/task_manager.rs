@@ -48,6 +48,21 @@ pub trait IWorkerTaskManager: Send + Sync {
         self.visit_task(conversation_id, &mut |a| visit(a, false));
     }
 
+    /// Withdraw manual cards even when the factory has only reserved its slot.
+    fn stop_approvals(&self, conversation_id: &str, owner: &str) {
+        self.visit_approval_task(conversation_id, &mut |task, opening| {
+            if let AgentInstance::Acp(agent) = task
+                && agent.relay_owned_by(owner)
+            {
+                if opening {
+                    agent.disable_bound_approvals();
+                } else {
+                    agent.stop_bound_approvals();
+                }
+            }
+        });
+    }
+
     /// Get an existing task or build a new one if none exists.
     ///
     /// Concurrent callers with the same `conversation_id` block on a shared
@@ -115,13 +130,42 @@ pub(crate) struct OpeningApprovalSlot(std::sync::Mutex<OpeningApprovalState>);
 #[derive(Default, Debug)]
 struct OpeningApprovalState {
     retired: bool,
+    stopped: bool,
+    attempted: bool,
+    warmed: bool,
     agent: std::sync::Weak<crate::manager::acp::AcpAgentManager>,
 }
 
 impl OpeningApprovalSlot {
+    /// OnceCell serializes builders. A retry gets a fresh generation. A Stop
+    /// between initial slot reservation and the first poll already belongs to this one.
+    fn begin_attempt(&self, turn_stop: Option<&std::sync::atomic::AtomicBool>) {
+        let mut state = self.0.lock().unwrap();
+        state.stopped = (!state.attempted && state.stopped)
+            || turn_stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Acquire));
+        state.attempted = true;
+        state.warmed = false;
+    }
+
+    pub(crate) fn stop(&self) {
+        let mut state = self.0.lock().unwrap();
+        if state.warmed {
+            if let Some(agent) = state.agent.upgrade() {
+                agent.stop_bound_approvals();
+            }
+            return;
+        }
+        state.stopped = true;
+        if let Some(agent) = state.agent.upgrade() {
+            // Invalidate existing cards and every future prepare_open on this
+            // provisional manager, including the gap immediately after publish.
+            agent.disable_bound_approvals();
+        }
+    }
+
     pub(crate) fn publish(&self, agent: &Arc<crate::manager::acp::AcpAgentManager>) -> Result<(), AgentError> {
         let mut state = self.0.lock().unwrap();
-        if state.retired {
+        if state.retired || state.stopped {
             drop(state);
             tokio::spawn(agent.kill_and_wait(None));
             return Err(AgentError::conflict("ACP task retired during warmup"));
@@ -139,10 +183,12 @@ impl OpeningApprovalSlot {
         false
     }
 
-    pub(crate) fn check_current(&self) -> Result<(), AgentError> {
-        if self.0.lock().unwrap().retired {
+    pub(crate) fn finish_warmup(&self) -> Result<(), AgentError> {
+        let mut state = self.0.lock().unwrap();
+        if state.retired || state.stopped {
             Err(AgentError::conflict("ACP task retired during warmup"))
         } else {
+            state.warmed = true;
             Ok(())
         }
     }
@@ -259,6 +305,20 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
         }
     }
 
+    fn stop_approvals(&self, conversation_id: &str, owner: &str) {
+        if let Some(slot) = self.tasks.get(conversation_id) {
+            if let Some(task) = slot.ready.get() {
+                if let AgentInstance::Acp(agent) = &task.agent
+                    && agent.relay_owned_by(owner)
+                {
+                    agent.stop_bound_approvals();
+                }
+            } else {
+                slot.opening.stop();
+            }
+        }
+    }
+
     async fn get_or_build_task(
         &self,
         conversation_id: &str,
@@ -287,10 +347,12 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
         // failure the cell stays empty so a later caller can retry.
         let factory = self.factory.clone();
         let runtime_capabilities = options.runtime_capabilities.clone();
-        options.opening_approval_slot = Some(slot.opening.clone());
+        let opening = slot.opening.clone();
         let managed = slot
             .ready
             .get_or_try_init(|| async move {
+                opening.begin_attempt(options.opening_turn_stop.as_deref());
+                options.opening_approval_slot = Some(opening);
                 let agent = factory(options).await?;
                 Ok::<ManagedAgentTask, AgentError>(ManagedAgentTask {
                     agent,

@@ -561,11 +561,10 @@ async fn confirm(
     Extension(user): Extension<CurrentUser>,
     Path(params): Path<ConfirmPathParams>,
     admission: Option<Extension<crate::AcpExtensionAdmission>>,
-    registry: Option<Extension<std::sync::Arc<aionui_ai_agent::AgentRegistry>>>,
     body: Result<Json<ConfirmRequest>, JsonRejection>,
 ) -> Result<Json<ApiResponse<()>>, Response> {
     let Json(req) = body.map_err(|e| ApiError::from(e).into_response())?;
-    if registry.is_some_and(|Extension(r)| r.issued_bound_approval_id(&params.call_id)) {
+    if aionui_ai_agent::protocol::acp_relay::is_manual_card_id(&params.call_id) {
         let access = admission.filter(|Extension(a)| a.owner == user.id).ok_or_else(|| {
             ApiError::coded(
                 StatusCode::UNAUTHORIZED,

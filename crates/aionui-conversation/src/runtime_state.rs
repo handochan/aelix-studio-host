@@ -1,6 +1,9 @@
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use aionui_api_types::{ConversationRuntimeStateKind, ConversationRuntimeSummary};
@@ -25,7 +28,7 @@ struct ConversationRuntimeState {
     restarting_conversations: HashSet<String>,
     /// Cancels that arrived before the turn's agent registered, keyed by
     /// conversation and holding the turn they were meant for.
-    deferred_cancels: HashMap<String, String>,
+    deferred_cancels: HashMap<String, (String, Arc<AtomicBool>)>,
     /// The turn each (event, conversation) pair has already been reported for.
     /// One entry per pair, overwritten as turns advance, so it cannot grow with
     /// time. See [`ConversationRuntimeStateService::should_log_once_for_turn`].
@@ -291,25 +294,52 @@ impl ConversationRuntimeStateService {
         }
     }
 
-    /// Remember a cancel that arrived before the turn's agent registered.
-    ///
-    /// Deliberately NOT `mark_cancelling`: that flag is also set on the ordinary
-    /// cancel path (where the agent was handed the request directly), so reusing
-    /// it would make the orchestrator abort turns whose cancel is already being
-    /// handled. This one is turn-scoped and consumed exactly once.
-    pub fn defer_cancel(&self, conversation_id: &str, turn_id: &str) {
-        match self.state.lock() {
-            Ok(mut state) => {
-                state
-                    .deferred_cancels
-                    .insert(conversation_id.to_owned(), turn_id.to_owned());
-                info!(conversation_id, turn_id, "cancel deferred until the agent registers");
-            }
-            Err(_) => warn!(
-                conversation_id,
-                "conversation runtime state lock poisoned while deferring cancel"
-            ),
+    fn turn_stop(state: &mut ConversationRuntimeState, conversation: &str, turn: &str) -> Arc<AtomicBool> {
+        let (generation, flag) = state.deferred_cancels.entry(conversation.to_owned()).or_default();
+        if generation != turn {
+            *generation = turn.to_owned();
+            *flag = Arc::default();
         }
+        flag.clone()
+    }
+
+    /// The turn carries its stop marker into the factory even if a Stop
+    /// arrived before the task manager had a slot for this conversation.
+    pub(crate) fn opening_turn_stop(&self, conversation: &str, turn: &str) -> Arc<AtomicBool> {
+        let mut state = self.state.lock().unwrap();
+        if state
+            .active_turns
+            .get(conversation)
+            .is_some_and(|active| active != turn)
+        {
+            return Arc::new(AtomicBool::new(true));
+        }
+        Self::turn_stop(&mut state, conversation, turn)
+    }
+
+    pub fn defer_cancel(&self, conversation: &str, turn: &str) {
+        let mut state = self.state.lock().unwrap();
+        if state.active_turns.get(conversation).is_none_or(|active| active == turn) {
+            Self::turn_stop(&mut state, conversation, turn).store(true, Ordering::Release);
+        }
+    }
+
+    /// Order Stop against both a successor turn claim and registration of a
+    /// task slot. The callback only takes task/approval locks (in that order).
+    pub(crate) fn stop_opening(&self, conversation: &str, turn: Option<&str>, stop: impl FnOnce()) {
+        let mut state = self.state.lock().unwrap();
+        if state.active_turns.get(conversation).map(String::as_str) != turn {
+            return;
+        }
+        if let Some(turn) = turn {
+            Self::turn_stop(&mut state, conversation, turn).store(true, Ordering::Release);
+            info!(
+                conversation_id = conversation,
+                turn_id = turn,
+                "cancel deferred until the agent registers"
+            );
+        }
+        stop();
     }
 
     /// Consume a deferred cancel for `turn_id`, if one is pending for it.
@@ -319,9 +349,10 @@ impl ConversationRuntimeStateService {
     pub fn take_deferred_cancel(&self, conversation_id: &str, turn_id: &str) -> bool {
         match self.state.lock() {
             Ok(mut state) => match state.deferred_cancels.get(conversation_id) {
-                Some(pending) if pending == turn_id => {
+                Some((pending, flag)) if pending == turn_id => {
+                    let cancelled = flag.load(Ordering::Acquire);
                     state.deferred_cancels.remove(conversation_id);
-                    true
+                    cancelled
                 }
                 _ => false,
             },
@@ -574,6 +605,7 @@ impl ConversationRuntimeStateService {
                 let removed = match state.active_turns.get(conversation_id) {
                     Some(active_turn_id) if active_turn_id == turn_id => {
                         state.active_turns.remove(conversation_id);
+                        state.deferred_cancels.remove(conversation_id);
                         true
                     }
                     Some(active_turn_id) => {

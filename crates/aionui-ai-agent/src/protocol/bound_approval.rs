@@ -6,13 +6,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
 use std::time::Duration;
 
-use agent_client_protocol::schema::v1::{Meta, PermissionOptionKind, RequestId, RequestPermissionRequest, SessionId};
+use agent_client_protocol::schema::v1::{PermissionOptionKind, RequestId, RequestPermissionRequest, SessionId};
 use aionui_api_types::WebSocketMessage;
 use aionui_common::Confirmation;
 use aionui_realtime::EventBroadcaster;
-use ed25519_dalek::{Signer, SigningKey};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
@@ -24,23 +23,13 @@ pub(crate) const META: &str = "aelix/manualApproval";
 const PREFIX: &str = "studio-manual-";
 const TTL: Duration = Duration::from_secs(45);
 
-fn card_id(key: &SigningKey, nonce: uuid::Uuid) -> String {
-    // Keep Studio-issued UI identifiers disjoint from arbitrary agent-supplied
-    // call IDs, including after replacement with an unnegotiated task.
-    let signature = key.sign(format!("aelix/manualApproval/1 ui-card\0{nonce}").as_bytes());
-    format!("{PREFIX}{nonce}.{}", hex::encode(&signature.to_bytes()[..16]))
-}
-
-pub(crate) fn issued_by(key: &SigningKey, id: &str) -> bool {
-    let Some((uuid, tag)) = id.strip_prefix(PREFIX).and_then(|s| s.split_once('.')) else {
-        return false;
-    };
-    tag.len() == 32 && uuid.len() == 36 && uuid::Uuid::try_parse(uuid).is_ok_and(|u| card_id(key, u) == id)
+/// Permanent across launches, including IDs issued by earlier host builds.
+pub fn is_manual_card_id(id: &str) -> bool {
+    id.starts_with(PREFIX)
 }
 
 #[derive(Clone)]
 pub(crate) struct ApprovalContext {
-    key: Arc<SigningKey>,
     owner: String,
     conversation: String,
     bus: Arc<dyn EventBroadcaster>,
@@ -53,22 +42,12 @@ impl std::fmt::Debug for ApprovalContext {
 }
 
 impl ApprovalContext {
-    pub(crate) fn new(key: Arc<SigningKey>, owner: &str, conversation: &str, bus: Arc<dyn EventBroadcaster>) -> Self {
+    pub(crate) fn new(owner: &str, conversation: &str, bus: Arc<dyn EventBroadcaster>) -> Self {
         Self {
-            key,
             owner: owner.into(),
             conversation: conversation.into(),
             bus,
         }
-    }
-
-    fn sign(&self, fields: &[&str]) -> String {
-        let mut bytes = b"aelix/manualApproval/1\0".to_vec();
-        for field in fields {
-            bytes.extend_from_slice(&(field.len() as u32).to_be_bytes());
-            bytes.extend_from_slice(field.as_bytes());
-        }
-        hex::encode(self.key.sign(&bytes).to_bytes())
     }
 }
 
@@ -137,7 +116,7 @@ struct Binding {
 #[derive(Default)]
 pub(crate) struct BoundApprovals {
     context: Option<ApprovalContext>,
-    challenge: OnceLock<String>,
+    negotiated: std::sync::atomic::AtomicBool,
     disabled: std::sync::atomic::AtomicBool,
     binding: Mutex<Option<Binding>>,
     writer: OnceLock<mpsc::WeakSender<StandardFrame>>,
@@ -160,26 +139,17 @@ impl BoundApprovals {
     }
 
     pub(super) fn negotiate(&self, offer: Option<&Value>) {
-        if self.offered()
-            && let Some(value) = offer
-            && value["version"].as_u64() == Some(1)
-            && let Some(challenge) = value["challenge"].as_str().filter(|v| nonce(v))
-        {
-            let _ = self.challenge.set(challenge.to_owned());
-        }
+        self.negotiated.store(
+            self.offered() && offer == Some(&json!({"version":1})),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
-    pub(super) fn opening(&self, id: &str, sid: Option<&SessionId>, meta: &mut Meta) {
-        let (Some(ctx), Some(challenge)) = (&self.context, self.challenge.get()) else {
-            return;
-        };
+    pub(super) fn opening(&self, id: &str, sid: Option<&SessionId>) {
         let mut binding = self.binding.lock().unwrap();
-        if self.disabled.load(std::sync::atomic::Ordering::Relaxed) {
+        if !self.negotiated() || self.disabled.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        let load = sid.map_or("", |sid| sid.0.as_ref());
-        let proof = ctx.sign(&["open", challenge, &ctx.conversation, id, load]);
-        meta.insert(META.into(), json!({"conversationId":ctx.conversation,"proof":proof}));
         *binding = Some(Binding {
             id: id.into(),
             sid: sid.cloned(),
@@ -216,7 +186,7 @@ impl BoundApprovals {
     }
 
     pub(crate) fn negotiated(&self) -> bool {
-        self.challenge.get().is_some()
+        self.negotiated.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(crate) fn stop(&self) {
@@ -265,23 +235,82 @@ impl BoundApprovals {
         }
     }
 
-    pub(super) fn register(self: &Arc<Self>, rpc_id: RequestId, mut request: RequestPermissionRequest) {
-        let Some(ctx) = &self.context else { return };
-        let Some(tag) = request
-            .meta
-            .take()
-            .and_then(|mut m| m.remove(META))
-            .and_then(|v| serde_json::from_value::<CardMeta>(v).ok())
-        else {
-            return;
+    /// Identify the current session and binding independently of the typed
+    /// card. A malformed replacement still withdraws its predecessor.
+    pub(super) fn receive(self: &Arc<Self>, rpc_id: Option<&RequestId>, params: &RawValue, frame: &str) -> bool {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Scope<'a> {
+            session_id: String,
+            #[serde(borrow, rename = "_meta")]
+            meta: Marker<'a>,
+        }
+        #[derive(Deserialize)]
+        struct Marker<'a> {
+            #[serde(rename = "aelix/manualApproval", borrow)]
+            card: &'a RawValue,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct BindingEcho {
+            binding_id: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ToolIdentity {
+            tool_call: ToolId,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ToolId {
+            tool_call_id: String,
+        }
+
+        let Ok(scope) = serde_json::from_str::<Scope>(params.get()) else {
+            return false;
+        };
+        let Some(ctx) = &self.context else { return true };
+        let Ok(echo) = serde_json::from_str::<BindingEcho>(scope.meta.card.get()) else {
+            return true;
         };
         let mut state = self.binding.lock().unwrap();
-        let Some(b) = state
-            .as_mut()
-            .filter(|b| b.id == tag.binding_id && b.sid.as_ref() == Some(&request.session_id))
-        else {
-            return;
+        let Some(b) = state.as_mut().filter(|b| {
+            b.id == echo.binding_id && b.sid.as_ref().is_some_and(|sid| sid.0.as_ref() == scope.session_id)
+        }) else {
+            return true;
         };
+        let original = serde_json::from_str::<ToolIdentity>(params.get()).ok();
+        b.cards.retain(|_, card| {
+            Some(&card.rpc_id) != rpc_id
+                && original
+                    .as_ref()
+                    .is_none_or(|tool| tool.tool_call.tool_call_id != card.original_call)
+        });
+        #[derive(Deserialize)]
+        struct Version<'a> {
+            jsonrpc: &'a str,
+        }
+        if frame.len() <= 64 * 1024
+            && let Some(rpc_id) = rpc_id
+            && serde_json::from_str::<Version>(frame).is_ok_and(|v| v.jsonrpc == "2.0")
+            && let Ok(tag) = serde_json::from_str::<CardMeta>(scope.meta.card.get())
+            && let Ok(request) = serde_json::from_str(params.get())
+        {
+            self.register(b, ctx, rpc_id.clone(), tag, request);
+        }
+        true
+    }
+
+    fn register(
+        self: &Arc<Self>,
+        b: &mut Binding,
+        ctx: &ApprovalContext,
+        rpc_id: RequestId,
+        tag: CardMeta,
+        mut request: RequestPermissionRequest,
+    ) {
+        debug_assert_eq!(b.id, tag.binding_id);
+        request.meta.take();
         let mut expires = Instant::now() + TTL;
         if b.opening {
             if tag.purpose != "profile-reselection" || tag.operation != "load" {
@@ -301,9 +330,6 @@ impl BoundApprovals {
             }
         }
         let original_call = request.tool_call.tool_call_id.to_string();
-        // A replacement withdraws the old card even if the new one is malformed.
-        b.cards
-            .retain(|_, card| card.rpc_id != rpc_id && card.original_call != original_call);
         if !matches!(&rpc_id, RequestId::Str(s) if !s.is_empty() && s.len() <= 128)
             || !matches!(tag.purpose.as_str(), "profile-reselection" | "project-file-create")
             || !nonce(&tag.nonce)
@@ -327,7 +353,7 @@ impl BoundApprovals {
         {
             return;
         }
-        let id = card_id(&ctx.key, uuid::Uuid::new_v4());
+        let id = format!("{PREFIX}{}", uuid::Uuid::new_v4());
         request.tool_call.tool_call_id = id.clone().into();
         let event = permission_request_to_event_data(&request);
         let mut confirmation = event.as_confirmation().unwrap();
@@ -399,20 +425,8 @@ impl BoundApprovals {
             .get_mut(id)
             .filter(|c| c.receipt.is_none() && c.expires > Instant::now())
             .ok_or(RelayError::StaleBinding)?;
-        let ctx = &card.context;
-        let proof = ctx.sign(&[
-            "answer",
-            self.challenge.get().unwrap(),
-            &ctx.conversation,
-            &b.id,
-            b.sid.as_ref().unwrap().0.as_ref(),
-            &card.tag.operation,
-            &card.tag.purpose,
-            &card.tag.nonce,
-            option,
-        ]);
         let line = json!({"jsonrpc":"2.0","id":card.rpc_id,"result":{"outcome":{"outcome":"selected","optionId":option},
-            "_meta":{(META):{"proof":proof}}}})
+            "_meta":{(META):{"nonce":card.tag.nonce}}}})
         .to_string() + "\n";
         admission.deadline = admission.deadline.min(card.expires);
         let (tx, rx) = oneshot::channel();

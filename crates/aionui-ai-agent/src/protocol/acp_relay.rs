@@ -16,6 +16,8 @@ use crate::protocol::events::AgentStreamEvent;
 
 use super::byte_grants::{self, ByteGrantBinding, ReadRequest};
 
+pub use super::bound_approval::is_manual_card_id;
+
 pub const DEADLINE: Duration = Duration::from_secs(120);
 pub(crate) const META_KEY: &str = "aelix/sessionRelay";
 const METHOD_PREFIX: &str = "_aelix/session/";
@@ -233,10 +235,6 @@ impl AcpInputHistory {
 pub(super) enum IncomingFrame {
     Sdk(String),
     Reverse(ReverseRequest),
-    Permission(
-        RequestId,
-        Box<agent_client_protocol::schema::v1::RequestPermissionRequest>,
-    ),
 }
 
 pub(super) struct ReverseRequest {
@@ -370,7 +368,7 @@ impl RelayConnection {
             let id = uuid::Uuid::new_v4().to_string();
             meta.get_or_insert_with(Meta::new)
                 .insert(META_KEY.into(), json!({ "bindingId": id }));
-            self.approvals.opening(&id, load, meta.as_mut().unwrap());
+            self.approvals.opening(&id, load);
             id
         });
         OpenAttempt {
@@ -625,6 +623,20 @@ impl RelayConnection {
             .is_some_and(|prompt| prompt.receiving_on_wire);
         let frame_bytes = line.len();
         let Ok(header) = serde_json::from_str::<FrameHeader>(&line) else {
+            // An invalid/duplicate RPC ID can still replace a pending tool
+            // call if the method, session, binding and tool ID are unambiguous.
+            #[derive(Deserialize)]
+            struct Uncorrelated<'a> {
+                method: String,
+                #[serde(borrow)]
+                params: &'a RawValue,
+            }
+            if let Ok(frame) = serde_json::from_str::<Uncorrelated>(&line)
+                && frame.method == "session/request_permission"
+                && self.approvals.receive(None, frame.params, &line)
+            {
+                return None;
+            }
             // ACP stdio uses one JSON object per line. Never pass a batch or
             // malformed raw line into the SDK's tracing or parse-error data.
             if line.trim().is_empty() {
@@ -639,16 +651,11 @@ impl RelayConnection {
         {
             self.approvals.withdraw(&cancel.request_id);
         }
-        if method.as_deref() == Some("session/request_permission") {
-            let params = header.params?;
-            let request: agent_client_protocol::schema::v1::RequestPermissionRequest =
-                serde_json::from_str(params.get()).ok()?;
-            if super::bound_approval::marked(&request) {
-                if frame_bytes > 64 * 1024 {
-                    return None;
-                }
-                return Some(IncomingFrame::Permission(header.id?, Box::new(request)));
-            }
+        if method.as_deref() == Some("session/request_permission")
+            && let Some(params) = header.params
+            && self.approvals.receive(header.id.as_ref(), params, &line)
+        {
+            return None;
         }
         if let Some(name) = method.as_deref()
             && name.starts_with("_aelix/host/")
@@ -721,7 +728,7 @@ impl RelayConnection {
     pub(crate) fn incoming(&self, line: String) -> Option<String> {
         match self.classify_incoming(line)? {
             IncomingFrame::Sdk(line) => Some(line),
-            IncomingFrame::Reverse(_) | IncomingFrame::Permission(..) => None,
+            IncomingFrame::Reverse(_) => None,
         }
     }
 

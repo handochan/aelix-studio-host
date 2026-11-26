@@ -939,10 +939,6 @@ async fn run_sdk_background(
                     Ok(line) if transcript.observe(&line) => return None,
                     Ok(line) if wire.candidate => match wire.classify_incoming(line)? {
                         acp_relay::IncomingFrame::Sdk(line) => Ok(line),
-                        acp_relay::IncomingFrame::Permission(id, request) => {
-                            wire.approvals.register(id, *request);
-                            return None;
-                        }
                         acp_relay::IncomingFrame::Reverse(request) => {
                             if reverse.try_send(request).is_err() {
                                 return Some(Err(std::io::Error::other("ACP reverse request queue full")));
@@ -1151,8 +1147,12 @@ async fn run_sdk_background(
                 return Ok(());
             };
             match init_result {
-                Ok(resp) => {
+                Ok(mut resp) => {
                     handshake_relay.negotiate(&resp);
+                    // The initialize response also feeds the shared machine catalog.
+                    if let Some(meta) = &mut resp.agent_capabilities.meta {
+                        meta.remove(super::bound_approval::META);
+                    }
                     let _ = tx.send(Ok(resp));
                 }
                 Err(err) => {

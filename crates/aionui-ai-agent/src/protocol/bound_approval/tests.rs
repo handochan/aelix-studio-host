@@ -1,7 +1,6 @@
 use super::*;
-use crate::protocol::acp_relay::{IncomingFrame, META_KEY, RelayConnection};
+use crate::protocol::acp_relay::{META_KEY, RelayConnection};
 use aionui_realtime::BroadcastEventBus;
-use ed25519_dalek::{Signature, VerifyingKey};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn admission() -> RelayWriteAdmission {
@@ -11,13 +10,12 @@ fn admission() -> RelayWriteAdmission {
 fn connected() -> RelayConnection {
     let mut relay = RelayConnection::new(true, true);
     relay.approvals = Arc::new(BoundApprovals::new(Some(ApprovalContext::new(
-        Arc::new(SigningKey::from_bytes(&[7; 32])),
         "owner",
         "conversation",
         Arc::new(BroadcastEventBus::new(16)),
     ))));
     relay.negotiate(&serde_json::from_value(json!({"protocolVersion":1,"agentInfo":{"name":"aelix-acp","version":"1"},
-        "agentCapabilities":{"_meta":{(META_KEY):{"version":1,"requests":[],"notifications":[]},(META):{"version":1,"challenge":"aa".repeat(32)}}}})).unwrap());
+        "agentCapabilities":{"_meta":{(META_KEY):{"version":1,"requests":[],"notifications":[]},(META):{"version":1}}}})).unwrap());
     relay
 }
 
@@ -29,10 +27,7 @@ fn card(binding: &str) -> Value {
 }
 
 fn register(relay: &RelayConnection, frame: &Value) {
-    let Some(IncomingFrame::Permission(id, request)) = relay.classify_incoming(frame.to_string()) else {
-        panic!("expected tagged card")
-    };
-    relay.approvals.register(id, *request);
+    assert!(relay.classify_incoming(frame.to_string()).is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -105,18 +100,8 @@ async fn queued_manual_reply_never_crosses_pipe_after_withdrawal() {
     }
 }
 
-fn verify(pin: &VerifyingKey, fields: &[&str], proof: &Value) -> bool {
-    let sig = Signature::from_slice(&hex::decode(proof.as_str().unwrap()).unwrap()).unwrap();
-    let mut msg = b"aelix/manualApproval/1\0".to_vec();
-    for f in fields {
-        msg.extend_from_slice(&(f.len() as u32).to_be_bytes());
-        msg.extend_from_slice(f.as_bytes());
-    }
-    pin.verify_strict(&msg, &sig).is_ok()
-}
-
 #[tokio::test]
-async fn manual_proofs_bind_peer_conversation_operation_and_exact_selection() {
+async fn manual_reply_echoes_only_the_bound_card_nonce_and_choice() {
     let relay = connected();
     let (tx, mut rx) = mpsc::channel(1);
     relay.approvals.attach_writer(tx.downgrade());
@@ -124,21 +109,7 @@ async fn manual_proofs_bind_peer_conversation_operation_and_exact_selection() {
     let _attempt = relay.prepare_open(&mut meta, Some(&SessionId::new("saved")));
     let meta = meta.unwrap();
     let binding = meta[META_KEY]["bindingId"].as_str().unwrap();
-    let ctx_key = SigningKey::from_bytes(&[7; 32]).verifying_key();
-    let challenge = "aa".repeat(32);
-    let fields = ["open", &challenge, "conversation", binding, "saved"];
-    let proof = &meta[META]["proof"];
-    assert!(verify(&ctx_key, &fields, proof));
-    assert!(!verify(
-        &SigningKey::from_bytes(&[8; 32]).verifying_key(),
-        &fields,
-        proof
-    ));
-    for index in 1..fields.len() {
-        let mut changed = fields;
-        changed[index] = "another";
-        assert!(!verify(&ctx_key, &changed, proof));
-    }
+    assert!(meta.get(META).is_none());
     let good = card(binding);
     for (pointer, value) in [
         ("/params/sessionId", "elsewhere"),
@@ -170,59 +141,74 @@ async fn manual_proofs_bind_peer_conversation_operation_and_exact_selection() {
     receipt.await.unwrap();
     assert_eq!(bytes.last(), Some(&b'\n'));
     let answer: Value = serde_json::from_slice(&bytes).unwrap();
-    let nonce = "bb".repeat(32);
-    let fields = [
-        "answer",
-        &challenge,
-        "conversation",
-        binding,
-        "saved",
-        "load",
-        "profile-reselection",
-        &nonce,
-        "allow-once",
-    ];
-    let proof = &answer["result"]["_meta"][META]["proof"];
-    assert!(verify(&ctx_key, &fields, proof));
-    for index in 1..fields.len() {
-        let mut changed = fields;
-        changed[index] = "another";
-        assert!(!verify(&ctx_key, &changed, proof));
-    }
+    assert_eq!(
+        answer,
+        json!({"jsonrpc":"2.0","id":"wire-card","result":{
+        "outcome":{"outcome":"selected","optionId":"allow-once"},"_meta":{(META):{"nonce":"bb".repeat(32)}}}})
+    );
 }
 
-#[test]
-fn independent_supervisor_wire_vector_and_card_namespace() {
-    let seed: [u8; 32] = hex::decode("0b99a971f250cab1acef32ba3f62d6593649db1426c65f1e4d94e55bc9e460a7")
-        .unwrap()
-        .try_into()
-        .unwrap();
-    let key = SigningKey::from_bytes(&seed);
-    let expected = "1be8a6e0289684a794afa149f835b91b5c79d804eedb48c8f4c6d570c21cf9f6";
-    assert_eq!(hex::encode(key.verifying_key().as_bytes()), expected);
-    let ctx = ApprovalContext::new(Arc::new(key), "owner", "c-17", Arc::new(BroadcastEventBus::new(1)));
-    assert_eq!(
-        ctx.sign(&["open", &"aa".repeat(32), "c-17", "b-21", "s-42"]),
-        "56cd9749fa6e104f962d9526cb42e474f6908ef77f58af965fe36948eefa39542753b320ed4104a38d9107ebba33586c138db940cf124f58d5d004bd0cac7f0f"
-    );
-    assert_eq!(
-        ctx.sign(&[
-            "answer",
-            &"aa".repeat(32),
-            "c-17",
-            "b-21",
-            "s-42",
-            "load",
-            "profile-reselection",
-            &"bb".repeat(32),
-            "allow-once"
-        ]),
-        "97f237a0c1b83684108eb63d598821fe4224784879400720a0ce9c2b88c32796ad2b66bc3d5e75651b78215cc0291db4bed7ba6a038b20e6461f106f7c798c0f"
-    );
-    let u = uuid::Uuid::new_v4();
-    let issued = card_id(&ctx.key, u);
-    assert!(issued_by(&ctx.key, &issued));
-    assert!(!issued_by(&ctx.key, &format!("{PREFIX}{u}")));
-    assert!(!issued_by(&ctx.key, &format!("{PREFIX}{u}.{}", "00".repeat(16))));
-    assert!(!issued_by(&SigningKey::from_bytes(&[9; 32]), &issued));
+#[tokio::test]
+async fn malformed_current_replacement_withdraws_queued_reply() {
+    for damage in [
+        "purpose",
+        "missing-operation",
+        "invalid-options",
+        "oversized",
+        "duplicate-tool-call",
+        "tool-only",
+        "malformed-id",
+        "missing-id",
+        "bad-version",
+    ] {
+        let relay = connected();
+        let mut meta = None;
+        let _attempt = relay.prepare_open(&mut meta, Some(&SessionId::new("saved")));
+        let mut replacement = card(meta.as_ref().unwrap()[META_KEY]["bindingId"].as_str().unwrap());
+        let (tx, mut rx) = mpsc::channel(1);
+        relay.approvals.attach_writer(tx.downgrade());
+        register(&relay, &replacement);
+        let id = relay.approvals.confirmations()[0].id.clone();
+        let receipt = relay.approvals.confirm(&id, "allow-once", admission()).unwrap();
+        match damage {
+            "duplicate-tool-call" => (),
+            "malformed-id" => replacement["id"] = json!(true),
+            "missing-id" => {
+                replacement.as_object_mut().unwrap().remove("id");
+            }
+            "bad-version" => replacement["jsonrpc"] = json!("1.0"),
+            "tool-only" => {
+                replacement["id"] = json!("a-different-rpc");
+                replacement["params"]["options"] = json!(42);
+            }
+            "purpose" => replacement["params"]["_meta"][META]["purpose"] = json!("project-file-create"),
+            "missing-operation" => {
+                replacement["params"]["_meta"][META]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("operation");
+            }
+            "invalid-options" => replacement["params"]["options"] = json!(23),
+            "oversized" => replacement["params"]["toolCall"]["title"] = json!("x".repeat(65536)),
+            _ => unreachable!(),
+        }
+        let mut frame = replacement.to_string();
+        if damage == "duplicate-tool-call" {
+            frame = frame.replace(r#""toolCall":{"#, r#""toolCall":null,"toolCall":{"#);
+        }
+        assert!(relay.classify_incoming(frame).is_none());
+        assert!(
+            relay.approvals.confirmations().is_empty(),
+            "{damage} published a fresh card"
+        );
+        let f = rx.recv().await.unwrap();
+        let mut bytes = Vec::new();
+        f.manual
+            .unwrap()
+            .write(&mut bytes, &relay.approvals, &f.line)
+            .await
+            .unwrap();
+        assert!(bytes.is_empty(), "{damage} delivered the previous selection");
+        assert!(receipt.await.is_err());
+    }
 }

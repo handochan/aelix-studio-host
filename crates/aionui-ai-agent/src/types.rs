@@ -43,6 +43,7 @@ pub struct PromptMediaCaps {
 #[derive(Debug, Clone)]
 pub struct BuildTaskOptions {
     pub(crate) opening_approval_slot: Option<std::sync::Arc<crate::task_manager::OpeningApprovalSlot>>,
+    pub opening_turn_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub context: AgentSessionContext,
     pub runtime_capabilities: RuntimeCapabilities,
 }
@@ -53,6 +54,7 @@ impl BuildTaskOptions {
             context,
             runtime_capabilities: RuntimeCapabilities::default(),
             opening_approval_slot: None,
+            opening_turn_stop: None,
         }
     }
 

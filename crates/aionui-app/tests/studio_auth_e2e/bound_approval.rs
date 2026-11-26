@@ -1,12 +1,16 @@
 use super::*;
 
 async fn pending(host: &StudioHost, root: &str, purpose: &str) -> String {
+    pending_as(host, root, purpose, FIXTURE_TOKEN).await
+}
+
+async fn pending_as(host: &StudioHost, root: &str, purpose: &str, credential: &str) -> String {
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             let list = read(
                 host.client
                     .get(format!("{root}/confirmations"))
-                    .header(PRIVATE_HEADER, FIXTURE_TOKEN)
+                    .header(PRIVATE_HEADER, credential)
                     .send()
                     .await
                     .unwrap(),
@@ -38,7 +42,7 @@ async fn protected_manual_approval_during_load_and_live_selection() {
         dir.path().join("launch.py"),
     )
     .unwrap();
-    let host = start_relay_host(dir.path(), db).await;
+    let host = start_relay_host(dir.path(), db.clone()).await;
     let id = create(&host, dir.path(), "builtin-aelix").await;
     let other = create(&host, dir.path(), "builtin-aelix").await;
     sqlx::query("INSERT INTO acp_session(conversation_id, agent_source, agent_id, session_id, session_status, session_config, last_active_at)
@@ -57,6 +61,42 @@ async fn protected_manual_approval_during_load_and_live_selection() {
         .header(PRIVATE_HEADER, FIXTURE_TOKEN);
     let open = tokio::spawn(async move { opening.send().await.unwrap() });
     let load = pending(&host, &root, "profile-reselection").await;
+    // Wait for the async catalog writer and verify a sibling capability was
+    // actually persisted, so an empty row cannot satisfy the privacy assertion.
+    let caps: Value = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let raw: Option<String> =
+                sqlx::query_scalar("SELECT agent_capabilities FROM agent_metadata WHERE agent_id='builtin-aelix'")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            if let Some(caps) = raw.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                && caps["_meta"]["aelix/sessionRelay"]["version"] == 1
+            {
+                break caps;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(caps["_meta"].get("aelix/manualApproval").is_none(), "{caps}");
+    let catalog = read(
+        host.client
+            .patch(format!("{}/api/agents/builtin-aelix/enabled", host.url))
+            .header(PRIVATE_HEADER, FIXTURE_TOKEN)
+            .json(&json!({"enabled":true}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(catalog["data"].to_string().contains("aelix/sessionRelay"), "{catalog}");
+    assert!(
+        !catalog["data"].to_string().contains("aelix/manualApproval"),
+        "{catalog}"
+    );
     assert!(!open.is_finished());
     let live: Value = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -291,32 +331,52 @@ async fn protected_manual_approval_during_load_and_live_selection() {
     assert_eq!(wire[2]["result"]["outcome"]["optionId"], "allow-once");
     assert_eq!(wire[0]["result"]["outcome"]["optionId"], "allow-once");
     assert_eq!(wire[1]["result"]["outcome"]["optionId"], "reject-once");
-    // A replacement peer has full control over its own toolCallIds.
-    // Its deliberate collision cannot turn a stale Studio click into a legacy reply.
+    // Restart the entire host on the saved database with a rotated Studio
+    // credential. The legacy peer deliberately reuses the first host's UI ID.
+    drop(websocket);
+    host.tasks.clear().await;
+    drop(host);
     std::fs::write(dir.path().join("legacy-id"), &load).unwrap();
+    let credential = "b".repeat(64);
+    let replacement = start_relay_host_with_credential(dir.path(), db, &credential).await;
+    let root = format!("{}/api/conversations/{id}", replacement.url);
     read(
-        host.client
-            .post(format!("{root}/runtime/restart"))
-            .header(PRIVATE_HEADER, FIXTURE_TOKEN)
+        replacement
+            .client
+            .post(format!("{root}/runtime/ensure"))
+            .header(PRIVATE_HEADER, &credential)
             .send()
             .await
             .unwrap(),
         StatusCode::OK,
     )
     .await;
-    let alias = "studio-manual-00000000-0000-4000-8000-000000000000";
-    assert_eq!(pending(&host, &root, alias).await, alias);
-    read(desktop(alias, "normal", false).send().await.unwrap(), StatusCode::OK).await;
-    assert_eq!(pending(&host, &root, &load).await, load);
+    let reply = |id: &str, option: &str| {
+        replacement
+            .client
+            .post(format!("{root}/confirmations/{id}/confirm"))
+            .header(PRIVATE_HEADER, &credential)
+            .json(&json!({"msg_id":id,"data":{"value":option}}))
+    };
+    let ordinary = "ordinary-legacy-tool";
+    assert_eq!(pending_as(&replacement, &root, ordinary, &credential).await, ordinary);
+    read(reply(ordinary, "normal").send().await.unwrap(), StatusCode::OK).await;
+    let received = dir.path().join("legacy-replies");
+    wait_until(|| std::fs::read_to_string(&received).is_ok_and(|s| s.lines().count() == 2)).await;
     code(
-        desktop(&load, "allow-once", false).send().await.unwrap(),
+        reply(&load, "allow-once").send().await.unwrap(),
         StatusCode::CONFLICT,
         "EXT_STALE_BINDING",
     )
     .await;
-    let legacy = dir.path().join("legacy-replies");
-    wait_until(|| std::fs::read_to_string(&legacy).is_ok_and(|s| s.contains("normal"))).await;
-    let legacy: Value = serde_json::from_str(&std::fs::read_to_string(legacy).unwrap()).unwrap();
-    assert_eq!(legacy["id"], alias);
-    assert_eq!(legacy["result"]["outcome"]["optionId"], "normal");
+    let frames: Vec<Value> = std::fs::read_to_string(received)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0]["id"], ordinary);
+    assert_eq!(frames[0]["result"]["outcome"]["optionId"], "normal");
+    assert_eq!(frames[1]["id"], load);
+    assert_eq!(frames[1]["result"]["outcome"]["outcome"], "cancelled");
 }

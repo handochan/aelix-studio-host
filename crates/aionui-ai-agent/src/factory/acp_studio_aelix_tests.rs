@@ -36,13 +36,24 @@ for line in sys.stdin:
     req = json.loads(line)
     if req['method'] == 'initialize':
         offered = req['params'].get('clientCapabilities', {}).get('_meta', {}).get('aelix/sessionRelay')
-        assert bool(offered) == (case in ('original', 'moved', 'wrong-name'))
+        assert bool(offered) == (case in ('original', 'moved', 'wrong-name', 'stopped-load', 'control-load', 'stopped-before-publish'))
+        manual = req['params'].get('clientCapabilities',{}).get('_meta',{}).get('aelix/manualApproval')
+        assert manual == ({'version': 1} if offered else None)
         result = {
             'protocolVersion': 1,
             'agentInfo': {'name': 'other-acp' if case == 'wrong-name' else 'aelix-acp', 'version': '0.0.0'},
-            'agentCapabilities': {'_meta': {'aelix/sessionRelay': {
+            'agentCapabilities': {'loadSession': True, '_meta': {'aelix/manualApproval': {'version': 1}, 'aelix/sessionRelay': {
                 'version': 1, 'requests': ['_aelix/session/state'], 'notifications': []}}},
         }
+    elif req['method'] == 'session/load':
+        assert req['params']['sessionId'] == 'saved'
+        binding = req['params']['_meta']['aelix/sessionRelay']
+        payload = {'sessionId':'saved','_meta':{'aelix/manualApproval':{**binding,'operation':'load',
+            'nonce':'ab'*32,'purpose':'profile-reselection'}},'toolCall':{'toolCallId':'rpc','rawInput':{'description':'changed'}},
+            'options':[{'kind':'allow_once','optionId':'allow-once','name':'Once'},{'kind':'reject_once','optionId':'reject-once','name':'Decline'}]}
+        print(json.dumps({'jsonrpc':'2.0','method':'session/request_permission','id':'card','params':payload}),flush=True)
+        open(os.path.join(root,'sent-card'),'w').close()
+        result = {'_meta':{'aelix/sessionRelay':binding}}
     elif req['method'] == 'session/new':
         result = {'sessionId': 'host67-session'}
         binding = req['params'].get('_meta', {}).get('aelix/sessionRelay')
@@ -60,6 +71,9 @@ async fn studio_launch_and_relay_use_the_seeded_catalog_entry() {
     for case in [
         "missing",
         "original",
+        "stopped-load",
+        "control-load",
+        "stopped-before-publish",
         "moved",
         "manual",
         "command-override",
@@ -232,7 +246,10 @@ async fn studio_launch_child() {
     };
     assert_eq!(spec.command, expected);
     let provenance = descriptor_path && case != "unproven";
-    let candidate = matches!(case.as_str(), "original" | "moved" | "wrong-name");
+    let candidate = matches!(
+        case.as_str(),
+        "original" | "moved" | "wrong-name" | "stopped-load" | "control-load" | "stopped-before-publish"
+    );
     assert_eq!(is_builtin_aelix(&meta, provenance), candidate);
     if candidate {
         assert_eq!(meta.id, AGENT_ID);
@@ -266,6 +283,15 @@ async fn studio_launch_child() {
     )
     .await;
     params.studio_launch = provenance;
+    let bus = Arc::new(BroadcastEventBus::new(16));
+    let mut cards = bus.subscribe();
+    if candidate {
+        params.approval_context = Some(crate::protocol::bound_approval::ApprovalContext::new(
+            USER,
+            &params.conversation_id,
+            bus,
+        ));
+    }
     let paths = aionui_extension::resolve_skill_paths(&workspace, &workspace);
     let (manager, _events, _notifications) = AcpAgentManager::build(
         Arc::new(params),
@@ -274,6 +300,47 @@ async fn studio_launch_child() {
     )
     .await
     .unwrap();
+    if matches!(
+        case.as_str(),
+        "control-load" | "stopped-load" | "stopped-before-publish"
+    ) {
+        let manager = Arc::new(manager);
+        manager.set_session_id("saved".to_owned()).await;
+        let slot = Arc::new(crate::task_manager::OpeningApprovalSlot::default());
+        if case == "stopped-before-publish" {
+            slot.stop();
+            assert!(slot.publish(&manager).is_err());
+            assert!(!workspace.join("sent-card").exists());
+            return;
+        }
+        let (published, wait_published) = tokio::sync::oneshot::channel();
+        let (resume, wait_resume) = tokio::sync::oneshot::channel();
+        let warmup = tokio::spawn({
+            let slot = slot.clone();
+            let manager = manager.clone();
+            async move {
+                slot.publish(&manager).unwrap();
+                published.send(()).unwrap();
+                wait_resume.await.unwrap();
+                manager.warmup_session().await
+            }
+        });
+        wait_published.await.unwrap();
+        if case == "stopped-load" {
+            slot.stop();
+        }
+        resume.send(()).unwrap();
+        warmup.await.unwrap().unwrap();
+        assert!(workspace.join("sent-card").exists());
+        assert_eq!(
+            std::iter::from_fn(|| cards.try_recv().ok())
+                .filter(|m| m.name == "message.stream")
+                .count(),
+            usize::from(case == "control-load")
+        );
+        manager.kill_and_wait(None).await;
+        return;
+    }
     manager.warmup_session().await.unwrap();
     assert_eq!(manager.session_id().await.as_deref(), Some("host67-session"));
     let discovery = manager.relay_discovery();

@@ -65,7 +65,9 @@ impl PermissionRouter {
 
                 // Bound cards can only enter through the raw, request-ID-aware
                 // Studio transport. Refuse a tagged card on any fallback path.
-                if crate::protocol::bound_approval::marked(&perm_req.request) {
+                if crate::protocol::bound_approval::marked(&perm_req.request)
+                    || crate::protocol::bound_approval::is_manual_card_id(&call_id)
+                {
                     let _ = perm_req.response_tx.send(PermissionDecision::Cancelled);
                     continue;
                 }

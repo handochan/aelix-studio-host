@@ -52,6 +52,10 @@ async fn fixture(dir: &Path) -> aionui_db::Database {
 }
 
 async fn start_relay_host(dir: &Path, db: aionui_db::Database) -> StudioHost {
+    start_relay_host_with_credential(dir, db, FIXTURE_TOKEN).await
+}
+
+async fn start_relay_host_with_credential(dir: &Path, db: aionui_db::Database, credential: &str) -> StudioHost {
     let python = aionui_runtime::resolve_command_path("python3").unwrap();
     let launch = json!({
         "command": python,
@@ -62,7 +66,7 @@ async fn start_relay_host(dir: &Path, db: aionui_db::Database) -> StudioHost {
         }
     })
     .to_string();
-    StudioHost::start_with_db_and_launch(dir, db, true, Some(&launch)).await
+    StudioHost::start_with_credential(dir, db, true, Some(&launch), credential).await
 }
 
 async fn create(host: &StudioHost, dir: &Path, agent_id: &str) -> String {

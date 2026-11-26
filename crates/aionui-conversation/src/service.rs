@@ -4464,12 +4464,8 @@ impl ConversationService {
 
         let active_turn_id = self.runtime_state.active_turn_id_for(conversation_id);
         if active_turn_id.is_none() && turn_id.is_empty() {
-            task_manager.visit_approval_task(conversation_id, &mut |task, _opening| {
-                if let AgentInstance::Acp(agent) = task
-                    && agent.relay_owned_by(user_id)
-                {
-                    agent.stop_bound_approvals();
-                }
+            self.runtime_state.stop_opening(conversation_id, None, || {
+                task_manager.stop_approvals(conversation_id, user_id)
             });
         }
         if active_turn_id.as_deref() != Some(turn_id) {
@@ -4495,14 +4491,9 @@ impl ConversationService {
             // Record the intent instead. The orchestrator applies it as soon as
             // the task appears, so a cancel issued during the build behaves like
             // one issued a second later.
-            task_manager.visit_approval_task(conversation_id, &mut |task, _opening| {
-                if let AgentInstance::Acp(agent) = task
-                    && agent.relay_owned_by(user_id)
-                {
-                    agent.stop_bound_approvals();
-                }
+            self.runtime_state.stop_opening(conversation_id, Some(turn_id), || {
+                task_manager.stop_approvals(conversation_id, user_id)
             });
-            self.runtime_state.defer_cancel(conversation_id, turn_id);
             info!(
                 conversation_id,
                 turn_id, "Cancel arrived before the agent registered; deferring it to the build"

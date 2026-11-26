@@ -303,14 +303,11 @@ pub(super) async fn build(
     .await;
     params.studio_launch = studio_launch;
     if build_context.team.is_none() && crate::protocol::acp_relay::is_builtin_aelix(&params.metadata, studio_launch) {
-        params.approval_context = deps.agent_registry.approval_key(&params.user_id).map(|key| {
-            crate::protocol::bound_approval::ApprovalContext::new(
-                key,
-                &params.user_id,
-                &params.conversation_id,
-                deps.broadcaster.clone(),
-            )
-        });
+        params.approval_context = Some(crate::protocol::bound_approval::ApprovalContext::new(
+            &params.user_id,
+            &params.conversation_id,
+            deps.broadcaster.clone(),
+        ));
     }
     params.team_permission_mode = build_context.team.as_ref().map(|team| {
         if team.runtime_seed.selected_permission_mode.as_deref() == Some("yolo") {
@@ -375,7 +372,7 @@ pub(super) async fn build(
         .await;
 
     if let Some(registration) = &mut opening_registration {
-        registration.slot.check_current()?;
+        registration.slot.finish_warmup()?;
         registration.agent.take();
     }
     Ok(instance)
