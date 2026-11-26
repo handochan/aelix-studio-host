@@ -4462,60 +4462,42 @@ impl ConversationService {
                 id: conversation_id.to_owned(),
             })?;
 
-        let active_turn_id = self.runtime_state.active_turn_id_for(conversation_id);
-        if active_turn_id.is_none() && turn_id.is_empty() {
-            self.runtime_state.stop_opening(conversation_id, None, || {
-                task_manager.stop_approvals(conversation_id, user_id)
-            });
-        }
-        if active_turn_id.as_deref() != Some(turn_id) {
-            info!(
-                conversation_id,
-                requested_turn_id = %turn_id,
-                active_turn_id = active_turn_id.as_deref(),
-                "cancel ignored because turn id mismatched"
-            );
-            return Ok(CancelConversationResponse {
-                runtime: self.runtime_summary_for(conversation_id).await,
-            });
-        }
-
-        let Some(agent) = task_manager.get_task(conversation_id) else {
-            // The turn IS live — its id matched above — but its agent has not
-            // registered yet, because building one runs real work first (an
-            // Antigravity build probes models, checks the CLI version, installs
-            // its permission hook and writes the MCP config). Dropping the
-            // request here loses it: the turn runs to completion while the user
-            // has been told it stopped.
-            //
-            // Record the intent instead. The orchestrator applies it as soon as
-            // the task appears, so a cancel issued during the build behaves like
-            // one issued a second later.
-            self.runtime_state.stop_opening(conversation_id, Some(turn_id), || {
-                task_manager.stop_approvals(conversation_id, user_id)
-            });
-            info!(
-                conversation_id,
-                turn_id, "Cancel arrived before the agent registered; deferring it to the build"
-            );
-            // A deferred cancel IS a real cancel intent — the orchestrator
-            // applies it as soon as the task appears — so pending deliveries
-            // aimed here must go now, not after the turn we are cancelling
-            // finally starts.
-            self.notify_turn_cancelled(user_id, conversation_id, turn_id, cause)
-                .await;
-            return Ok(CancelConversationResponse {
-                runtime: self.runtime_summary_for(conversation_id).await,
-            });
+        use crate::runtime_state::StopAction;
+        let action = self.runtime_state.admit_stop(
+            conversation_id,
+            turn_id,
+            cause == TurnCancelCause::UserRequested,
+            || {
+                let ready = task_manager.get_task(conversation_id);
+                task_manager.stop_approvals(conversation_id, user_id);
+                ready
+            },
+        );
+        let (agent, dispatch, lease) = match action {
+            StopAction::Ready(agent, dispatch, lease) => (agent, dispatch, lease),
+            StopAction::Deferred(dispatch) => {
+                dispatch.drain_submission().await;
+                self.notify_turn_cancelled(user_id, conversation_id, turn_id, cause)
+                    .await;
+                return Ok(CancelConversationResponse {
+                    runtime: self.runtime_summary_for(conversation_id).await,
+                });
+            }
+            StopAction::Idle | StopAction::Unmatched => {
+                return Ok(CancelConversationResponse {
+                    runtime: self.runtime_summary_for(conversation_id).await,
+                });
+            }
         };
-
-        self.runtime_state.mark_cancelling(conversation_id);
+        // A Send already in the short handoff section must reach its backend
+        // before Cancel. Queued and preflighting sends see the stopped gate.
+        dispatch.drain_submission().await;
         if let Err(e) = agent.cancel().await {
-            self.runtime_state.clear_cancelling(conversation_id);
             warn!(conversation_id, turn_id, error = %ErrorChain(&e), "Failed to cancel agent");
             return Err(e.into());
         }
 
+        lease.acknowledge();
         // The watchdog is runtime-agnostic — it only checks whether the turn is
         // still claimed and kills the task. agy cancels by killing its per-turn
         // child, but nothing guarantees the pump drains, and without this net a
@@ -4528,22 +4510,21 @@ impl ConversationService {
 
             tokio::spawn(async move {
                 tokio::time::sleep(ACP_CANCEL_DRAIN_TIMEOUT).await;
-                if runtime_state.active_turn_id_for(&conv_id).as_deref() == Some(active_turn.as_str())
-                    && runtime_state.is_cancelling(&conv_id)
-                {
+                if let Some(shutdown) = runtime_state.with_cancelling_turn(&conv_id, &active_turn, || {
+                    task_manager.retire_cancelled_task(&conv_id, &agent)
+                }) {
                     warn!(
                         conversation_id = %conv_id,
                         turn_id = %active_turn,
                         timeout_ms = ACP_CANCEL_DRAIN_TIMEOUT.as_millis() as u64,
                         "CLI agent cancel did not drain before timeout; killing task"
                     );
-                    task_manager
-                        .kill_and_wait(&conv_id, Some(AgentKillReason::UserCancelTimeout))
-                        .await;
+                    shutdown.await;
                 }
             });
         }
 
+        drop(lease);
         info!(conversation_id, turn_id, "Stream cancel acknowledged");
         self.notify_turn_cancelled(user_id, conversation_id, turn_id, cause)
             .await;

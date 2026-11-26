@@ -86,6 +86,15 @@ pub trait IWorkerTaskManager: Send + Sync {
         reason: Option<AgentKillReason>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
+    /// Detach the exact ready task targeted by a delayed Stop watchdog.
+    /// Managers supporting concurrent replacement must make the match and
+    /// removal atomic, as in the production slot map.
+    fn retire_cancelled_task(&self, id: &str, target: &AgentInstance) -> Option<BoxFuture<'static, ()>> {
+        self.get_task(id)
+            .filter(|task| std::ptr::addr_eq(task.as_task(), target.as_task()))
+            .map(|_| self.kill_and_wait(id, Some(AgentKillReason::UserCancelTimeout)))
+    }
+
     /// Kill, remove, and wait for all active tasks to stop.
     async fn clear(&self);
 
@@ -428,6 +437,17 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
         Box::pin(std::future::ready(()))
     }
 
+    fn retire_cancelled_task(&self, id: &str, target: &AgentInstance) -> Option<BoxFuture<'static, ()>> {
+        let (_, slot) = self.tasks.remove_if(id, |_, slot| {
+            slot.ready
+                .get()
+                .is_some_and(|managed| std::ptr::addr_eq(managed.agent.as_task(), target.as_task()))
+        })?;
+        self.invalidate_runtime_tokens(id);
+        slot.retire()
+            .map(|agent| agent.kill_and_wait(Some(AgentKillReason::UserCancelTimeout)))
+    }
+
     async fn clear(&self) {
         let keys: Vec<String> = self.tasks.iter().map(|r| r.key().clone()).collect();
         let mut waits = Vec::new();
@@ -717,6 +737,23 @@ mod tests {
             async move { Ok(mock_instance(MockAgent::new(opts.conversation_id(), None))) }.boxed()
         });
         WorkerTaskManagerImpl::new(factory)
+    }
+
+    #[tokio::test]
+    async fn cancel_watchdog_leaves_a_replacement_slot_alone() {
+        let manager = make_manager();
+        let first = manager.get_or_build_task("conv", make_options("conv")).await.unwrap();
+        manager
+            .kill_and_wait("conv", Some(AgentKillReason::RuntimeRestart))
+            .await;
+        let next = manager.get_or_build_task("conv", make_options("conv")).await.unwrap();
+        assert!(manager.retire_cancelled_task("conv", &first).is_none());
+        assert!(manager.get_task("conv").is_some());
+        let shutdown = manager
+            .retire_cancelled_task("conv", &next)
+            .expect("exact slot retired");
+        assert!(manager.get_task("conv").is_none());
+        shutdown.await;
     }
 
     fn capture_logs(max_level: tracing::Level, f: impl FnOnce()) -> String {

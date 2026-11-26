@@ -89,6 +89,16 @@ pub trait IAgentTask: Send + Sync {
     /// channel returned by [`Self::subscribe`].
     async fn send_message(&self, data: SendMessageData) -> Result<(), AgentSendError>;
 
+    /// Return false when Stop wins before submission. Backends with async
+    /// preparation override this to fence the actual backend handoff.
+    async fn send_with_dispatch(
+        &self,
+        data: SendMessageData,
+        gate: &crate::types::TurnDispatch,
+    ) -> Result<bool, AgentSendError> {
+        Ok(gate.start(self.send_message(data)).await.transpose()?.is_some())
+    }
+
     /// Stop the current streaming response without killing the agent.
     async fn cancel(&self) -> Result<(), AgentError>;
 

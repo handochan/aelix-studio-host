@@ -54,6 +54,10 @@ for line in sys.stdin:
         print(json.dumps({'jsonrpc':'2.0','method':'session/request_permission','id':'card','params':payload}),flush=True)
         open(os.path.join(root,'sent-card'),'w').close()
         result = {'_meta':{'aelix/sessionRelay':binding}}
+    elif req['method'] == 'session/prompt':
+        with open(os.path.join(root, 'prompts'), 'a') as received:
+            print(json.dumps(req['params']['prompt']), file=received)
+        result = {'stopReason':'cancelled'}
     elif req['method'] == 'session/new':
         result = {'sessionId': 'host67-session'}
         binding = req['params'].get('_meta', {}).get('aelix/sessionRelay')
@@ -343,6 +347,9 @@ async fn studio_launch_child() {
     }
     manager.warmup_session().await.unwrap();
     assert_eq!(manager.session_id().await.as_deref(), Some("host67-session"));
+    if case == "original" {
+        verify_stop_before_sdk_handoff(&manager, &workspace).await;
+    }
     let discovery = manager.relay_discovery();
     manager.kill_and_wait(None).await;
     if matches!(case.as_str(), "original" | "moved") {
@@ -350,4 +357,43 @@ async fn studio_launch_child() {
     } else {
         assert_eq!(discovery.err(), Some(RelayError::Unavailable));
     }
+}
+
+async fn verify_stop_before_sdk_handoff(manager: &AcpAgentManager, workspace: &std::path::Path) {
+    use crate::agent_task::IAgentTask;
+    use crate::protocol::events::AgentStreamEvent;
+    use crate::types::{SendMessageData, TurnDispatch};
+    let message = |text: &str| SendMessageData {
+        content: text.to_owned(),
+        msg_id: text.to_owned(),
+        turn_id: Some(text.to_owned()),
+        hidden_input_id: None,
+        files: vec![],
+        attachments: vec![],
+        inject_skills: vec![],
+    };
+    let gate = TurnDispatch::default();
+    let held = gate.enter().await.unwrap();
+    let mut events = manager.subscribe();
+    let send = manager.send_with_dispatch(message("withdrawn-prompt"), &gate);
+    tokio::pin!(send);
+    tokio::select! {
+        result=&mut send => panic!("prompt returned before reaching the held submission gate: {result:?}"),
+        seen=tokio::time::timeout(Duration::from_secs(5),async {
+            while !matches!(events.recv().await.unwrap(),AgentStreamEvent::Start(_)) {}
+        }) => seen.expect("preflight must reach Start"),
+    }
+    gate.stop();
+    drop(held);
+    send.await.unwrap();
+    let wire = workspace.join("prompts");
+    assert!(!wire.exists(), "a stopped preflight reached ACP");
+    manager
+        .send_with_dispatch(message("independent-prompt"), &TurnDispatch::default())
+        .await
+        .unwrap();
+    let recorded = std::fs::read_to_string(wire).unwrap();
+    assert_eq!(recorded.lines().count(), 1);
+    assert!(recorded.contains("independent-prompt"));
+    assert!(!recorded.contains("withdrawn-prompt"));
 }

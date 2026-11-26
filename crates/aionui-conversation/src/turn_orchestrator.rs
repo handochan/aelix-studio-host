@@ -97,6 +97,15 @@ impl ConversationTurnOrchestrator {
         });
     }
 
+    fn settle_stopped(&self, user: &str, conversation: &str, turn: &str, message: &str) -> ConversationTurnResult {
+        self.service
+            .broadcast_turn_settled_without_relay(user, conversation, turn, message);
+        ConversationTurnResult {
+            status: ConversationTurnStatus::Completed,
+            error_message: None,
+        }
+    }
+
     async fn run_attempt(&self, mut input: TurnAttemptInput) -> Result<TurnAttemptResult, ConversationTurnResult> {
         let build_started_at = now_ms();
         let availability_agent_id = availability_agent_id(&input.build_options);
@@ -107,29 +116,20 @@ impl ConversationTurnOrchestrator {
             "Agent task build started"
         );
 
-        input.build_options.opening_turn_stop = Some(
-            self.service
-                .runtime_state()
-                .opening_turn_stop(&input.conv_id, &input.turn_id),
-        );
+        let runtime_state = self.service.runtime_state();
+        let dispatch = runtime_state.turn_dispatch(&input.conv_id, &input.turn_id);
+        if dispatch.is_stopped() {
+            return Err(self.settle_stopped(&input.user_id, &input.conv_id, &input.turn_id, &input.msg_id));
+        }
+        input.build_options.opening_turn_stop = Some(dispatch.stop_flag());
         let build = self
             .task_manager
             .get_or_build_task(&input.conv_id, input.build_options)
             .await;
-        let runtime_state = self.service.runtime_state();
         // A cancelled opening may fail warmup. Settle the stopped turn before
         // projecting any build failure or dispatching its first prompt.
-        if runtime_state.take_deferred_cancel(&input.conv_id, &input.turn_id) {
-            self.service.broadcast_turn_settled_without_relay(
-                &input.user_id,
-                &input.conv_id,
-                &input.turn_id,
-                &input.msg_id,
-            );
-            return Err(ConversationTurnResult {
-                status: ConversationTurnStatus::Completed,
-                error_message: None,
-            });
+        if dispatch.is_stopped() {
+            return Err(self.settle_stopped(&input.user_id, &input.conv_id, &input.turn_id, &input.msg_id));
         }
         let agent = match build {
             Ok(agent) => agent,
@@ -265,7 +265,7 @@ impl ConversationTurnOrchestrator {
                 && aggregate_summary.safe_to_auto_replay();
             let relay = StreamRelay::new(
                 input.conv_id.clone(),
-                msg_id,
+                msg_id.clone(),
                 input.turn_id.clone(),
                 input.user_id.clone(),
                 self.service.conversation_repo().clone(),
@@ -347,6 +347,9 @@ impl ConversationTurnOrchestrator {
                     }
                 }
             }
+            if !runtime_state.register_sender(&input.conv_id, &dispatch, &agent) {
+                return Err(self.settle_stopped(&input.user_id, &input.conv_id, &input.turn_id, &msg_id));
+            }
             let send_agent = agent.clone();
             let conv_id_send = input.conv_id.clone();
             let turn_id_for_send = input.turn_id.clone();
@@ -355,8 +358,15 @@ impl ConversationTurnOrchestrator {
             let feedback_agent_id = availability_agent_id.clone();
             let (send_error_tx, send_error_rx) = oneshot::channel();
 
+            let send_gate = dispatch.clone();
+            let (skipped, skipped_rx) = oneshot::channel();
             tokio::spawn(async move {
-                if let Err(e) = send_agent.send_message(current_send).await {
+                let result = send_agent.as_task().send_with_dispatch(current_send, &send_gate).await;
+                if matches!(result, Ok(false)) {
+                    let _ = skipped.send(());
+                    return;
+                }
+                if let Err(e) = result {
                     let failure_message = send_error_display_message(&e);
                     record_agent_session_failure(
                         &feedback_service,
@@ -396,7 +406,14 @@ impl ConversationTurnOrchestrator {
                 }
             });
 
-            let outcome = relay.consume_with_send_error(rx, send_error_rx).await;
+            let outcome = tokio::select! {
+                biased;
+                Ok(()) = skipped_rx => {
+                    return Err(self.settle_stopped(&input.user_id,&input.conv_id,&input.turn_id,&msg_id));
+                }
+                result=relay.consume_with_send_error(rx,send_error_rx)=>result
+            };
+            runtime_state.finish_send(&input.conv_id, &dispatch);
             aggregate_summary.merge(&outcome.attempt);
 
             if let Some(session_key) = agent.get_session_key() {

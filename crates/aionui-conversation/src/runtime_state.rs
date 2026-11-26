@@ -6,6 +6,7 @@ use std::{
     },
 };
 
+use aionui_ai_agent::{AgentInstance, types::TurnDispatch};
 use aionui_api_types::{ConversationRuntimeStateKind, ConversationRuntimeSummary};
 use aionui_common::ConversationStatus;
 use tokio::sync::Notify;
@@ -27,14 +28,79 @@ struct ConversationRuntimeState {
     deleting_conversations: HashSet<String>,
     cancelling_conversations: HashSet<String>,
     restarting_conversations: HashSet<String>,
-    /// Cancels that arrived before the turn's agent registered, keyed by
-    /// conversation and holding the turn they were meant for.
-    deferred_cancels: HashMap<String, (String, Arc<AtomicBool>)>,
+    turn_stops: HashMap<String, TurnStop>,
+    /// A ready agent may be reused by a successor turn. Keep that successor
+    /// out until the preceding turn's asynchronous Cancel has been handed off.
+    pending_stops: HashMap<String, usize>,
     /// The turn each (event, conversation) pair has already been reported for.
     /// One entry per pair, overwritten as turns advance, so it cannot grow with
     /// time. See [`ConversationRuntimeStateService::should_log_once_for_turn`].
     logged_once_per_turn: HashMap<(OncePerTurn, String), String>,
     shutting_down: bool,
+}
+
+struct TurnStop {
+    turn_id: String,
+    gate: Arc<TurnDispatch>,
+    deferred: bool,
+    acknowledged: bool,
+    sender: Option<AgentInstance>,
+}
+
+impl std::fmt::Debug for TurnStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnStop")
+            .field("turn_id", &self.turn_id)
+            .field("stopped", &self.gate.is_stopped())
+            .field("sender", &self.sender.as_ref().map(AgentInstance::agent_type))
+            .finish_non_exhaustive()
+    }
+}
+
+pub(crate) enum StopAction {
+    Unmatched,
+    Idle,
+    Deferred(Arc<TurnDispatch>),
+    Ready(AgentInstance, Arc<TurnDispatch>, StopLease),
+}
+
+pub(crate) struct StopLease {
+    state: Arc<ConversationRuntimeStateService>,
+    conversation: String,
+    turn_id: String,
+}
+
+impl StopLease {
+    pub(crate) fn acknowledge(&self) {
+        let mut state = self.state.state.lock().unwrap();
+        if let Some(stop) = state
+            .turn_stops
+            .get_mut(&self.conversation)
+            .filter(|s| s.turn_id == self.turn_id)
+        {
+            stop.acknowledged = true;
+        }
+    }
+}
+
+impl Drop for StopLease {
+    fn drop(&mut self) {
+        let mut state = self.state.state.lock().unwrap();
+        if let Some(count) = state.pending_stops.get_mut(&self.conversation) {
+            *count -= 1;
+            if *count == 0 {
+                state.pending_stops.remove(&self.conversation);
+                if state
+                    .turn_stops
+                    .get(&self.conversation)
+                    .is_some_and(|s| s.turn_id == self.turn_id && !s.acknowledged)
+                {
+                    state.cancelling_conversations.remove(&self.conversation);
+                }
+                self.state.release_notify.notify_waiters();
+            }
+        }
+    }
 }
 
 /// Events that are worth one log line per turn rather than one per attempt.
@@ -199,6 +265,10 @@ impl ConversationRuntimeStateService {
             });
         }
 
+        Self::check_stop_handoff(&state, conversation_id)?;
+        if let Some(old) = state.turn_stops.remove(conversation_id) {
+            old.gate.stop();
+        }
         state
             .active_turns
             .insert(conversation_id.to_owned(), turn_id.to_owned());
@@ -242,7 +312,9 @@ impl ConversationRuntimeStateService {
     pub async fn wait_until_unclaimed(&self, conversation_id: &str) {
         loop {
             let notified = self.release_notify.notified();
-            if !self.is_claimed(conversation_id) {
+            if self.state.lock().is_ok_and(|state| {
+                !state.active_turns.contains_key(conversation_id) && !state.pending_stops.contains_key(conversation_id)
+            }) {
                 return;
             }
             notified.await;
@@ -348,72 +420,152 @@ impl ConversationRuntimeStateService {
         }
     }
 
-    fn turn_stop(state: &mut ConversationRuntimeState, conversation: &str, turn: &str) -> Arc<AtomicBool> {
-        let (generation, flag) = state.deferred_cancels.entry(conversation.to_owned()).or_default();
-        if generation != turn {
-            *generation = turn.to_owned();
-            *flag = Arc::default();
+    fn turn_stop<'a>(state: &'a mut ConversationRuntimeState, conversation: &str, turn: &str) -> &'a mut TurnStop {
+        let stop = state
+            .turn_stops
+            .entry(conversation.to_owned())
+            .or_insert_with(|| TurnStop {
+                turn_id: turn.to_owned(),
+                gate: Arc::default(),
+                deferred: false,
+                acknowledged: false,
+                sender: None,
+            });
+        if stop.turn_id != turn {
+            stop.gate.stop();
+            *stop = TurnStop {
+                turn_id: turn.to_owned(),
+                gate: Arc::default(),
+                deferred: false,
+                acknowledged: false,
+                sender: None,
+            };
         }
-        flag.clone()
+        stop
     }
 
-    /// The turn carries its stop marker into the factory even if a Stop
-    /// arrived before the task manager had a slot for this conversation.
-    pub(crate) fn opening_turn_stop(&self, conversation: &str, turn: &str) -> Arc<AtomicBool> {
+    pub(crate) fn turn_dispatch(&self, conversation: &str, turn: &str) -> Arc<TurnDispatch> {
         let mut state = self.state.lock().unwrap();
-        if state
-            .active_turns
-            .get(conversation)
-            .is_some_and(|active| active != turn)
-        {
-            return Arc::new(AtomicBool::new(true));
+        if state.active_turns.get(conversation).map(String::as_str) == Some(turn) {
+            return Self::turn_stop(&mut state, conversation, turn).gate.clone();
         }
-        Self::turn_stop(&mut state, conversation, turn)
+        let expired = Arc::new(TurnDispatch::default());
+        expired.stop();
+        expired
+    }
+
+    /// Pin the submitting agent even if a concurrent eviction removes its
+    /// task slot. Only the matching live turn can register a sender.
+    pub(crate) fn register_sender(&self, id: &str, gate: &Arc<TurnDispatch>, agent: &AgentInstance) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if let Some(stop) = state.turn_stops.get_mut(id)
+            && Arc::ptr_eq(gate, &stop.gate)
+            && !gate.is_stopped()
+        {
+            stop.sender = Some(agent.clone());
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn finish_send(&self, id: &str, gate: &Arc<TurnDispatch>) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(stop) = state.turn_stops.get_mut(id).filter(|s| Arc::ptr_eq(gate, &s.gate)) {
+            stop.sender = None;
+        }
     }
 
     pub fn defer_cancel(&self, conversation: &str, turn: &str) {
         let mut state = self.state.lock().unwrap();
         if state.active_turns.get(conversation).is_none_or(|active| active == turn) {
-            Self::turn_stop(&mut state, conversation, turn).store(true, Ordering::Release);
+            let entry = Self::turn_stop(&mut state, conversation, turn);
+            entry.gate.stop();
+            entry.deferred = true;
         }
     }
 
-    /// Order Stop against both a successor turn claim and registration of a
-    /// task slot. The callback only takes task/approval locks (in that order).
-    pub(crate) fn stop_opening(&self, conversation: &str, turn: Option<&str>, stop: impl FnOnce()) {
+    pub fn take_deferred_cancel(&self, conversation: &str, turn: &str) -> bool {
         let mut state = self.state.lock().unwrap();
-        if state.active_turns.get(conversation).map(String::as_str) != turn {
-            return;
+        state
+            .turn_stops
+            .get_mut(conversation)
+            .is_some_and(|s| s.turn_id == turn && std::mem::take(&mut s.deferred))
+    }
+
+    /// Mark this exact turn stopped *before* inspecting readiness. A factory
+    /// can publish during lookup; it still observes this marker at submission.
+    pub(crate) fn admit_stop(
+        self: &Arc<Self>,
+        conversation: &str,
+        turn: &str,
+        user_requested: bool,
+        lookup_and_withdraw: impl FnOnce() -> Option<AgentInstance>,
+    ) -> StopAction {
+        let mut state = self.state.lock().unwrap();
+        match state.active_turns.get(conversation) {
+            None if turn.is_empty() => {
+                state.stop_idle_openings(conversation);
+                lookup_and_withdraw();
+                return StopAction::Idle;
+            }
+            Some(active) if active == turn => {}
+            active => {
+                info!(conversation_id=conversation,requested_turn_id=turn,active_turn_id=?active,"cancel ignored because turn id mismatched");
+                return StopAction::Unmatched;
+            }
         }
-        if turn.is_none() {
+        if user_requested {
             state.stop_idle_openings(conversation);
         }
-        if let Some(turn) = turn {
-            Self::turn_stop(&mut state, conversation, turn).store(true, Ordering::Release);
+        let stop = Self::turn_stop(&mut state, conversation, turn);
+        stop.gate.stop();
+        let registered = lookup_and_withdraw();
+        let Some(agent) = stop.sender.clone().or(registered) else {
+            stop.deferred = true;
             info!(
                 conversation_id = conversation,
                 turn_id = turn,
                 "cancel deferred until the agent registers"
             );
-        }
-        stop();
+            return StopAction::Deferred(stop.gate.clone());
+        };
+        let gate = stop.gate.clone();
+        state.cancelling_conversations.insert(conversation.to_owned());
+        *state.pending_stops.entry(conversation.to_owned()).or_default() += 1;
+        StopAction::Ready(
+            agent,
+            gate,
+            StopLease {
+                state: self.clone(),
+                conversation: conversation.to_owned(),
+                turn_id: turn.to_owned(),
+            },
+        )
     }
 
-    /// Consume a deferred cancel for `turn_id`, if one is pending for it.
-    ///
-    /// A record left by an earlier turn must not stop a later one, so the turn
-    /// id has to match.
-    pub fn take_deferred_cancel(&self, conversation_id: &str, turn_id: &str) -> bool {
-        match self.state.lock() {
-            Ok(mut state) => match state.deferred_cancels.get(conversation_id) {
-                Some((pending, flag)) if pending == turn_id => {
-                    let cancelled = flag.load(Ordering::Acquire);
-                    state.deferred_cancels.remove(conversation_id);
-                    cancelled
-                }
-                _ => false,
-            },
-            Err(_) => false,
+    fn check_stop_handoff(state: &ConversationRuntimeState, conversation: &str) -> Result<(), ConversationError> {
+        if state.pending_stops.contains_key(conversation) {
+            Err(ConversationError::Busy {
+                reason: format!("conversation {conversation} already running a Stop handoff"),
+            })
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Recheck the turn and detach the target without a successor claiming
+    /// the conversation between the watchdog's comparison and its action.
+    pub(crate) fn with_cancelling_turn<T>(
+        &self,
+        id: &str,
+        turn: &str,
+        detach: impl FnOnce() -> Option<T>,
+    ) -> Option<T> {
+        let state = self.state.lock().ok()?;
+        if state.active_turns.get(id).map(String::as_str) == Some(turn) && state.cancelling_conversations.contains(id) {
+            detach()
+        } else {
+            None
         }
     }
 
@@ -441,6 +593,7 @@ impl ConversationRuntimeStateService {
             .state
             .lock()
             .map_err(|_| ConversationError::internal("conversation runtime state lock poisoned"))?;
+        Self::check_stop_handoff(&state, conversation)?;
         if restart {
             Self::begin_restart_locked(&mut state, conversation)?;
             state.stop_idle_openings(conversation);
@@ -553,7 +706,9 @@ impl ConversationRuntimeStateService {
             Ok(mut state) => {
                 let had_active_turn = state.active_turns.remove(conversation_id).is_some();
                 let had_cancelling = state.cancelling_conversations.remove(conversation_id);
-                state.deferred_cancels.remove(conversation_id);
+                if let Some(stop) = state.turn_stops.remove(conversation_id) {
+                    stop.gate.stop();
+                }
                 if had_active_turn || had_cancelling {
                     info!(
                         conversation_id,
@@ -578,7 +733,9 @@ impl ConversationRuntimeStateService {
                 let had_deleting = state.deleting_conversations.remove(conversation_id);
                 let had_cancelling = state.cancelling_conversations.remove(conversation_id);
                 let had_restarting = state.restarting_conversations.remove(conversation_id);
-                state.deferred_cancels.remove(conversation_id);
+                if let Some(stop) = state.turn_stops.remove(conversation_id) {
+                    stop.gate.stop();
+                }
                 state.ordered_message_times.remove(conversation_id);
                 state
                     .logged_once_per_turn
@@ -702,7 +859,9 @@ impl ConversationRuntimeStateService {
                 let removed = match state.active_turns.get(conversation_id) {
                     Some(active_turn_id) if active_turn_id == turn_id => {
                         state.active_turns.remove(conversation_id);
-                        state.deferred_cancels.remove(conversation_id);
+                        if let Some(stop) = state.turn_stops.remove(conversation_id) {
+                            stop.gate.stop();
+                        }
                         true
                     }
                     Some(active_turn_id) => {

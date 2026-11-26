@@ -538,6 +538,7 @@ impl AcpAgentManager {
         data: &SendMessageData,
         session_id: Option<&str>,
         consumed_prelude: Option<SessionNewPrelude>,
+        gate: &crate::types::TurnDispatch,
     ) -> Result<PromptOutcome, AcpSendFailure> {
         let sid = session_id
             .ok_or_else(|| AgentError::internal("Cannot prompt: no session ID available"))
@@ -588,12 +589,33 @@ impl AcpAgentManager {
                     .begin_hidden_prompt(&request.session_id, &request.prompt)?;
                 Some((id, repo, capture))
             });
+        let Some(submission) = gate.enter().await else {
+            // No SDK request was made. Preserve one-shot rules for the next
+            // independent prompt just as for a confirmed pre-dispatch refusal.
+            if let Some(prelude) = consumed_prelude {
+                let mut session = self.session.write().await;
+                if session.session_id() == Some(sid) {
+                    let change = match prelude {
+                        SessionNewPrelude::Deferred => AelixPreludeChange::Restore,
+                        SessionNewPrelude::Fresh => AelixPreludeChange::Defer,
+                    };
+                    self.persist_acp_prelude(sid, change)
+                        .await
+                        .map_err(AcpSendFailure::PreludePersistence)?;
+                    session.mark_deferred_aelix_prelude();
+                }
+            }
+            return Ok(PromptOutcome::Cancelled {
+                session_id: sid.to_owned(),
+            });
+        };
         let result = self
             .protocol
             .prompt(
                 request,
                 data.turn_id.as_deref(),
                 hidden.as_ref().map(|(_, _, capture)| capture),
+                submission,
             )
             .await;
         // Save a verified user entry even when the turn fails or is

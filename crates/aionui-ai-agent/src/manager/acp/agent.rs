@@ -1384,7 +1384,11 @@ impl AcpAgentManager {
     /// forwarded to the CLI. Each hook in the pipeline reads one-shot flags
     /// on `AcpSession` (e.g. `pending_session_new_prelude`,
     /// flags) and prepends the appropriate block when set.
-    async fn ensure_session_and_send(&self, data: &SendMessageData) -> Result<PromptOutcome, AcpSendFailure> {
+    async fn ensure_session_and_send(
+        &self,
+        data: &SendMessageData,
+        gate: &crate::types::TurnDispatch,
+    ) -> Result<PromptOutcome, AcpSendFailure> {
         let sid = self.ensure_session_opened().await.map_err(AcpSendFailure::from)?;
         self.runtime.reset_for_new_turn(ConversationStatus::Running);
         let raw_user_input = data.content.clone();
@@ -1432,7 +1436,8 @@ impl AcpAgentManager {
             content,
             ..data.clone()
         };
-        self.prompt_existing_session(&data, Some(&sid), consumed_prelude).await
+        self.prompt_existing_session(&data, Some(&sid), consumed_prelude, gate)
+            .await
     }
 
     fn dump_acp_final_input(&self, session_id: &str, data: &SendMessageData, final_content: &str) {
@@ -1616,6 +1621,20 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
 
     #[tracing::instrument(skip_all, fields(conversation_id = %self.params.conversation_id, msg_id = %data.msg_id))]
     async fn send_message(&self, data: SendMessageData) -> Result<(), AgentSendError> {
+        self.send_with_dispatch(data, &crate::types::TurnDispatch::default())
+            .await
+            .map(|_| ())
+    }
+
+    async fn send_with_dispatch(
+        &self,
+        data: SendMessageData,
+        gate: &crate::types::TurnDispatch,
+    ) -> Result<bool, AgentSendError> {
+        if gate.is_stopped() {
+            return Ok(false);
+        }
+
         self.runtime.bump_activity();
         info!(
             conversation_id = %self.params.conversation_id,
@@ -1624,7 +1643,7 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
             "ACP send_message started"
         );
 
-        match self.ensure_session_and_send(&data).await {
+        match self.ensure_session_and_send(&data, gate).await {
             Ok(PromptOutcome::Completed { session_id }) => {
                 info!(
                     agent_type = "acp",
@@ -1633,7 +1652,7 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
                     "ACP send_message completed"
                 );
                 self.runtime.emit_finish(Some(session_id));
-                Ok(())
+                Ok(true)
             }
             Ok(PromptOutcome::Cancelled { session_id }) => {
                 info!(
@@ -1643,7 +1662,7 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
                     "ACP send_message cancelled"
                 );
                 self.runtime.emit_finish(Some(session_id));
-                Ok(())
+                Ok(true)
             }
             Ok(PromptOutcome::InfoTip { session_id, tips } | PromptOutcome::WarningTip { session_id, tips }) => {
                 info!(
@@ -1655,7 +1674,7 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
                 );
                 self.runtime.emit(AgentStreamEvent::Tips(tips));
                 self.runtime.emit_finish(Some(session_id));
-                Ok(())
+                Ok(true)
             }
             Ok(PromptOutcome::TerminalError { session_id, error }) => {
                 info!(
@@ -1667,7 +1686,7 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
                     "ACP send_message empty turn classified as terminal upstream error"
                 );
                 self.runtime.emit_error_data(error);
-                Ok(())
+                Ok(true)
             }
             Err(err) => {
                 let backend = self.params.metadata.backend.as_deref();

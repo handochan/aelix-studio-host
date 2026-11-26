@@ -3355,7 +3355,7 @@ impl IAgentTask for BlockingCancelAgent {
     }
 
     async fn send_message(&self, _data: SendMessageData) -> Result<(), AgentSendError> {
-        self.send_started.notify_waiters();
+        self.send_started.notify_one();
         self.finish_notify.notified().await;
         let _ = self.event_tx.send(AgentStreamEvent::Finish(FinishEventData::default()));
         Ok(())
@@ -7098,17 +7098,22 @@ async fn cancel_timeout_kills_acp_task_when_turn_still_claimed() {
 
     let conv = svc.create("user_1", make_create_req()).await.unwrap();
     let agent = Arc::new(BlockingCancelAgent::new(&conv.id));
-    task_mgr.insert_agent(&conv.id, AgentInstance::Mock(agent));
+    task_mgr.insert_agent(&conv.id, AgentInstance::Mock(agent.clone()));
 
     let send = svc
         .send_message("user_1", &conv.id, make_send_req(), &task_mgr_dyn)
         .await
         .unwrap();
 
+    // Exercise a dispatched prompt that stays active after cancellation.
+    // A stopped pre-dispatch turn settles cleanly and never needs the watchdog.
+    agent.wait_until_send_started().await;
     svc.cancel("user_1", &conv.id, &send.turn_id, &task_mgr_dyn)
         .await
         .unwrap();
 
+    assert!(svc.runtime_state().is_claimed(&conv.id));
+    assert!(svc.runtime_state().is_cancelling(&conv.id));
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_secs(15) + Duration::from_millis(1)).await;
     tokio::task::yield_now().await;
@@ -7127,17 +7132,22 @@ async fn cancel_timeout_does_not_kill_non_acp_task() {
 
     let conv = svc.create("user_1", make_create_req()).await.unwrap();
     let agent = Arc::new(BlockingCancelAgent::new_with_type(&conv.id, AgentType::Aionrs));
-    task_mgr.insert_agent(&conv.id, AgentInstance::Mock(agent));
+    task_mgr.insert_agent(&conv.id, AgentInstance::Mock(agent.clone()));
 
     let send = svc
         .send_message("user_1", &conv.id, make_send_req(), &task_mgr_dyn)
         .await
         .unwrap();
 
+    // Exercise a dispatched prompt that stays active after cancellation.
+    // A stopped pre-dispatch turn settles cleanly and never needs the watchdog.
+    agent.wait_until_send_started().await;
     svc.cancel("user_1", &conv.id, &send.turn_id, &task_mgr_dyn)
         .await
         .unwrap();
 
+    assert!(svc.runtime_state().is_claimed(&conv.id));
+    assert!(svc.runtime_state().is_cancelling(&conv.id));
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_secs(15) + Duration::from_millis(1)).await;
     tokio::task::yield_now().await;
@@ -10015,3 +10025,6 @@ mod session_mentions_integration {
         }
     }
 }
+
+#[path = "service_test/stop_handoff.rs"]
+mod stop_handoff;

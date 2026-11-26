@@ -429,6 +429,7 @@ impl AcpProtocol {
         req: PromptRequest,
         turn_id: Option<&str>,
         hidden: Option<&CaptureGuard<'_, HiddenInputStage>>,
+        submission: tokio::sync::MutexGuard<'_, ()>,
     ) -> Result<PromptResponse, AcpError> {
         // A failure observed before handing the prompt to the SDK retains the
         // existing retry policy. After handoff there is no delivery receipt:
@@ -464,6 +465,7 @@ impl AcpProtocol {
                 });
                 (id, registered)
             });
+            drop(submission);
             let result = match registered {
                 Ok(()) => rx
                     .await
@@ -473,7 +475,9 @@ impl AcpProtocol {
             self.relay.end_prompt(&turn_id);
             result
         } else {
-            send().block_task().await
+            let sent = send();
+            drop(submission);
+            sent.block_task().await
         };
         if !self.private_peer_diagnostics() {
             log_agent_response(method, &json_or_err(&rsp));

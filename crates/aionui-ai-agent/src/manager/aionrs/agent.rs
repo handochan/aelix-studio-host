@@ -411,6 +411,20 @@ impl IAgentTask for AionrsAgentManager {
     }
 
     async fn send_message(&self, data: SendMessageData) -> Result<(), AgentSendError> {
+        self.send_with_dispatch(data, &crate::types::TurnDispatch::default())
+            .await
+            .map(|_| ())
+    }
+
+    async fn send_with_dispatch(
+        &self,
+        data: SendMessageData,
+        gate: &crate::types::TurnDispatch,
+    ) -> Result<bool, AgentSendError> {
+        if gate.is_stopped() {
+            return Ok(false);
+        }
+
         self.refresh_team_permission_mode()
             .await
             .map_err(AgentSendError::from_agent_error)?;
@@ -455,19 +469,23 @@ impl IAgentTask for AionrsAgentManager {
             .send(AgentStreamEvent::BackendTurnBound(turn_anchor.clone()));
 
         let mut engine = self.engine.lock().await;
-        engine.set_next_turn_id(Some(turn_anchor));
-
-        let result = tokio::select! {
-            res = engine.run_with_blocks(content_blocks, &data.msg_id) => Some(res),
-            _ = self.cancel_notify.notified() => {
-                info!(
-                    conversation_id = %self.runtime.conversation_id(),
-                    "Aionrs engine.run() cancelled by stop signal"
-                );
-                engine.abort_current_turn("Tool execution canceled by user");
-                None
-            }
-        };
+        let result = gate
+            .start(async {
+                engine.set_next_turn_id(Some(turn_anchor));
+                tokio::select! {
+                res = engine.run_with_blocks(content_blocks, &data.msg_id) => Some(res),
+                _ = self.cancel_notify.notified() => {
+                    info!(
+                        conversation_id = %self.runtime.conversation_id(),
+                        "Aionrs engine.run() cancelled by stop signal"
+                    );
+                    engine.abort_current_turn("Tool execution canceled by user");
+                    None
+                }
+                }
+            })
+            .await
+            .flatten();
 
         let elapsed_ms = now_ms() - started_at;
         self.runtime.bump_activity();
@@ -514,7 +532,7 @@ impl IAgentTask for AionrsAgentManager {
             }
         };
         self.turn_finished_notify.notify_waiters();
-        send_result
+        send_result.map(|()| true)
     }
 
     async fn cancel(&self) -> Result<(), AgentError> {

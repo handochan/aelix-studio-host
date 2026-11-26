@@ -1336,6 +1336,20 @@ impl IAgentTask for SessionAgentTask {
     }
 
     async fn send_message(&self, data: SendMessageData) -> Result<(), AgentSendError> {
+        self.send_with_dispatch(data, &crate::types::TurnDispatch::default())
+            .await
+            .map(|_| ())
+    }
+
+    async fn send_with_dispatch(
+        &self,
+        data: SendMessageData,
+        gate: &crate::types::TurnDispatch,
+    ) -> Result<bool, AgentSendError> {
+        if gate.is_stopped() {
+            return Ok(false);
+        }
+
         self.runtime.touch();
         let content = self.build_prompt_blocks(&data).await?;
         // DEV (`--dump-prompts`): borrow the final blocks BEFORE they move into
@@ -1351,6 +1365,9 @@ impl IAgentTask for SessionAgentTask {
                 client_msg_id: Some(data.msg_id),
             },
         };
+        let Some(submission) = gate.enter().await else {
+            return Ok(false);
+        };
         // Emit the turn-start lifecycle frame BEFORE dispatch, exactly like the ACP
         // path (agent_session_flow.rs emits Start{session_id} right before prompt()).
         // The backend's own turn-start signal (claude/codex PromptAccepted) arrives
@@ -1361,8 +1378,10 @@ impl IAgentTask for SessionAgentTask {
             session_id: self.runtime.session_id(),
         }));
         self.runtime.set_status(ConversationStatus::Running);
-        match self.backend.dispatch(cmd).await {
-            Ok(_receipt) => Ok(()),
+        let receipt = self.backend.dispatch(cmd).await;
+        drop(submission);
+        match receipt {
+            Ok(_receipt) => Ok(true),
             // Dead resume anchor surfaced at DISPATCH time (codex rejected the
             // thread/resume → bound-thread poison, ELECTRON-3Q0): the stored anchor
             // can never resume again — clear it NOW so the auto-replay (and any
@@ -6895,6 +6914,78 @@ mod pump_tests {
                 ..Capabilities::default()
             }
         }
+    }
+
+    #[tokio::test]
+    async fn stop_waits_for_session_backend_submission_receipt() {
+        use crate::agent_task::IAgentTask;
+        use crate::types::TurnDispatch;
+        struct HeldReceipt {
+            entered: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+            sends: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl SessionBackend for HeldReceipt {
+            async fn dispatch(&self, cmd: Command) -> Result<CommandReceipt, BackendError> {
+                assert!(matches!(cmd, Command::Send { .. }));
+                self.sends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(CommandReceipt {
+                    accepted: true,
+                    admission: Admission::Started,
+                    turn_gen: 1,
+                })
+            }
+            fn events(&self) -> BoxStream<'static, SessionEnvelope> {
+                Box::pin(futures_util::stream::pending())
+            }
+            fn capabilities(&self) -> Capabilities {
+                Capabilities::default()
+            }
+        }
+        let peer = Arc::new(HeldReceipt {
+            entered: Default::default(),
+            release: Default::default(),
+            sends: 0.into(),
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv".into(),
+            "user".into(),
+            "/w".into(),
+            peer.clone(),
+            None,
+        );
+        let gate = Arc::new(TurnDispatch::default());
+        let message = SendMessageData {
+            content: "hello".into(),
+            msg_id: "m".into(),
+            turn_id: Some("t".into()),
+            hidden_input_id: None,
+            files: vec![],
+            attachments: vec![],
+            inject_skills: vec![],
+        };
+        let send = tokio::spawn({
+            let task = task.clone();
+            let gate = gate.clone();
+            let msg = message.clone();
+            async move { task.send_with_dispatch(msg, &gate).await }
+        });
+        peer.entered.notified().await;
+        gate.stop();
+        let mut drain = std::pin::pin!(gate.drain_submission());
+        assert!(
+            futures_util::poll!(&mut drain).is_pending(),
+            "Stop cannot overtake the pending receipt"
+        );
+        peer.release.notify_one();
+        assert!(send.await.unwrap().unwrap());
+        drain.await;
+        assert!(!task.send_with_dispatch(message, &gate).await.unwrap());
+        assert_eq!(peer.sends.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     // Image-capable backend: an image attachment leaves the [[AION_FILES]]
