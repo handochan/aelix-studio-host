@@ -83,8 +83,10 @@ The host omits `extensionId` and all peer messages.
 An initialized Aelix peer's correlated refusal is projected from the raw stdio
 reply before SDK tracing. Invalid data, duplicate members and extra fields in
 the startup kind objects omit `data` while retaining the error code. The same
-projection reaches legacy and protected connections. Previously, the legacy
-connection could expose the peer message and unfiltered data. The existing
+startup projection reaches legacy and protected connections. Well-formed
+unrelated legacy refusal kinds retain their existing RPC payload and live
+`tips` frame. A generic open refusal with omitted `data` also uses a live
+`tips` frame. The existing
 `model_selection_required` diagnostic applies to model input, while
 `extension_owned_by_launch`, `studio_extension_management_required` and
 `client_action_required` apply to extension management or slash actions.
@@ -97,9 +99,9 @@ request ID completes that request with a host-authored `-32004` and omits
 even when the peer sends no replacement reply. A recognized provider failure
 keeps its existing generic `-33002` classification.
 
-Use the following envelope at `message.stream` `data.data`, history `tips`
-`content.error`, and HTTP 502 `details`. The examples in the table replace
-the entire `data` member.
+For the six structured startup kinds, use the following envelope at
+`message.stream` `data.data`, history `tips` `content.error`, and HTTP 502
+`details`. The examples in the table replace the entire `data` member.
 
 ```json
 {

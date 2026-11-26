@@ -88,7 +88,7 @@ struct ErrorData<'a> {
 
 #[derive(Deserialize)]
 struct ErrorTag {
-    kind: String,
+    kind: Option<String>,
 }
 
 fn raw_error_data(error: &RawValue) -> Option<&RawValue> {
@@ -100,7 +100,7 @@ fn raw_error_kind(data: Option<&RawValue>) -> Option<String> {
     if !data.trim_start().starts_with('{') {
         return None;
     }
-    Some(serde_json::from_str::<ErrorTag>(data).ok()?.kind)
+    serde_json::from_str::<ErrorTag>(data).ok()?.kind
 }
 
 fn is_unrelated_provider_kind(kind: Option<&str>) -> bool {
@@ -171,7 +171,7 @@ fn sanitize_aelix_reply(
     let has_message = header.message.is_some_and(is_string);
     let data = raw_error_data(error);
     let hybrid = envelope.method || envelope.result;
-    if header.code == -32004 {
+    if header.code == -32004 && (!has_message || wire_refusal_applies(error)) {
         if has_message && !hybrid && !correlate(&id) {
             return None;
         }
@@ -246,15 +246,43 @@ fn wire_refusal(raw: &RawValue) -> Option<Value> {
     if let Some(data) = super::acp_session_refusal::from_wire(raw.get()) {
         return Some(data);
     }
-    // Keep the existing model and extension diagnostics. Session-startup
-    // refusals must pass the strict raw schema above without a Value fallback.
-    match raw_error_kind(Some(raw))?.as_str() {
-        MODEL_SELECTION_REQUIRED if valid_model_selection_data(raw) => (),
-        "studio_extension_management_required" | "extension_owned_by_launch" | "client_action_required" => (),
-        _ => return None,
+    // Model selection already has a wire schema. Other operation refusals
+    // retain their legacy behavior, including any protected projection.
+    if raw_error_kind(Some(raw)).as_deref() != Some(MODEL_SELECTION_REQUIRED) || !valid_model_selection_data(raw) {
+        return None;
     }
     let data = serde_json::from_str(raw.get()).ok()?;
     safe_application_data(-32004, Some(&data))
+}
+
+fn is_wire_refusal_kind(kind: &str) -> bool {
+    kind == MODEL_SELECTION_REQUIRED || super::acp_session_refusal::is_kind(kind)
+}
+
+fn wire_refusal_applies(error: &RawValue) -> bool {
+    let Ok(fields) = serde_json::from_str::<ErrorData<'_>>(error.get()) else {
+        // Ambiguous duplicate data cannot opt out of redaction.
+        return true;
+    };
+    fields.data.is_some_and(|data| {
+        let raw = data.get();
+        raw.trim_start().starts_with('{')
+            && serde_json::from_str::<ErrorTag>(raw)
+                .map_or(true, |tag| tag.kind.as_deref().is_some_and(is_wire_refusal_kind))
+    })
+}
+
+fn raw_refusal_scope(line: &str) -> Option<bool> {
+    #[derive(Deserialize)]
+    struct ErrorMember<'a> {
+        #[serde(borrow)]
+        error: Option<&'a RawValue>,
+    }
+
+    match serde_json::from_str::<ErrorMember<'_>>(line) {
+        Ok(member) => member.error.map(wire_refusal_applies),
+        Err(_) => Some(true), // Ambiguous raw header. Do not trust the normalized tag.
+    }
 }
 
 pub(super) enum PublicReply {
@@ -322,7 +350,14 @@ pub(super) fn normalized_public_reply(reply: &Value, raw: Option<&str>) -> Optio
     } else {
         let has_message = error["message"].is_string();
         match error["code"].as_i64()? {
-            -32004 => PublicReply::refusal(has_message),
+            -32004
+                if !has_message
+                    || raw
+                        .and_then(raw_refusal_scope)
+                        .unwrap_or_else(|| error["data"]["kind"].as_str().is_some_and(is_wire_refusal_kind)) =>
+            {
+                PublicReply::refusal(has_message)
+            }
             -33002
                 if has_message
                     && (!is_unrelated_provider_kind(error["data"]["kind"].as_str())
@@ -368,7 +403,7 @@ pub(super) fn undecodable_public_reply(line: &str) -> Option<(RequestId, PublicR
         let error: BTreeMap<String, &RawValue> = serde_json::from_str(raw_error.get()).ok()?;
         let has_message = error.get("message").is_some_and(|raw| is_string(raw));
         match member(&error, "code")?.as_i64()? {
-            -32004 => PublicReply::refusal(has_message),
+            -32004 if !has_message || raw_refusal_scope(line) == Some(true) => PublicReply::refusal(has_message),
             -33002
                 if has_message && !is_unrelated_provider_kind(raw_error_kind(raw_error_data(raw_error)).as_deref()) =>
             {
@@ -436,7 +471,7 @@ fn recover_undecodable_model_refusal(line: &str) -> Option<String> {
     serde_json::from_str::<String>(reply.error.message.get()).ok()?;
     let data = reply.error.data?.get();
     if !data.trim_start().starts_with('{')
-        || serde_json::from_str::<ErrorTag>(data).ok()?.kind != MODEL_SELECTION_REQUIRED
+        || serde_json::from_str::<ErrorTag>(data).ok()?.kind.as_deref() != Some(MODEL_SELECTION_REQUIRED)
     {
         return None;
     }
@@ -701,6 +736,17 @@ mod tests {
         );
         let (legacy_other_peer, _) = sanitize_public_errors(line.clone(), serde_json::from_str(&line).ok(), None);
         assert_eq!(legacy_other_peer, line);
+    }
+
+    #[test]
+    fn legacy_managed_extension_change_failure_preserves_base_wire_reply() {
+        let line = session_refusal_line(
+            r#"{"kind":"managed_extension_change_failed","extensionId":"example:tool","reason":"load_failed","recovered":true}"#,
+        );
+        let (output, completed) =
+            sanitize_public_errors(line.clone(), serde_json::from_str(&line).ok(), Some(&|_| true));
+        assert_eq!(output, line);
+        assert_eq!(completed, HashSet::from([RequestId::Number(1)]));
     }
 
     fn project_aelix_reply(line: String, normalized: Option<Value>) -> String {

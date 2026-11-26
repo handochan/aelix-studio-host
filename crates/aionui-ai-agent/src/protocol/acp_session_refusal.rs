@@ -59,6 +59,18 @@ struct ProfileRef {
     revision: String,
 }
 
+pub(super) fn is_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "profile_unavailable"
+            | "profile_reselection_required"
+            | "restrictions_unenforceable"
+            | "runtime_control_required"
+            | "managed_extension_conflict"
+            | "managed_extension_not_applied"
+    )
+}
+
 pub(super) fn from_wire(raw: &str) -> Option<Value> {
     if !raw.trim_start().starts_with('{') {
         return None;

@@ -15,7 +15,7 @@ use crate::runtime_completion::RuntimeCompletionPublisher;
 use crate::runtime_persistence::{RuntimePersistenceCoordinator, RuntimeWriteKind};
 use crate::runtime_state::ConversationRuntimeStateService;
 use aionui_api_types::{
-    ASSISTANT_MCP_BINDING_CHANGED_EVENT, AgentErrorCode, ApprovalCheckResponse, AssistantConversationOverridesRequest,
+    ASSISTANT_MCP_BINDING_CHANGED_EVENT, ApprovalCheckResponse, AssistantConversationOverridesRequest,
     AssistantMcpBindingChanged, CancelConversationResponse, CloneConversationRequest, ConfirmRequest,
     ConfirmationListResponse, ConversationArtifactKind, ConversationArtifactListResponse, ConversationArtifactResponse,
     ConversationArtifactStatus, ConversationListResponse, ConversationMcpStatus, ConversationMcpStatusKind,
@@ -4339,9 +4339,9 @@ impl ConversationService {
         };
 
         let msg_id = row.msg_id.clone().unwrap_or_else(|| row.id.clone());
-        let (event_type, content_value) = if err.code() == Some(AgentErrorCode::UserAgentOperationRefused) {
-            // A refusal during session open precedes StreamRelay. Publish
-            // the same structured terminal event a prompt refusal would use.
+        let (event_type, content_value) = if err.is_acp_session_open_refusal() {
+            // Project the session-open refusal through the same live error body
+            // as StreamRelay, which does not exist during task creation.
             ("error", serde_json::json!(err.stream_error()))
         } else {
             (

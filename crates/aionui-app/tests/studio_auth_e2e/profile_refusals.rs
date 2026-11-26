@@ -87,7 +87,11 @@ async fn protected_session_load_refusals_reach_studio() {
             "type":"error", "content":expected["message"], "source":"send_failed",
             "code":expected["code"], "details":expected["detail"], "error":expected
         });
-        byte_grants::assert_studio_error(&host, &id, expected, expected_tip).await;
+        if expected.get("data").is_some() {
+            byte_grants::assert_studio_error(&host, &id, expected, expected_tip).await;
+        } else {
+            byte_grants::assert_studio_error_frame(&host, &id, "tips", expected_tip.clone(), expected_tip).await;
+        }
         host.tasks.kill_and_wait(&id, None).await;
     }
 }
@@ -111,6 +115,35 @@ async fn legacy_session_load_refusal_reaches_http_details() {
     std::fs::write(dir.join("relay-calls.load-refusal"), frame.to_string()).unwrap();
     let rejected = read(ensure().send().await.unwrap(), StatusCode::BAD_GATEWAY).await;
     assert_eq!(rejected["details"], refusal_body(data));
+}
+
+#[tokio::test]
+async fn legacy_unrelated_refusal_keeps_its_history_and_live_tip_shape() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let host = start_relay_host(dir, fixture(dir).await).await;
+    let id = create(&host, dir, "custom-aelix").await;
+    let response = host
+        .client
+        .post(format!("{}/api/conversations/{id}/runtime/ensure", host.url))
+        .header(PRIVATE_HEADER, FIXTURE_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    read(response, StatusCode::OK).await;
+    host.tasks.kill_and_wait(&id, None).await;
+
+    let data = json!({"kind":"managed_extension_change_failed","extensionId":"example:tool",
+        "reason":"load_failed","recovered":true});
+    let message = "Could not apply the managed extension override";
+    let frame = json!({"jsonrpc":"2.0","id":"fixture-rpc-id",
+        "error":{"code":-32004,"message":message,"data":data}});
+    std::fs::write(dir.join("relay-calls.load-refusal"), frame.to_string()).unwrap();
+    let mut error = refusal_body(data);
+    error["detail"] = json!(message);
+    let tip = json!({"type":"error","content":error["message"],"source":"send_failed",
+        "code":error["code"],"details":message,"error":error});
+    byte_grants::assert_studio_error_frame(&host, &id, "tips", tip.clone(), tip).await;
 }
 
 #[tokio::test]

@@ -863,6 +863,16 @@ async fn assert_studio_turn_error(host: &StudioHost, id: &str, expected: Value) 
 }
 
 pub(super) async fn assert_studio_error(host: &StudioHost, id: &str, expected: Value, expected_tip: Value) {
+    assert_studio_error_frame(host, id, "error", expected, expected_tip).await;
+}
+
+pub(super) async fn assert_studio_error_frame(
+    host: &StudioHost,
+    id: &str,
+    expected_type: &str,
+    expected: Value,
+    expected_tip: Value,
+) {
     let root = format!("{}/api/conversations/{id}", host.url);
     let mut upgrade = host.upgrade();
     upgrade
@@ -892,7 +902,11 @@ pub(super) async fn assert_studio_error(host: &StudioHost, id: &str, expected: V
                     continue;
                 }
                 match event["name"].as_str() {
-                    Some("message.stream") if event["data"]["type"] == "error" => {
+                    Some("message.stream")
+                        if event["data"]["type"] == "error"
+                            || (event["data"]["type"] == "tips" && event["data"]["data"]["type"] == "error") =>
+                    {
+                        assert_eq!(event["data"]["type"], expected_type);
                         assert!(
                             error.replace(event["data"]["data"].clone()).is_none(),
                             "duplicate error frame"
