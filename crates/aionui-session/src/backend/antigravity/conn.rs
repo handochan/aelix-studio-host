@@ -653,15 +653,14 @@ impl AntigravitySessionBackend {
     async fn stop_current(&self) -> Result<(), BackendError> {
         let slot = self.current.lock().await;
         self.queued.lock().await.clear();
-        if let Some(proc) = slot.as_ref() {
-            proc.kill(std::time::Duration::from_secs(2))
-                .await
-                .map_err(|err| BackendError::Transport(format!("stop Antigravity child: {err}")))?;
-        }
+        let killed = match slot.as_ref() {
+            Some(proc) => proc.kill(std::time::Duration::from_secs(2)).await,
+            None => Ok(()),
+        };
         self.deny_all_pending().await;
         // The reader owns final anchor binding and queue promotion. A new Send
         // after Stop waits in the queue until that exact reader has drained.
-        Ok(())
+        killed.map_err(|err| BackendError::Transport(format!("stop Antigravity child: {err}")))
     }
 
     async fn start_turn(

@@ -385,3 +385,96 @@ async fn aborted_restart_waiter_keeps_exclusive_reap_before_retry() {
     .await;
     ensure.await.unwrap();
 }
+
+#[tokio::test]
+async fn idle_stop_settles_manual_write_and_cancel_before_successor() {
+    for before_card in [false, true] {
+        let (dir, host, id) = saved_conversation().await;
+        std::fs::write(dir.path().join("hold-stop-settlement"), []).unwrap();
+        let root = format!("{}/api/conversations/{id}", host.url);
+        independent_load(&host, &root).await;
+        let discovery = read(
+            host.client
+                .get(format!("{root}/acp-extensions"))
+                .header(PRIVATE_HEADER, FIXTURE_TOKEN)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        let binding = &discovery["data"]["bindingId"];
+        let call = |method: &str, payload: Value| {
+            let req = host
+                .client
+                .post(format!("{root}/acp-extensions"))
+                .header(PRIVATE_HEADER, FIXTURE_TOKEN)
+                .json(&json!({"bindingId":binding, "method":method, "payload":payload}));
+            tokio::spawn(async move { read(req.send().await.unwrap(), StatusCode::OK).await["data"]["result"].clone() })
+        };
+        let select = "_aelix/session/selections/set";
+        let profile = "_aelix/session/profiles/use";
+        let barrier = "_aelix/session/probe/barrier";
+        let old = call(select, json!({"beforeCard":before_card}));
+        if before_card {
+            wait_marker(&dir.path().join("write-entered")).await;
+        } else {
+            pending(&host, &root, "project-file-create").await;
+        }
+        let req = host
+            .client
+            .post(format!("{root}/cancel"))
+            .header(PRIVATE_HEADER, FIXTURE_TOKEN)
+            .json(&json!({"turn_id":""}));
+        let mut stop = tokio::spawn(async move { read(req.send().await.unwrap(), StatusCode::OK).await });
+        let marker = dir.path().join("cancel-entered");
+        tokio::select! {
+            result = &mut stop => {
+                result.unwrap();
+                let next = call(profile, json!({})).await.unwrap();
+                panic!("Stop returned with the stopped peer reservation still held: {next}");
+            }
+            () = wait_marker(&marker) => {}
+        }
+        let concurrent = before_card.then(|| call(profile, json!({})));
+        let (first, last) = if before_card {
+            ("cancel", "write")
+        } else {
+            ("write", "cancel")
+        };
+        call(barrier, json!({"release":first})).await.unwrap();
+        assert!(!stop.is_finished(), "Stop lost the other receipt");
+        call(barrier, json!({"release":last})).await.unwrap();
+        stop.await.unwrap();
+        let mut fresh = concurrent.unwrap_or_else(|| call(profile, json!({})));
+        assert_eq!(old.await.unwrap(), json!({"withdrawn":true}));
+        let card = tokio::select! {
+            result = &mut fresh => panic!("successor returned before fresh approval: {result:?}"),
+            card = pending(&host, &root, "profile-reselection") => card
+        };
+        assert!(!dir.path().join("approved-effect").exists());
+        read(
+            host.client
+                .post(format!("{root}/confirmations/{card}/confirm"))
+                .header(PRIVATE_HEADER, FIXTURE_TOKEN)
+                .json(&json!({"msg_id":card, "data":"allow-once"}))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(fresh.await.unwrap(), json!({"finished":true}));
+        assert!(dir.path().join("approved-effect").is_file());
+    }
+}
+
+async fn wait_marker(path: &Path) {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("peer reached the requested checkpoint");
+}

@@ -1886,6 +1886,17 @@ impl AcpAgentManager {
     pub fn has_bound_approvals(&self) -> bool {
         self.protocol.bound_approvals().negotiated()
     }
+    pub(crate) fn stop_idle_approvals(&self) -> Option<crate::protocol::acp_relay::ManualStopWait> {
+        self.protocol.stop_idle_approvals()
+    }
+
+    pub fn manual_write_wait(
+        &self,
+        request: &aionui_api_types::AcpExtensionRequest,
+    ) -> Option<crate::protocol::acp_relay::ManualStopWait> {
+        self.protocol.manual_write_wait(request)
+    }
+
     pub fn stop_bound_approvals(&self) {
         self.protocol.stop_bound_approvals();
     }

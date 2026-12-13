@@ -11,6 +11,9 @@ select = "_aelix/session/selections/set"
 barrier = "_aelix/session/probe/barrier"
 session = "saved"
 pending = {}
+held_write = held_cancel = None
+stalled = (root / "hold-stop-settlement").exists()
+profile = "_aelix/session/profiles/use"
 legacy = (root / "legacy-id").exists()
 
 
@@ -49,7 +52,7 @@ for raw in sys.stdin.buffer:
         send(id=rpc, result={"protocolVersion": 1, "agentInfo": {"name": "aelix-acp", "version": "test"},
                              "agentCapabilities": {"loadSession": True, "_meta": {
                                  **({} if legacy else {tag: {"version": 1}}),
-                                 relay: {"version": 1, "requests": [select, barrier], "notifications": []}}}})
+                                 relay: {"version": 1, "requests": [select, profile, barrier], "notifications": []}}}})
     elif method == "session/load" and legacy:
         binding = params["_meta"][relay]["bindingId"]
         assert tag not in params["_meta"]
@@ -64,9 +67,39 @@ for raw in sys.stdin.buffer:
         binding = params["_meta"][relay]["bindingId"]
         assert tag not in params["_meta"]
         card(rpc, "profile-reselection", "load", {"_meta": {relay: {"bindingId": binding}}})
-    elif method == select:
-        card(rpc, "project-file-create", params["_meta"][tag]["operation"], {"finished": True})
+    elif method in (select, profile):
+        if stalled and (held_write is not None or held_cancel is not None):
+            send(id=rpc, result={"accepted": False, "reason": "busy"})
+            continue
+        if stalled:
+            held_write = rpc
+            (root / "write-entered").touch()
+        if not params["payload"].get("beforeCard"):
+            purpose = "project-file-create" if method == select else "profile-reselection"
+            card(rpc, purpose, params["_meta"][tag]["operation"], {"finished": True})
+    elif method == "session/cancel" and held_write is not None:
+        assert rpc is not None and params == {"sessionId": session}
+        held_cancel = rpc
+        (root / "cancel-entered").touch()
+        for request in list(pending):
+            send(method="$/cancel_request", params={"requestId": request})
+            pending.pop(request)
+    elif method == "session/cancel" and rpc is not None:
+        for request in list(pending):
+            outer, _, _ = pending.pop(request)
+            send(method="$/cancel_request", params={"requestId": request})
+            send(id=outer, result={"withdrawn": True})
+        send(id=rpc, result={})
     elif method == barrier:
+        release = params["payload"].get("release")
+        if release == "write":
+            assert held_write is not None
+            send(id=held_write, result={"withdrawn": True})
+            held_write = None
+        if release == "cancel":
+            assert held_cancel is not None
+            send(id=held_cancel, result={})
+            held_cancel = None
         if params["payload"].get("withdraw"):
             for request in list(pending):
                 send(method="$/cancel_request", params={"requestId": request})
@@ -86,6 +119,9 @@ for raw in sys.stdin.buffer:
         assert option in ("allow-once", "reject-once")
         assert req["result"] == {"outcome": {"outcome": "selected", "optionId": option},
                                  "_meta": {tag: {"nonce": nonce}}}
+        if held_write == outer:
+            held_write = None
+            (root / "approved-effect").write_text(str(outer))
         send(id=outer, result=result)
     elif method:
         send(id=rpc, result={})

@@ -32,6 +32,19 @@ Studio reserves the `studio-manual-` UI ID prefix across host launches. A manual
 
 Stop covers idle ensure and restart from admission, including workspace preparation and the interval between old-slot removal and replacement. A later independent ensure gets a fresh opening generation. For a matching turn, Stop marks the turn before checking readiness. The marker survives preflight, retries and continuations. The turn gate orders Stop with backend admission. ACP registers the SDK request under the gate. The in-process engine registers its cancellation waiter before running. Session adapters finish preflight and check the turn while owning the writer or process slot that orders Send with Cancel. Stop before admission suppresses the prompt. After admission, Cancel targets that submission through the backend, even while Send awaits its receipt. The host releases the turn gate before any asynchronous write, spawn or receipt wait. Replacement, failed open, retirement, `$/cancel_request` with the matching `requestId`, operation completion, disconnect and expiry withdraw pending cards. The deadline is at most 45 seconds. A live Stop allows later independent operations to obtain fresh tokens. An idle Stop uses the existing cancel route with `{"turn_id":""}`.
 
+### Idle Stop on a live binding
+
+An authenticated idle Stop snapshots the outstanding manual-capable H1 writes of the current live binding and withdraws their cards and operation tokens. The host revokes writes that have not reached the pipe. If any captured write has started, the host sends one correlated cancel on that binding's connection, including when ACP has not yet published its card.
+
+```json
+{"jsonrpc":"2.0","id":"studio-idle-stop-<uuid>","method":"session/cancel","params":{"sessionId":"s-42"}}
+{"jsonrpc":"2.0","id":"studio-idle-stop-<uuid>","result":{}}
+```
+
+The binding generation is a host-side write fence. The wire parameters carry the captured session ID. An admitted H1 frame finishes through LF before the cancel frame. Idle Stop and subsequent profile, selection and tool writes wait for **both** the cancel reply and terminal replies to the captured H1 requests. A new prompt on the session also waits for cancellation to settle. Duplicate Stops share the receipt, which survives an HTTP requester disconnect. A retired binding or disconnected transport fails its waiters. A caller reaching its deadline cannot reopen the write gate on an unconfirmed outcome. ACP keeps its 45-second card fallback. [ACP contract](https://github.com/handochan/aelix-acp/blob/7855aacf63dbfed9436ced7af42e09ec5b132402/docs/studio-integration.md#L435-L445)
+
+### Stop during opening
+
 If Stop withdraws a visible load card, the factory interrupts warmup and tears down that provisional manager before the stopped restart settles. The opening slot retains a per-conversation reap receipt even when the requesting ensure or restart is aborted. A successor waits for a successful kill and an observed exit before opening the saved session. A failed kill or missing exit status leaves that conversation blocked with an explicit unconfirmed-exit error for the lifetime of the host.
 
 The writer serializes authorization and generation checks with each physical pipe write through the terminating LF. Revocation after a partial write closes the transport. **ACP must discard an unterminated EOF tail even when the bytes form valid JSON.** Accept only a matching outstanding RPC ID, echoed nonce and offered choice in a complete frame. Consume the nonce once, recheck the worker, operation and candidate through native commit, and apply D16 refusal or recovery on decline, cancellation, expiry or mismatch. [ACP enablement](https://github.com/handochan/aelix-acp/issues/72)

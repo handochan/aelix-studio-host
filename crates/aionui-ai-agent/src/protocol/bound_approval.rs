@@ -138,6 +138,10 @@ impl BoundApprovals {
         let _ = self.writer.set(writer);
     }
 
+    pub(super) fn writer(&self) -> Option<mpsc::Sender<StandardFrame>> {
+        self.writer.get()?.upgrade()
+    }
+
     pub(super) fn negotiate(&self, offer: Option<&Value>) {
         self.negotiated.store(
             self.offered() && offer == Some(&json!({"version":1})),
@@ -201,11 +205,11 @@ impl BoundApprovals {
         }
     }
 
-    pub(super) fn begin_operation(&self, id: &RequestId, method: &str, params: &mut Value, deadline: Instant) {
+    pub(super) fn begin_operation(&self, id: &RequestId, method: &str, params: &mut Value, deadline: Instant) -> bool {
         let purpose = match method {
             "_aelix/session/profiles/use" => "profile-reselection",
             "_aelix/session/selections/set" => "project-file-create",
-            _ => return,
+            _ => return false,
         };
         if let Some(b) = self.binding.lock().unwrap().as_mut().filter(|b| !b.opening) {
             let token = uuid::Uuid::new_v4().to_string();
@@ -218,7 +222,9 @@ impl BoundApprovals {
                     deadline,
                 },
             );
+            return true;
         }
+        false
     }
 
     pub(super) fn end_operation(&self, id: &RequestId) {
@@ -430,13 +436,10 @@ impl BoundApprovals {
         .to_string() + "\n";
         admission.deadline = admission.deadline.min(card.expires);
         let (tx, rx) = oneshot::channel();
-        let writer = self
-            .writer
-            .get()
-            .and_then(|w| w.upgrade())
-            .ok_or(RelayError::Unavailable)?;
+        let writer = self.writer().ok_or(RelayError::Unavailable)?;
         writer
             .try_send(StandardFrame {
+                idle_cancel: None,
                 line,
                 prompt_id: None,
                 manual: Some(Delivery {

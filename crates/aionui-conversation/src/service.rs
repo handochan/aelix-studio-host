@@ -946,10 +946,14 @@ impl ConversationService {
     }
 
     pub async fn complete_turn(&self, user_id: &str, conversation_id: &str, turn_id: &str) {
-        let runtime = self.runtime_summary_for(conversation_id).await;
-        self.completion_publisher(user_id)
-            .publish(conversation_id, turn_id, Some(runtime))
-            .await;
+        let publisher = self.completion_publisher(user_id);
+        if publisher.persist(conversation_id, turn_id).await {
+            // Finish persistence promptly. Studio consumes a single terminal
+            // event to refresh availability and drain its command queue.
+            self.runtime_state.wait_for_stop_release(conversation_id, turn_id).await;
+            let runtime = self.runtime_summary_for(conversation_id).await;
+            publisher.broadcast(conversation_id, turn_id, Some(runtime));
+        }
     }
 
     pub(crate) async fn complete_released_turn(
@@ -4463,13 +4467,14 @@ impl ConversationService {
             })?;
 
         use crate::runtime_state::StopAction;
+        let mut idle_wait = None;
         let action = self.runtime_state.admit_stop(
             conversation_id,
             turn_id,
             cause == TurnCancelCause::UserRequested,
-            || {
+            |idle| {
                 let ready = task_manager.get_task(conversation_id);
-                task_manager.stop_approvals(conversation_id, user_id);
+                idle_wait = task_manager.stop_approvals(conversation_id, user_id, idle);
                 ready
             },
         );
@@ -4483,12 +4488,28 @@ impl ConversationService {
                 });
             }
             StopAction::Idle | StopAction::Unmatched => {
+                if let Some(receipt) = idle_wait {
+                    receipt.wait().await.map_err(|reason| {
+                        warn!(
+                            conversation_id,
+                            ?reason,
+                            "Protected idle Stop could not confirm settlement"
+                        );
+                        ConversationError::Busy {
+                            reason: "Previous protected session cancellation is unconfirmed".into(),
+                        }
+                    })?;
+                }
                 return Ok(CancelConversationResponse {
                     runtime: self.runtime_summary_for(conversation_id).await,
                 });
             }
         };
-        if let Err(e) = agent.cancel().await {
+        let cancelled = match cause {
+            TurnCancelCause::UserRequested => agent.cancel().await,
+            TurnCancelCause::RuntimeRestart => agent.as_task().cancel_for_restart().await,
+        };
+        if let Err(e) = cancelled {
             warn!(conversation_id, turn_id, error = %ErrorChain(&e), "Failed to cancel agent");
             return Err(e.into());
         }

@@ -31,7 +31,7 @@ struct ConversationRuntimeState {
     turn_stops: HashMap<String, TurnStop>,
     /// A ready agent may be reused by a successor turn. Keep that successor
     /// out until the preceding turn's asynchronous Cancel has been handed off.
-    pending_stops: HashMap<String, usize>,
+    pending_stops: HashMap<String, PendingStop>,
     /// The turn each (event, conversation) pair has already been reported for.
     /// One entry per pair, overwritten as turns advance, so it cannot grow with
     /// time. See [`ConversationRuntimeStateService::should_log_once_for_turn`].
@@ -43,6 +43,12 @@ impl ConversationRuntimeState {
     fn is_cancelling(&self, id: &str) -> bool {
         self.pending_stops.contains_key(id) || self.cancelling_conversations.contains(id)
     }
+}
+
+#[derive(Debug)]
+struct PendingStop {
+    turn_id: String,
+    leases: usize,
 }
 
 struct TurnStop {
@@ -93,8 +99,8 @@ impl Drop for StopLease {
     fn drop(&mut self) {
         let mut state = self.state.state.lock().unwrap();
         if let Some(count) = state.pending_stops.get_mut(&self.conversation) {
-            *count -= 1;
-            if *count == 0 {
+            count.leases -= 1;
+            if count.leases == 0 {
                 state.pending_stops.remove(&self.conversation);
                 if state
                     .turn_stops
@@ -315,6 +321,23 @@ impl ConversationRuntimeStateService {
             .and_then(|state| state.active_turns.get(conversation_id).cloned())
     }
 
+    pub(crate) async fn wait_for_stop_release(&self, conversation: &str, turn: &str) {
+        loop {
+            let released = self.release_notify.notified();
+            if self
+                .state
+                .lock()
+                .unwrap()
+                .pending_stops
+                .get(conversation)
+                .is_none_or(|stop| stop.turn_id != turn)
+            {
+                return;
+            }
+            released.await;
+        }
+    }
+
     pub async fn wait_until_unclaimed(&self, conversation_id: &str) {
         loop {
             let notified = self.release_notify.notified();
@@ -505,13 +528,13 @@ impl ConversationRuntimeStateService {
         conversation: &str,
         turn: &str,
         user_requested: bool,
-        lookup_and_withdraw: impl FnOnce() -> Option<AgentInstance>,
+        lookup_and_withdraw: impl FnOnce(bool) -> Option<AgentInstance>,
     ) -> StopAction {
         let mut state = self.state.lock().unwrap();
         match state.active_turns.get(conversation) {
             None if turn.is_empty() => {
                 state.stop_idle_openings(conversation);
-                lookup_and_withdraw();
+                lookup_and_withdraw(true);
                 return StopAction::Idle;
             }
             Some(active) if active == turn => {}
@@ -525,7 +548,7 @@ impl ConversationRuntimeStateService {
         }
         let stop = Self::turn_stop(&mut state, conversation, turn);
         stop.gate.stop();
-        let registered = lookup_and_withdraw();
+        let registered = lookup_and_withdraw(false);
         let Some(agent) = stop.sender.clone().or(registered) else {
             stop.deferred = true;
             info!(
@@ -536,7 +559,14 @@ impl ConversationRuntimeStateService {
             return StopAction::Deferred;
         };
         state.cancelling_conversations.insert(conversation.to_owned());
-        *state.pending_stops.entry(conversation.to_owned()).or_default() += 1;
+        state
+            .pending_stops
+            .entry(conversation.to_owned())
+            .or_insert_with(|| PendingStop {
+                turn_id: turn.to_owned(),
+                leases: 0,
+            })
+            .leases += 1;
         StopAction::Ready(
             agent,
             StopLease {

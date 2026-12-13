@@ -15,7 +15,7 @@ fn connected() -> RelayConnection {
         Arc::new(BroadcastEventBus::new(16)),
     ))));
     relay.negotiate(&serde_json::from_value(json!({"protocolVersion":1,"agentInfo":{"name":"aelix-acp","version":"1"},
-        "agentCapabilities":{"_meta":{(META_KEY):{"version":1,"requests":[],"notifications":[]},(META):{"version":1}}}})).unwrap());
+        "agentCapabilities":{"_meta":{(META_KEY):{"version":1,"requests":["_aelix/session/selections/set"],"notifications":[]},(META):{"version":1}}}})).unwrap());
     relay
 }
 
@@ -369,4 +369,150 @@ async fn acp_relay_windows_child_stdin_manual_reply_requires_authority_through_l
             assert_eq!(std::fs::read_to_string(choice).unwrap(), "allow-once");
         }
     }
+}
+
+#[tokio::test]
+async fn idle_stop_revokes_unsent_bytes_and_cannot_cancel_a_replacement_binding() {
+    use crate::protocol::acp_relay::{OutgoingFrame, RelayError};
+    use aionui_api_types::AcpExtensionRequest;
+    use std::task::Poll;
+
+    for disconnect in [false, true] {
+        let relay = connected();
+        let mut meta = None;
+        let open = relay.prepare_open(&mut meta, None);
+        relay.opened(SessionId::new("saved"), open, meta.as_ref());
+        let request = || AcpExtensionRequest {
+            binding_id: relay.discovery().unwrap().binding_id,
+            method: "_aelix/session/selections/set".into(),
+            payload: Default::default(),
+        };
+        let (tx, mut rx) = mpsc::channel(4);
+        relay.approvals.attach_writer(tx.downgrade());
+        let submit = |id: i64| {
+            let rpc: RequestId = serde_json::from_value(json!(id)).unwrap();
+            let call = relay.dispatch(request(), admission(), |_| rpc.clone()).unwrap();
+            let OutgoingFrame::Relay(frame) = relay
+                .outgoing(json!({"id":rpc,"method":"_aelix/session/selections/set"}).to_string())
+                .unwrap()
+            else {
+                panic!("expected H1 frame")
+            };
+            (call, frame)
+        };
+
+        let (unsent, frame) = submit(51);
+        assert!(relay.stop_idle_approvals().is_none());
+        assert!(frame.revoked.is_cancelled());
+        assert!(
+            relay
+                .first_write(&frame.id, frame.generation, || panic!(
+                    "withdrawn write reached the pipe"
+                ))
+                .is_none()
+        );
+        relay.reject_unsent(&frame.id, RelayError::StaleBinding);
+        assert_eq!(unsent.reply.await.unwrap(), Err(RelayError::StaleBinding));
+        assert!(rx.try_recv().is_err());
+
+        let (_sent, frame) = submit(52);
+        assert!(matches!(
+            relay.first_write(&frame.id, frame.generation, || Poll::Ready(Ok(1))),
+            Some(Poll::Ready(Ok(1)))
+        ));
+        drop(relay.stop_idle_approvals().unwrap()); // HTTP requester disconnect
+        let duplicate = relay.stop_idle_approvals().unwrap();
+        let cancel = rx.recv().await.unwrap();
+        assert!(rx.try_recv().is_err(), "duplicate Stop sent a second cancel");
+        assert!(matches!(
+            relay.dispatch(request(), admission(), |_| panic!("new SDK handoff during Stop")),
+            Err(RelayError::Unavailable)
+        ));
+        if disconnect {
+            relay.disconnected();
+        } else {
+            relay.invalidate();
+        }
+        assert_eq!(
+            duplicate.wait().await,
+            Err(if disconnect {
+                RelayError::TransportUnknown
+            } else {
+                RelayError::BindingUnknown
+            })
+        );
+        let mut meta = None;
+        let open = relay.prepare_open(&mut meta, None);
+        relay.opened(SessionId::new("saved"), open, meta.as_ref());
+        let (mut writer, mut peer) = tokio::io::duplex(256);
+        cancel
+            .idle_cancel
+            .unwrap()
+            .write(&mut writer, &relay, &cancel.line)
+            .await
+            .unwrap();
+        drop(writer);
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received).await.unwrap();
+        assert!(
+            received.is_empty(),
+            "old cancel reached a new binding for the same session"
+        );
+    }
+}
+
+#[tokio::test]
+async fn idle_stop_waits_for_every_admitted_request_and_a_delimited_cancel_reply() {
+    use crate::protocol::acp_relay::OutgoingFrame;
+    use aionui_api_types::AcpExtensionRequest;
+    use std::task::Poll;
+
+    let relay = connected();
+    let mut meta = None;
+    let open = relay.prepare_open(&mut meta, None);
+    relay.opened(SessionId::new("saved"), open, meta.as_ref());
+    let (tx, mut rx) = mpsc::channel(2);
+    relay.approvals.attach_writer(tx.downgrade());
+    for n in [41, 42] {
+        let id: RequestId = serde_json::from_value(json!(n)).unwrap();
+        let request = AcpExtensionRequest {
+            binding_id: relay.discovery().unwrap().binding_id,
+            method: "_aelix/session/selections/set".into(),
+            payload: Default::default(),
+        };
+        relay.dispatch(request, admission(), |_| id.clone()).unwrap();
+        let OutgoingFrame::Relay(frame) = relay
+            .outgoing(json!({"id":n,"method":"_aelix/session/selections/set"}).to_string())
+            .unwrap()
+        else {
+            panic!("expected H1 frame")
+        };
+        assert!(matches!(
+            relay.first_write(&id, frame.generation, || Poll::Ready(Ok(1))),
+            Some(Poll::Ready(Ok(1)))
+        ));
+    }
+    let mut waiting = std::pin::pin!(relay.stop_idle_approvals().unwrap().wait());
+    let frame = rx.recv().await.unwrap();
+    let wire: Value = serde_json::from_str(&frame.line).unwrap();
+    assert_eq!(wire["params"], json!({"sessionId":"saved"}));
+    let reply = json!({"jsonrpc":"2.0","id":wire["id"],"result":{}}).to_string();
+    let (mut writer, mut peer) = tokio::io::duplex(1);
+    let mut writing = std::pin::pin!(frame.idle_cancel.unwrap().write(&mut writer, &relay, &frame.line));
+    assert!(futures_util::poll!(&mut writing).is_pending());
+    assert!(relay.classify_incoming(reply.clone()).is_none());
+    let mut bytes = vec![0; frame.line.len()];
+    let (written, received) = tokio::join!(&mut writing, peer.read_exact(&mut bytes));
+    written.unwrap();
+    received.unwrap();
+    assert_eq!(bytes, frame.line.as_bytes());
+    relay.classify_incoming(json!({"jsonrpc":"2.0","id":41,"result":{}}).to_string());
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    relay.classify_incoming(json!({"jsonrpc":"2.0","id":42,"error":{"code":-32602,"message":"refused"}}).to_string());
+    assert!(
+        futures_util::poll!(&mut waiting).is_pending(),
+        "a reply before LF was counted"
+    );
+    assert!(relay.classify_incoming(reply).is_none());
+    waiting.await.unwrap();
 }

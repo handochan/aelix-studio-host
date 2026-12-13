@@ -349,29 +349,59 @@ impl ConversationService {
             return Err(ExtensionError::Authentication);
         }
         let deadline = Instant::now() + DEADLINE;
-        let (call, reservation) = self
-            .runtime_state()
-            .with_relay_admission(conversation, || {
-                if guard.is_some_and(|guard| !guard.valid()) {
-                    return Err(ExtensionError::Authentication);
-                }
-                self.with_extension_agent(owner, conversation, |agent| {
-                    // Compare the current nonce before using it as a budget key.
-                    let discovery = agent.relay_discovery()?;
-                    if discovery.binding_id != request.binding_id {
-                        return Err(RelayError::StaleBinding.into());
+        // Stop establishes the fence under the same runtime admission lock.
+        // A waiting write retains its normal budget and rechecks the original
+        // binding and authorization before it can allocate an SDK request ID.
+        enum Submission {
+            Waiting(aionui_ai_agent::protocol::acp_relay::ManualStopWait),
+            Sent(RelayCall),
+        }
+        let mut reservation = None;
+        let mut request = Some(request);
+        let call = loop {
+            let outcome = self
+                .runtime_state()
+                .with_relay_admission(conversation, || {
+                    if guard.is_some_and(|guard| !guard.valid()) {
+                        return Err(ExtensionError::Authentication);
                     }
-                    if !discovery.requests.contains(&request.method) {
-                        return Err(RelayError::MethodDenied.into());
-                    }
-                    let reservation = self.acp_extension_limits.reserve(owner, &request.binding_id)?;
-                    let admission =
-                        self.relay_write_admission(owner, conversation, agent, browser_session, deadline, false);
-                    let call = agent.relay_dispatch(request, admission)?;
-                    Ok((call, reservation))
+                    self.with_extension_agent(owner, conversation, |agent| {
+                        let next = request.as_ref().expect("not yet dispatched");
+                        let discovery = agent.relay_discovery()?;
+                        if discovery.binding_id != binding {
+                            return Err(RelayError::StaleBinding.into());
+                        }
+                        if !discovery.requests.contains(&next.method) {
+                            return Err(RelayError::MethodDenied.into());
+                        }
+                        if reservation.is_none() {
+                            reservation = Some(self.acp_extension_limits.reserve(owner, &binding)?);
+                        }
+                        if let Some(wait) = agent.manual_write_wait(next) {
+                            return Ok(Submission::Waiting(wait));
+                        }
+                        let admission =
+                            self.relay_write_admission(owner, conversation, agent, browser_session, deadline, false);
+                        Ok(Submission::Sent(
+                            agent.relay_dispatch(request.take().unwrap(), admission)?,
+                        ))
+                    })
                 })
-            })
-            .ok_or(RelayError::StaleBinding)??;
+                .ok_or(RelayError::StaleBinding)??;
+            match outcome {
+                Submission::Sent(call) => break call,
+                Submission::Waiting(wait) => {
+                    // This request has no SDK ID and no bytes on the wire.
+                    // A failure of the previous operation is not its outcome.
+                    match tokio::time::timeout_at(deadline, wait.wait()).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(RelayError::BindingUnknown)) => return Err(RelayError::StaleBinding.into()),
+                        _ => return Err(RelayError::Unavailable.into()),
+                    }
+                }
+            }
+        };
+        let reservation = reservation.expect("reserved before dispatch");
 
         // The task keeps the execution/pending budgets across HTTP aborts and
         // releases them only when the session's SDK correlation is recovered.

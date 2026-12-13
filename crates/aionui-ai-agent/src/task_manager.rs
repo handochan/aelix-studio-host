@@ -50,18 +50,27 @@ pub trait IWorkerTaskManager: Send + Sync {
     }
 
     /// Withdraw manual cards even when the factory has only reserved its slot.
-    fn stop_approvals(&self, conversation_id: &str, owner: &str) {
+    fn stop_approvals(
+        &self,
+        conversation_id: &str,
+        owner: &str,
+        idle: bool,
+    ) -> Option<crate::protocol::acp_relay::ManualStopWait> {
+        let mut wait = None;
         self.visit_approval_task(conversation_id, &mut |task, opening| {
             if let AgentInstance::Acp(agent) = task
                 && agent.relay_owned_by(owner)
             {
                 if opening {
                     agent.disable_bound_approvals();
+                } else if idle {
+                    wait = agent.stop_idle_approvals();
                 } else {
                     agent.stop_bound_approvals();
                 }
             }
         });
+        wait
     }
 
     /// Get an existing task or build a new one if none exists.
@@ -380,18 +389,27 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
         }
     }
 
-    fn stop_approvals(&self, conversation_id: &str, owner: &str) {
+    fn stop_approvals(
+        &self,
+        conversation_id: &str,
+        owner: &str,
+        idle: bool,
+    ) -> Option<crate::protocol::acp_relay::ManualStopWait> {
         if let Some(slot) = self.tasks.get(conversation_id) {
             if let Some(task) = slot.ready.get() {
                 if let AgentInstance::Acp(agent) = &task.agent
                     && agent.relay_owned_by(owner)
                 {
+                    if idle {
+                        return agent.stop_idle_approvals();
+                    }
                     agent.stop_bound_approvals();
                 }
             } else {
                 slot.opening.stop();
             }
         }
+        None
     }
 
     async fn get_or_build_task(

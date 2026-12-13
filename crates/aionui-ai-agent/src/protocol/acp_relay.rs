@@ -16,6 +16,11 @@ use crate::protocol::events::AgentStreamEvent;
 
 use super::byte_grants::{self, ByteGrantBinding, ReadRequest};
 
+#[path = "acp_relay_idle_stop.rs"]
+mod idle_stop;
+pub use idle_stop::ManualStopWait;
+use idle_stop::{IdleCancelFrame, IdleStop};
+
 pub use super::bound_approval::is_manual_card_id;
 
 pub const DEADLINE: Duration = Duration::from_secs(120);
@@ -115,6 +120,7 @@ pub(crate) struct RelayConnection {
 }
 
 struct RelaySession {
+    idle_stop: Option<IdleStop>,
     open: bool,
     open_generation: u64,
     binding: Option<(SessionId, String)>,
@@ -139,6 +145,9 @@ impl Drop for OpenAttempt {
 
 impl RelaySession {
     fn close(&mut self, reason: RelayError) {
+        if let Some(stop) = self.idle_stop.take() {
+            stop.fail(reason);
+        }
         if self.binding.take().is_some() {
             self.binding_generation.send_replace(Some(reason));
             tracing::info!("ACP session extension binding closed");
@@ -246,6 +255,7 @@ pub(super) struct ReverseRequest {
 }
 
 pub(super) struct RelayFrame {
+    pub revoked: tokio_util::sync::CancellationToken,
     pub id: RequestId,
     pub line: String,
     pub generation: u64,
@@ -253,6 +263,7 @@ pub(super) struct RelayFrame {
 }
 
 pub(super) struct StandardFrame {
+    pub(super) idle_cancel: Option<IdleCancelFrame>,
     pub line: String,
     pub prompt_id: Option<RequestId>,
     pub manual: Option<super::bound_approval::Delivery>,
@@ -264,6 +275,7 @@ impl StandardFrame {
             line,
             prompt_id: None,
             manual: None,
+            idle_cancel: None,
         }
     }
 }
@@ -275,6 +287,8 @@ pub(super) enum OutgoingFrame {
 }
 
 struct WireRequest {
+    manual_generation: Option<u64>,
+    revoked: tokio_util::sync::CancellationToken,
     frame: Option<(Value, u64, RelayWriteAdmission)>,
     started: Arc<AtomicBool>,
     reply: oneshot::Sender<Result<Value, RelayError>>,
@@ -324,6 +338,7 @@ impl RelayConnection {
             host_bytes: AtomicBool::new(false),
             approvals: Arc::default(),
             session: Mutex::new(RelaySession {
+                idle_stop: None,
                 open: false,
                 open_generation: 0,
                 binding: None,
@@ -516,17 +531,25 @@ impl RelayConnection {
         {
             return Err(RelayError::MethodDenied);
         }
+        // The HTTP caller waits outside all locks and retries its authorized
+        // admission. Direct callers must also fail closed at the SDK handoff.
+        if session.write_wait(&request.method).is_some() {
+            return Err(RelayError::Unavailable);
+        }
         let mut params = json!({ "sessionId": session_id, "bindingId": binding_id, "payload": request.payload });
         let (reply, receiver) = oneshot::channel();
         let started = Arc::new(AtomicBool::new(false));
         let mut wire = self.wire.lock().unwrap();
         // The transport sink takes the same lock before it writes the SDK frame.
         let id = send(&request.method);
-        self.approvals
+        let manual = self
+            .approvals
             .begin_operation(&id, &request.method, &mut params, admission.deadline);
         wire.insert(
             id,
             WireRequest {
+                manual_generation: manual.then_some(session.open_generation),
+                revoked: Default::default(),
                 frame: Some((params, session.open_generation, admission)),
                 started: started.clone(),
                 reply,
@@ -550,12 +573,12 @@ impl RelayConnection {
             return Ok(OutgoingFrame::Standard(StandardFrame::plain(line)));
         };
         if method.starts_with(METHOD_PREFIX) {
-            let Some((params, generation, admission)) = self
+            let Some(((params, generation, admission), revoked)) = self
                 .wire
                 .lock()
                 .unwrap()
                 .get_mut(id)
-                .and_then(|request| request.frame.take())
+                .and_then(|request| request.frame.take().map(|frame| (frame, request.revoked.clone())))
             else {
                 return Ok(OutgoingFrame::Drop);
             };
@@ -563,6 +586,7 @@ impl RelayConnection {
                 serde_json::to_string(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
                     .map_err(std::io::Error::other)?;
             return Ok(OutgoingFrame::Relay(RelayFrame {
+                revoked,
                 id: id.clone(),
                 line,
                 generation,
@@ -573,6 +597,7 @@ impl RelayConnection {
         Ok(OutgoingFrame::Standard(StandardFrame {
             line,
             manual: None,
+            idle_cancel: None,
             prompt_id: (method == "session/prompt").then(|| id.clone()),
         }))
     }
@@ -631,6 +656,9 @@ impl RelayConnection {
         }
         let mut wire = self.wire.lock().unwrap();
         let request = wire.get_mut(id)?;
+        if request.revoked.is_cancelled() {
+            return None;
+        }
         let result = write();
         if matches!(result, std::task::Poll::Ready(Ok(bytes)) if bytes > 0) {
             request.started.store(true, Ordering::Release);
@@ -729,6 +757,16 @@ impl RelayConnection {
             }
             return Some(IncomingFrame::Sdk(line));
         };
+        if self
+            .session
+            .lock()
+            .unwrap()
+            .idle_stop
+            .as_mut()
+            .is_some_and(|stop| stop.cancel_reply(&id, &line))
+        {
+            return None;
+        }
         let request = {
             let mut wire = self.wire.lock().unwrap();
             match wire.get(&id) {
@@ -749,6 +787,9 @@ impl RelayConnection {
         } else {
             Err(RelayError::TransportUnknown)
         };
+        if let Some(stop) = self.session.lock().unwrap().idle_stop.as_mut() {
+            stop.write_settled(&id, &reply);
+        }
         let _ = request.reply.send(reply);
         // Resolve the SDK's correlation slot without sending agent data into
         // its tracing, error mapping, or serde diagnostics.
@@ -793,7 +834,10 @@ impl RelayConnection {
     }
 
     pub(crate) fn discard_request(&self, id: &RequestId) {
-        self.wire.lock().unwrap().remove(id);
+        let lost = self.wire.lock().unwrap().remove(id).is_some();
+        if lost && let Some(stop) = self.session.lock().unwrap().idle_stop.as_mut() {
+            stop.write_settled(id, &Err(RelayError::TransportUnknown));
+        }
         self.approvals.end_operation(id);
     }
 

@@ -34,6 +34,12 @@ impl RuntimeCompletionPublisher {
 
     #[tracing::instrument(skip_all, fields(conversation_id = %conversation_id, turn_id = %turn_id))]
     pub async fn publish(&self, conversation_id: &str, turn_id: &str, runtime: Option<ConversationRuntimeSummary>) {
+        if self.persist(conversation_id, turn_id).await {
+            self.broadcast(conversation_id, turn_id, runtime);
+        }
+    }
+
+    pub(crate) async fn persist(&self, conversation_id: &str, turn_id: &str) -> bool {
         if !self
             .persistence
             .allows(conversation_id, RuntimeWriteKind::ConversationFinished)
@@ -42,7 +48,7 @@ impl RuntimeCompletionPublisher {
                 conversation_id,
                 turn_id, "turn completion skipped by runtime persistence policy"
             );
-            return;
+            return false;
         }
 
         match self.repo.get(&self.user_id, conversation_id).await {
@@ -52,7 +58,7 @@ impl RuntimeCompletionPublisher {
                     conversation_id,
                     turn_id, "turn completion skipped because conversation row is missing"
                 );
-                return;
+                return false;
             }
             Err(error) => {
                 error!(
@@ -61,7 +67,7 @@ impl RuntimeCompletionPublisher {
                     error = %ErrorChain(&error),
                     "turn completion skipped because conversation row lookup failed"
                 );
-                return;
+                return false;
             }
         }
 
@@ -77,9 +83,13 @@ impl RuntimeCompletionPublisher {
                 error = %ErrorChain(&error),
                 "Failed to update conversation status"
             );
-            return;
+            return false;
         }
 
+        true
+    }
+
+    pub(crate) fn broadcast(&self, conversation_id: &str, turn_id: &str, runtime: Option<ConversationRuntimeSummary>) {
         let payload = json!({
             "user_id": self.user_id,
             "conversation_id": conversation_id,

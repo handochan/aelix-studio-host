@@ -105,6 +105,12 @@ pub trait IAgentTask: Send + Sync {
     /// Stop the current streaming response without killing the agent.
     async fn cancel(&self) -> Result<(), AgentError>;
 
+    /// Request cancellation before explicit teardown. Most backends have a
+    /// single Cancel path. Session adapters can distinguish a user Stop.
+    async fn cancel_for_restart(&self) -> Result<(), AgentError> {
+        self.cancel().await
+    }
+
     /// Terminate the agent process.
     ///
     /// - `reason: Some(IdleTimeout)` — idle cleanup

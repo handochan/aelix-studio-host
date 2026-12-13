@@ -211,6 +211,9 @@ async fn write_standard(
     relay: &RelayConnection,
     frame: StandardFrame,
 ) -> io::Result<()> {
+    if let Some(cancel) = frame.idle_cancel {
+        return cancel.write(writer, relay, &frame.line).await;
+    }
     if let Some(delivery) = frame.manual {
         return delivery.write(writer, &relay.approvals, &frame.line).await;
     }
@@ -257,6 +260,7 @@ async fn write_relay(
                 continue;
             }
             _ = tokio::time::sleep_until(deadline) => Err(RelayError::DeadlineUnknown),
+            _ = frame.revoked.cancelled() => Err(RelayError::StaleBinding),
             result = admission.acquire() => result,
         };
         let lock = match lock {

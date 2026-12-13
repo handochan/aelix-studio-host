@@ -1356,6 +1356,17 @@ impl IAgentTask for SessionAgentTask {
             .map_err(|e| AgentError::internal(e.to_string()))
     }
 
+    async fn cancel_for_restart(&self) -> Result<(), AgentError> {
+        self.runtime.touch();
+        self.backend
+            .dispatch(Command::Cancel {
+                target: aionui_session::CancelTarget::Turn,
+            })
+            .await
+            .map(|_| ())
+            .map_err(|e| AgentError::internal(e.to_string()))
+    }
+
     fn kill(&self, reason: Option<AgentKillReason>) -> Result<(), AgentError> {
         // For the `UserCancelTimeout` force-kill path, Drop-driven teardown is NOT
         // enough: during an in-flight turn the orchestrator legitimately holds an

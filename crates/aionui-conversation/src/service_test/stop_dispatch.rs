@@ -77,7 +77,7 @@ async fn matching_stop_before_backend_admission_suppresses_the_first_send() {
 }
 
 async fn stop_session_send(admitted: bool) {
-    let (svc, broadcaster, _, _) = make_service();
+    let (svc, _, _, _) = make_service();
     let conv = svc.create("user_1", make_create_req()).await.unwrap();
     let manager = Arc::new(MockTaskManager::new());
     let peer = Arc::new(HeldBackend::default());
@@ -128,11 +128,12 @@ async fn stop_session_send(admitted: bool) {
     assert_eq!(peer.terminations.load(Ordering::SeqCst), 0);
     if admitted {
         claim.release();
-        svc.complete_turn("user_1", &conv.id, "turn").await;
-        let events = broadcaster.take_events();
-        let done = events.iter().find(|e| e.name == "turn.completed").unwrap();
-        assert_eq!(done.data["runtime"]["can_send_message"], false);
-        assert_eq!(done.data["canSendMessage"], false);
+        let blocked = svc.runtime_summary_for(&conv.id).await;
+        assert_eq!(
+            blocked.state,
+            aionui_api_types::ConversationRuntimeStateKind::Cancelling
+        );
+        assert!(!blocked.can_send_message);
     }
     peer.cancel_receipt.notify_one();
     stop.await.unwrap().unwrap();
@@ -210,4 +211,136 @@ async fn stop_before_raw_acp_session_binding_preserves_the_next_first_prompt() {
     assert_eq!(prompts[0]["params"]["prompt"][0]["text"], "one-shot rules");
     assert_eq!(prompts[0]["params"]["prompt"][1]["text"], "successor");
     assert!(!submitted);
+}
+
+fn stop_service(
+    bus: Arc<aionui_realtime::BroadcastEventBus>,
+    manager: Arc<dyn IWorkerTaskManager>,
+) -> ConversationService {
+    ConversationService::new(
+        std::env::temp_dir(),
+        bus,
+        Arc::new(FixedSkillResolver { names: vec![] }),
+        manager,
+        Arc::new(MockRepo::new()),
+        Arc::new(StubAgentMetadataRepo),
+        Arc::new(StubAcpSessionRepo::default()),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_recycles_codex_after_an_unconfirmed_user_stop() {
+    use aionui_session::{CodexSessionBackend, ContentBlock, testing::FakeAgentIo};
+
+    let prefix = b"{\"jsonrpc\":\"2.0\",\"method\":\"thread/started\",\"params\":{\"thread\":{\"id\":\"th-1\"}}}\n";
+    let io = FakeAgentIo::never_exits(prefix.to_vec()).with_gated_tail(vec![]);
+    let backend = Arc::new(CodexSessionBackend::build_with_io("session", Box::new(io)).await);
+    let initial = Mutex::new(Some(backend.clone()));
+    let manager: Arc<dyn IWorkerTaskManager> =
+        Arc::new(aionui_ai_agent::WorkerTaskManagerImpl::new(Arc::new(move |opts| {
+            let id = opts.conversation_id().to_owned();
+            let agent = match initial.lock().unwrap().take() {
+                Some(backend) => AgentInstance::Session(SessionAgentTask::new(
+                    AgentType::Acp,
+                    id,
+                    "user_1".into(),
+                    "/tmp".into(),
+                    backend,
+                    None,
+                )),
+                None => AgentInstance::Mock(Arc::new(MockAgent::new(&id))),
+            };
+            Box::pin(std::future::ready(Ok(agent)))
+        })));
+    let svc = stop_service(Arc::new(aionui_realtime::BroadcastEventBus::new(16)), manager.clone());
+    let conv = svc.create("user_1", make_create_req()).await.unwrap();
+    svc.warmup("user_1", &conv.id, &manager).await.unwrap();
+    let old = manager.get_task(&conv.id).unwrap();
+    let _claim = svc.runtime_state().try_claim_turn(&conv.id, "unbound").unwrap();
+    backend
+        .dispatch(Command::Send {
+            content: vec![ContentBlock::Text("work".into())],
+            metadata: Default::default(),
+        })
+        .await
+        .unwrap();
+    let err = svc.cancel("user_1", &conv.id, "unbound", &manager).await.unwrap_err();
+    assert!(
+        err.to_string().contains("cancellation target is still unconfirmed"),
+        "{err}"
+    );
+    assert_ne!(old.status(), Some(ConversationStatus::Finished));
+    let restarted = svc
+        .restart_runtime("user_1", &conv.id, &manager)
+        .await
+        .expect("explicit Restart reached teardown and rebuild");
+    assert_eq!(
+        old.status(),
+        Some(ConversationStatus::Finished),
+        "old task never reached teardown"
+    );
+    assert!(matches!(manager.get_task(&conv.id), Some(AgentInstance::Mock(_))));
+    assert!(restarted.recovered && restarted.runtime.can_send_message);
+}
+
+#[tokio::test(start_paused = true)]
+async fn passive_subscriber_receives_send_availability_when_last_stop_settles() {
+    let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(16));
+    let tasks = Arc::new(MockTaskManager::new());
+    let manager: Arc<dyn IWorkerTaskManager> = tasks.clone();
+    let svc = stop_service(bus.clone(), manager.clone());
+    let conv = svc.create("user_1", make_create_req()).await.unwrap();
+    let mut observer = bus.subscribe();
+    let peer = Arc::new(HeldBackend::default());
+    tasks.insert_agent(
+        &conv.id,
+        AgentInstance::Session(SessionAgentTask::new(
+            AgentType::Acp,
+            conv.id.clone(),
+            "user_1".into(),
+            "/tmp".into(),
+            peer.clone(),
+            None,
+        )),
+    );
+    let state = svc.runtime_state();
+    let mut claim = state.try_claim_turn(&conv.id, "turn").unwrap();
+    let cancel = || {
+        let svc = svc.clone();
+        let manager = manager.clone();
+        let id = conv.id.clone();
+        tokio::spawn(async move { svc.cancel("user_1", &id, "turn", &manager).await })
+    };
+    let first = cancel();
+    peer.cancel_entered.notified().await;
+    let last = cancel();
+    peer.cancel_entered.notified().await;
+    claim.release();
+    let mut completion = std::pin::pin!(svc.complete_turn("user_1", &conv.id, "turn"));
+    assert!(
+        futures_util::poll!(&mut completion).is_pending(),
+        "terminal snapshot escaped before Stop settled"
+    );
+    peer.cancel_receipt.notify_one();
+    first.await.unwrap().unwrap();
+    assert!(futures_util::poll!(&mut completion).is_pending());
+    assert!(!svc.runtime_summary_for(&conv.id).await.can_send_message);
+    assert!(matches!(
+        observer.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    ));
+    peer.cancel_receipt.notify_one();
+    last.await.unwrap().unwrap();
+    completion.await;
+    let event = observer.recv().await.unwrap();
+    assert_eq!(event.name, "turn.completed");
+    assert_eq!(event.data["user_id"], "user_1");
+    assert_eq!(event.data["conversation_id"], conv.id);
+    assert_eq!(event.data["turn_id"], "turn");
+    assert_eq!(
+        event.data["runtime"]["can_send_message"], true,
+        "passive view was left disabled"
+    );
+    assert_eq!(event.data["canSendMessage"], true);
+    assert!(observer.try_recv().is_err(), "only one terminal event");
 }
