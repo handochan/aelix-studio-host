@@ -9,6 +9,7 @@ use agent_client_protocol::schema::v1::RequestId;
 use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
 use serde_json::{Value, json, value::RawValue};
 
+use super::acp_relay::StandardRequestKind;
 use super::error::{
     ACP_REQUEST_FAILED, MODEL_SELECTION_REQUIRED, TURN_FAILED_AFTER_DISPATCH, safe_application_data,
     safe_provider_cause, turn_failure_data,
@@ -59,7 +60,8 @@ struct ProviderCause {
 
 #[derive(Deserialize)]
 struct ResponseEnvelope<'a> {
-    jsonrpc: String,
+    #[serde(borrow)]
+    jsonrpc: Option<&'a RawValue>,
     id: Option<RequestId>,
     #[serde(default, borrow)]
     error: Option<&'a RawValue>,
@@ -67,6 +69,23 @@ struct ResponseEnvelope<'a> {
     method: bool,
     #[serde(default, deserialize_with = "member_present")]
     result: bool,
+}
+
+type PendingRequestLookup<'a> = dyn Fn(&RequestId) -> Option<StandardRequestKind> + 'a;
+
+struct AelixReplies<'a> {
+    pending: &'a PendingRequestLookup<'a>,
+    completed: HashSet<RequestId>,
+}
+
+impl AelixReplies<'_> {
+    fn is_session_open(&self, id: &RequestId) -> bool {
+        (self.pending)(id) == Some(StandardRequestKind::SessionOpen)
+    }
+
+    fn complete(&mut self, id: &RequestId) -> bool {
+        (self.pending)(id).is_some() && self.completed.insert(id.clone())
+    }
 }
 
 fn member_present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
@@ -139,28 +158,27 @@ fn wire_provider_cause(data: &RawValue) -> Option<Value> {
     safe_provider_cause(&cause.kind, cause.retryable)
 }
 
-fn sanitize_aelix_reply(
-    raw: &str,
-    normalized: Option<&Value>,
-    correlate: &mut dyn FnMut(&RequestId) -> bool,
-) -> Option<String> {
+fn sanitize_aelix_reply(raw: &str, normalized: Option<&Value>, replies: &mut AelixReplies<'_>) -> Option<String> {
     if !raw.trim_start().starts_with('{') {
         return None;
     }
-    let envelope = match serde_json::from_str::<ResponseEnvelope<'_>>(raw) {
-        Ok(envelope) if envelope.jsonrpc == "2.0" => envelope,
-        _ => {
-            let (id, kind) = malformed_version_reply(raw)?;
-            return correlate(&id).then(|| kind.redact(id, false, false).to_string());
-        }
-    };
+    let envelope: ResponseEnvelope<'_> = serde_json::from_str(raw).ok()?;
     let id = envelope.id.filter(|id| *id != RequestId::Null)?;
+    let valid_version = envelope
+        .jsonrpc
+        .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
+        .is_some_and(|version| version == "2.0");
     let Some(error) = envelope.error else {
-        if !envelope.method && envelope.result && normalized.is_some_and(|value| value.get("error").is_none()) {
-            correlate(&id);
+        if valid_version
+            && !envelope.method
+            && envelope.result
+            && normalized.is_some_and(|value| value.get("error").is_none())
+        {
+            replies.complete(&id);
         }
         return None;
     };
+    let hybrid = envelope.method || envelope.result;
     if !error.get().trim_start().starts_with('{') {
         return is_refusal_sequence(error)
             .then(|| malformed_refusal_reply(id, envelope.method, envelope.result).to_string());
@@ -170,13 +188,26 @@ fn sanitize_aelix_reply(
     let header: ErrorHeader<'_> = serde_json::from_str(error.get()).ok()?;
     let has_message = header.message.is_some_and(is_string);
     let data = raw_error_data(error);
-    let hybrid = envelope.method || envelope.result;
-    if header.code == -32004 && (!has_message || wire_refusal_applies(error)) {
-        if has_message && !hybrid && !correlate(&id) {
+    let session_open = header.code == -32004 && replies.is_session_open(&id);
+    if !valid_version {
+        // A startup refusal can leave session open waiting for a replacement
+        // reply. Recover only an unambiguous -32004 response to that request.
+        return (session_open && has_message && !hybrid && replies.complete(&id))
+            .then(|| refusal_reply(id, false, false, None).to_string());
+    }
+    if header.code == -32004 && (session_open || !has_message || wire_refusal_applies(error)) {
+        if has_message && !hybrid && !replies.complete(&id) {
             return None;
         }
         let reply = if has_message {
-            refusal_reply(id, envelope.method, envelope.result, data.and_then(wire_refusal))
+            let data = data.and_then(|raw| {
+                if session_open {
+                    super::acp_session_refusal::from_wire(raw.get())
+                } else {
+                    wire_refusal(raw)
+                }
+            });
+            refusal_reply(id, envelope.method, envelope.result, data)
         } else {
             malformed_refusal_reply(id, envelope.method, envelope.result)
         };
@@ -187,11 +218,11 @@ fn sanitize_aelix_reply(
     }
     if header.code != -33002 || is_unrelated_provider_kind(raw_error_kind(data).as_deref()) {
         if !hybrid && normalized.is_some_and(|value| value["error"]["message"].is_string()) {
-            correlate(&id);
+            replies.complete(&id);
         }
         return None;
     }
-    if !hybrid && !correlate(&id) {
+    if !hybrid && !replies.complete(&id) {
         return None;
     }
     Some(provider_reply(id, envelope.method, envelope.result, data.and_then(wire_provider_cause)).to_string())
@@ -289,7 +320,6 @@ pub(super) enum PublicReply {
     ProviderFailure,
     Refusal,
     MalformedRefusal,
-    MalformedVersion { provider_failure: bool },
 }
 
 impl PublicReply {
@@ -306,44 +336,21 @@ impl PublicReply {
             Self::ProviderFailure => provider_reply(id, method, result, None),
             Self::Refusal => refusal_reply(id, method, result, None),
             Self::MalformedRefusal => malformed_refusal_reply(id, method, result),
-            // Keep the existing generic provider classification for a
-            // malformed header on a -33002 reply.
-            Self::MalformedVersion { provider_failure: true } => provider_reply(id, false, false, None),
-            Self::MalformedVersion {
-                provider_failure: false,
-            } => refusal_reply(id, false, false, None),
         }
     }
 }
 
-pub(super) fn malformed_version_reply(line: &str) -> Option<(RequestId, PublicReply)> {
-    // Keep correlation independent of the version and peer payload. A failed
-    // session open may be waiting on an unbounded SDK reply.
-    #[derive(Deserialize)]
-    struct Version {
-        jsonrpc: String,
-    }
-
-    let members: BTreeMap<String, &RawValue> = serde_json::from_str(line).ok()?;
-    let raw_error = members.get("error")?;
-    if serde_json::from_str::<Version>(line).is_ok_and(|v| v.jsonrpc == "2.0") {
+pub(super) fn normalized_public_reply(
+    reply: &Value,
+    raw: Option<&str>,
+    is_session_open: &dyn Fn(&RequestId) -> bool,
+) -> Option<(RequestId, PublicReply)> {
+    if reply["jsonrpc"] != "2.0" {
         return None;
     }
-    let id: RequestId = serde_json::from_str(members.get("id")?.get()).ok()?;
-    let provider_failure = serde_json::from_str::<BTreeMap<String, &RawValue>>(raw_error.get())
+    let id = RequestId::deserialize(&reply["id"])
         .ok()
-        .and_then(|error| serde_json::from_str::<i32>(error.get("code")?.get()).ok())
-        == Some(-33002);
-    (id != RequestId::Null).then_some((id, PublicReply::MalformedVersion { provider_failure }))
-}
-
-pub(super) fn normalized_public_reply(reply: &Value, raw: Option<&str>) -> Option<(RequestId, PublicReply)> {
-    if reply["jsonrpc"] != "2.0" {
-        let id = RequestId::deserialize(&reply["id"]).ok()?;
-        let error = reply.get("error")?;
-        let provider_failure = error["code"].as_i64() == Some(-33002);
-        return (id != RequestId::Null).then_some((id, PublicReply::MalformedVersion { provider_failure }));
-    }
+        .filter(|id| *id != RequestId::Null)?;
     let error = &reply["error"];
     let kind = if error.get(0).and_then(Value::as_i64) == Some(-32004) {
         PublicReply::MalformedRefusal
@@ -351,7 +358,8 @@ pub(super) fn normalized_public_reply(reply: &Value, raw: Option<&str>) -> Optio
         let has_message = error["message"].is_string();
         match error["code"].as_i64()? {
             -32004
-                if !has_message
+                if is_session_open(&id)
+                    || !has_message
                     || raw
                         .and_then(raw_refusal_scope)
                         .unwrap_or_else(|| error["data"]["kind"].as_str().is_some_and(is_wire_refusal_kind)) =>
@@ -368,8 +376,7 @@ pub(super) fn normalized_public_reply(reply: &Value, raw: Option<&str>) -> Optio
             _ => return None,
         }
     };
-    let id = RequestId::deserialize(&reply["id"]).ok()?;
-    (id != RequestId::Null).then_some((id, kind))
+    Some((id, kind))
 }
 
 fn raw_reply_allows_unrelated_provider_kind(line: &str) -> bool {
@@ -381,10 +388,10 @@ fn raw_reply_allows_unrelated_provider_kind(line: &str) -> bool {
     error.is_none_or(|error| is_unrelated_provider_kind(raw_error_kind(raw_error_data(error)).as_deref()))
 }
 
-pub(super) fn undecodable_public_reply(line: &str) -> Option<(RequestId, PublicReply)> {
-    if let Some(reply) = malformed_version_reply(line) {
-        return Some(reply);
-    }
+pub(super) fn undecodable_public_reply(
+    line: &str,
+    is_session_open: &dyn Fn(&RequestId) -> bool,
+) -> Option<(RequestId, PublicReply)> {
     // Like the SDK's Value decoder, the maps keep the last occurrence of a
     // header member. RawValue lets us read those headers even when a number
     // inside the error data is out of range for Value.
@@ -397,13 +404,18 @@ pub(super) fn undecodable_public_reply(line: &str) -> Option<(RequestId, PublicR
     if member(&envelope, "jsonrpc")? != "2.0" {
         return None;
     }
+    let id = RequestId::deserialize(member(&envelope, "id")?)
+        .ok()
+        .filter(|id| *id != RequestId::Null)?;
     let kind = if is_refusal_sequence(raw_error) {
         PublicReply::MalformedRefusal
     } else {
         let error: BTreeMap<String, &RawValue> = serde_json::from_str(raw_error.get()).ok()?;
         let has_message = error.get("message").is_some_and(|raw| is_string(raw));
         match member(&error, "code")?.as_i64()? {
-            -32004 if !has_message || raw_refusal_scope(line) == Some(true) => PublicReply::refusal(has_message),
+            -32004 if is_session_open(&id) || !has_message || raw_refusal_scope(line) == Some(true) => {
+                PublicReply::refusal(has_message)
+            }
             -33002
                 if has_message && !is_unrelated_provider_kind(raw_error_kind(raw_error_data(raw_error)).as_deref()) =>
             {
@@ -412,26 +424,16 @@ pub(super) fn undecodable_public_reply(line: &str) -> Option<(RequestId, PublicR
             _ => return None,
         }
     };
-    let id = RequestId::deserialize(member(&envelope, "id")?).ok()?;
-    (id != RequestId::Null).then_some((id, kind))
+    Some((id, kind))
 }
 
-fn sanitize_normalized_aelix_reply(
-    reply: &mut Value,
-    raw: Option<&str>,
-    correlate: &mut dyn FnMut(&RequestId) -> bool,
-) -> bool {
-    let Some((id, kind)) = normalized_public_reply(reply, raw) else {
+fn sanitize_normalized_aelix_reply(reply: &mut Value, raw: Option<&str>, replies: &mut AelixReplies<'_>) -> bool {
+    let Some((id, kind)) = normalized_public_reply(reply, raw, &|id| replies.is_session_open(id)) else {
         return false;
     };
     let method = reply.get("method").is_some();
     let result = reply.get("result").is_some();
-    let settles_request = match kind {
-        PublicReply::MalformedVersion { .. } => true,
-        PublicReply::MalformedRefusal => false,
-        _ => !method && !result,
-    };
-    if settles_request && !correlate(&id) {
+    if !matches!(kind, PublicReply::MalformedRefusal) && !method && !result && !replies.complete(&id) {
         return false;
     }
     // Value can synthesize replies or collapse ambiguous keys. Keep only the
@@ -481,9 +483,10 @@ fn recover_undecodable_model_refusal(line: &str) -> Option<String> {
     serde_json::to_string(&reply).ok()
 }
 
-fn recover_undecodable_aelix_reply(line: &str, correlate: &mut dyn FnMut(&RequestId) -> bool) -> Option<String> {
-    let (id, kind) = undecodable_public_reply(line)?;
-    (matches!(kind, PublicReply::MalformedRefusal) || correlate(&id)).then(|| kind.redact(id, false, false).to_string())
+fn recover_undecodable_aelix_reply(line: &str, replies: &mut AelixReplies<'_>) -> Option<String> {
+    let (id, kind) = undecodable_public_reply(line, &|id| replies.is_session_open(id))?;
+    (matches!(kind, PublicReply::MalformedRefusal) || replies.complete(&id))
+        .then(|| kind.redact(id, false, false).to_string())
 }
 
 /// Project public application errors from raw replies for the initialized Aelix
@@ -491,19 +494,15 @@ fn recover_undecodable_aelix_reply(line: &str, correlate: &mut dyn FnMut(&Reques
 pub(super) fn sanitize_public_errors(
     line: String,
     normalized: Option<Value>,
-    pending_aelix_reply: Option<&dyn Fn(&RequestId) -> bool>,
+    pending_aelix_reply: Option<&PendingRequestLookup<'_>>,
 ) -> (String, HashSet<RequestId>) {
     let check_batch = normalized.is_none() && line.trim_start().starts_with('[');
-    let mut completed = HashSet::new();
-    let rewritten = if let Some(pending) = pending_aelix_reply {
-        project_public_errors(
-            line,
-            normalized,
-            Some(&mut |id| pending(id) && completed.insert(id.clone())),
-        )
-    } else {
-        project_public_errors(line, normalized, None)
-    };
+    let mut replies = pending_aelix_reply.map(|pending| AelixReplies {
+        pending,
+        completed: HashSet::new(),
+    });
+    let rewritten = project_public_errors(line, normalized, replies.as_mut());
+    let mut completed = replies.map_or_else(HashSet::new, |replies| replies.completed);
     // The SDK has to decode the whole batch before correlating any member.
     if check_batch && !completed.is_empty() && serde_json::from_str::<Value>(&rewritten).is_err() {
         completed.clear();
@@ -514,7 +513,7 @@ pub(super) fn sanitize_public_errors(
 fn project_public_errors(
     line: String,
     normalized: Option<Value>,
-    mut correlate_aelix_reply: Option<&mut dyn FnMut(&RequestId) -> bool>,
+    mut aelix_replies: Option<&mut AelixReplies<'_>>,
 ) -> String {
     if line.trim_start().starts_with('[')
         && let Ok(raw) = serde_json::from_str::<Vec<&RawValue>>(&line)
@@ -522,47 +521,47 @@ fn project_public_errors(
         // Legacy stdio supports batches. Preserve the raw text of siblings
         // since reserializing a Value can change how the SDK parses them.
         let mut changed = false;
-        let entries: Vec<_> = raw
-            .into_iter()
-            .map(|raw| {
-                let raw = raw.get();
-                let normalized = serde_json::from_str::<Value>(raw).ok();
-                let rewritten = correlate_aelix_reply
-                    .as_mut()
-                    .and_then(|correlate| sanitize_aelix_reply(raw, normalized.as_ref(), *correlate))
-                    .or_else(|| match normalized {
-                        Some(mut reply) => (correlate_aelix_reply.as_mut().is_some_and(|correlate| {
-                            sanitize_normalized_aelix_reply(&mut reply, Some(raw), *correlate)
-                        }) || sanitize_model_refusal(&mut reply, Some(raw)))
-                        .then(|| reply.to_string()),
-                        None => correlate_aelix_reply
-                            .as_mut()
-                            .and_then(|correlate| recover_undecodable_aelix_reply(raw, *correlate))
-                            .or_else(|| recover_undecodable_model_refusal(raw)),
-                    });
-                match rewritten {
-                    Some(entry) => {
-                        changed = true;
-                        Cow::Owned(entry)
+        let entries: Vec<_> =
+            raw.into_iter()
+                .map(|raw| {
+                    let raw = raw.get();
+                    let normalized = serde_json::from_str::<Value>(raw).ok();
+                    let rewritten = aelix_replies
+                        .as_deref_mut()
+                        .and_then(|replies| sanitize_aelix_reply(raw, normalized.as_ref(), replies))
+                        .or_else(|| match normalized {
+                            Some(mut reply) => (aelix_replies.as_deref_mut().is_some_and(|replies| {
+                                sanitize_normalized_aelix_reply(&mut reply, Some(raw), replies)
+                            }) || sanitize_model_refusal(&mut reply, Some(raw)))
+                            .then(|| reply.to_string()),
+                            None => aelix_replies
+                                .as_deref_mut()
+                                .and_then(|replies| recover_undecodable_aelix_reply(raw, replies))
+                                .or_else(|| recover_undecodable_model_refusal(raw)),
+                        });
+                    match rewritten {
+                        Some(entry) => {
+                            changed = true;
+                            Cow::Owned(entry)
+                        }
+                        None => Cow::Borrowed(raw),
                     }
-                    None => Cow::Borrowed(raw),
-                }
-            })
-            .collect();
+                })
+                .collect();
         if changed {
             return format!("[{}]", entries.join(","));
         }
         return line;
     }
-    if let Some(correlate) = correlate_aelix_reply.as_mut()
-        && let Some(reply) = sanitize_aelix_reply(&line, normalized.as_ref(), *correlate)
+    if let Some(replies) = aelix_replies.as_deref_mut()
+        && let Some(reply) = sanitize_aelix_reply(&line, normalized.as_ref(), replies)
     {
         return reply;
     }
     let Some(mut normalized) = normalized else {
         // A syntactically valid data object can also fail Value decoding.
-        return correlate_aelix_reply
-            .and_then(|correlate| recover_undecodable_aelix_reply(&line, correlate))
+        return aelix_replies
+            .and_then(|replies| recover_undecodable_aelix_reply(&line, replies))
             .or_else(|| recover_undecodable_model_refusal(&line))
             .unwrap_or(line);
     };
@@ -571,15 +570,14 @@ fn project_public_errors(
         // object. No entry has an original JSON object to validate against.
         let mut changed = false;
         for reply in entries {
-            changed |= correlate_aelix_reply
-                .as_mut()
-                .is_some_and(|correlate| sanitize_normalized_aelix_reply(reply, None, *correlate))
+            changed |= aelix_replies
+                .as_deref_mut()
+                .is_some_and(|replies| sanitize_normalized_aelix_reply(reply, None, replies))
                 || sanitize_model_refusal(reply, None);
         }
         changed
     } else {
-        correlate_aelix_reply
-            .is_some_and(|correlate| sanitize_normalized_aelix_reply(&mut normalized, Some(&line), correlate))
+        aelix_replies.is_some_and(|replies| sanitize_normalized_aelix_reply(&mut normalized, Some(&line), replies))
             || sanitize_model_refusal(&mut normalized, Some(&line))
     };
     if changed { normalized.to_string() } else { line }
@@ -588,6 +586,26 @@ fn project_public_errors(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sanitize_public_errors(
+        line: String,
+        normalized: Option<Value>,
+        pending: Option<&dyn Fn(&RequestId) -> bool>,
+    ) -> (String, HashSet<RequestId>) {
+        match pending {
+            Some(pending) => super::sanitize_public_errors(
+                line,
+                normalized,
+                Some(&|id| pending(id).then_some(StandardRequestKind::Other)),
+            ),
+            None => super::sanitize_public_errors(line, normalized, None),
+        }
+    }
+
+    fn project_session_open_reply(line: String) -> String {
+        let normalized = serde_json::from_str(&line).ok();
+        super::sanitize_public_errors(line, normalized, Some(&|_| Some(StandardRequestKind::SessionOpen))).0
+    }
 
     fn session_refusal_line(data: &str) -> String {
         format!(
@@ -638,10 +656,10 @@ mod tests {
             r#"{"kind":"profile_unavailable","profile":"/private/quiet"}"#.into(),
             r#"{"kind":"profile_unavailable","profile":"C:quiet"}"#.into(),
             r#"{"kind":"profile_unavailable","profile":"../quiet"}"#.into(),
-            r#"{"kind":"profile_unavailable","profile":"free text"}"#.into(),
+            r#"{"kind":"profile_unavailable","profile":"sk-proj-abcdefgh"}"#.into(),
             r#"{"kind":"profile_unavailable","profile":false}"#.into(),
             r#"{"kind":"profile_unavailable","profile":"quiet","profile":"quiet"}"#.into(),
-            format!(r#"{{"kind":"profile_unavailable","profile":"{}"}}"#, "a".repeat(65)),
+            format!(r#"{{"kind":"profile_unavailable","profile":"{}"}}"#, "a".repeat(257)),
             r#"{"kind":"restrictions_unenforceable","methods":["tools/set_active","tools/set_active"]}"#.into(),
             r#"{"kind":"restrictions_unenforceable","methods":["tools/set_active","/private/path"]}"#.into(),
             r#"{"kind":"restrictions_unenforceable","methods":"tools/set_active"}"#.into(),
@@ -683,7 +701,7 @@ mod tests {
         ];
         for data in invalid {
             let line = session_refusal_line(&data);
-            let output = project_aelix_reply(line.clone(), serde_json::from_str(&line).ok());
+            let output = project_session_open_reply(line);
             let output: Value = serde_json::from_str(&output).unwrap();
             assert_eq!(
                 output["error"],
@@ -702,7 +720,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_reply_version_redacts_and_completes_only_pending_aelix_requests() {
+    fn malformed_reply_version_redacts_and_completes_only_pending_aelix_session_opens() {
         for version in [
             r#""jsonrpc":2,"#,
             "",
@@ -713,10 +731,10 @@ mod tests {
                 r#"{{{version}"id":1,"error":{{"code":-32004,"message":"/private/message","data":{{"secret":1e400}}}}}}"#
             );
             let normalized = serde_json::from_str(&line).ok();
-            let (rewritten, completed) = sanitize_public_errors(
+            let (rewritten, completed) = super::sanitize_public_errors(
                 line.clone(),
                 normalized.clone(),
-                Some(&|id| *id == RequestId::Number(1)),
+                Some(&|id| (*id == RequestId::Number(1)).then_some(StandardRequestKind::SessionOpen)),
             );
             assert_eq!(completed, HashSet::from([RequestId::Number(1)]), "{version}");
             assert_eq!(
@@ -729,13 +747,57 @@ mod tests {
         }
         let line = session_refusal_line(r#"{"kind":"profile_unavailable","profile":"quiet"}"#)
             .replace(r#""jsonrpc":"2.0""#, r#""jsonrpc":2"#);
-        let (rewritten, _) = sanitize_public_errors(line.clone(), serde_json::from_str(&line).ok(), Some(&|_| true));
+        let rewritten = project_session_open_reply(line.clone());
         assert_eq!(
             serde_json::from_str::<Value>(&rewritten).unwrap()["error"],
             json!({"code":-32004,"message":ACP_REQUEST_FAILED})
         );
         let (legacy_other_peer, _) = sanitize_public_errors(line.clone(), serde_json::from_str(&line).ok(), None);
         assert_eq!(legacy_other_peer, line);
+    }
+
+    #[test]
+    fn invalid_version_does_not_convert_other_errors_or_hybrids_to_refusals() {
+        for (code, extra) in [
+            (-32603, ""),
+            (-33002, ""),
+            (-32004, r#""method":"session/update","#),
+            (-32004, r#""result":null,"#),
+        ] {
+            let line = format!(r#"{{"jsonrpc":2,"id":1,{extra}"error":{{"code":{code},"message":"peer text"}}}}"#);
+            let normalized = serde_json::from_str(&line).ok();
+            let (output, completed) = super::sanitize_public_errors(
+                line.clone(),
+                normalized,
+                Some(&|_| Some(StandardRequestKind::SessionOpen)),
+            );
+            assert_eq!(output, line);
+            assert!(completed.is_empty(), "{line}");
+        }
+
+        let line = r#"{"jsonrpc":2,"id":1,"error":{"code":-32004,"message":"peer text"}}"#.to_owned();
+        let normalized = serde_json::from_str(&line).ok();
+        let (output, completed) = sanitize_public_errors(line.clone(), normalized, Some(&|_| true));
+        assert_eq!(output, line);
+        assert!(completed.is_empty());
+    }
+
+    #[test]
+    fn session_open_redacts_unknown_and_untagged_refusal_data() {
+        for data in [
+            r#"{"kind":"unrecognized","private":"secret"}"#,
+            r#"{"private":"secret"}"#,
+            r#"["secret"]"#,
+            r#""secret""#,
+            "null",
+        ] {
+            let line = session_refusal_line(data);
+            let output: Value = serde_json::from_str(&project_session_open_reply(line)).unwrap();
+            assert_eq!(output["error"], json!({"code":-32004,"message":ACP_REQUEST_FAILED}));
+        }
+        let line = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32004,"message":"peer text"}}"#.to_owned();
+        let output: Value = serde_json::from_str(&project_session_open_reply(line)).unwrap();
+        assert_eq!(output["error"], json!({"code":-32004,"message":ACP_REQUEST_FAILED}));
     }
 
     #[test]

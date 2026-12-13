@@ -99,7 +99,7 @@ fn project(refusal: Refusal, on_wire: bool) -> Option<Value> {
             ) && recovery.action == "restore-original-and-reopen"
                 && match &recovery.original {
                     OriginalProfile::Ref(profile) => {
-                        valid_original_profile_name(&profile.name)
+                        valid_profile_name(&profile.name)
                             && matches!(profile.scope.as_str(), "bundled" | "user" | "project")
                             && valid_revision(&profile.revision)
                     }
@@ -127,19 +127,7 @@ fn project(refusal: Refusal, on_wire: bool) -> Option<Value> {
     valid.then(|| serde_json::to_value(refusal).ok()).flatten()
 }
 
-// Native profile names are identifiers: aelix-ai@83714045,
-// packages/aelix-coding-agent/src/aelix_coding_agent/agents/profile.py: _validate_name.
 fn valid_profile_name(name: &str) -> bool {
-    (1..=64).contains(&name.len())
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-        && !name.starts_with('-')
-        && !name.ends_with('-')
-        && !name.contains("--")
-}
-
-fn valid_original_profile_name(name: &str) -> bool {
     // aelix-acp@31928497/src/aelix_acp/runtime/profile_refs.py: valid_name.
     // The delimiter check rules out the path, URL and colon-key branches of
     // ACP's redactor. Match the remaining credential markers using Python's

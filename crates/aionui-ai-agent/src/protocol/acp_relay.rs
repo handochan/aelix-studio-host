@@ -107,7 +107,7 @@ pub(crate) struct RelayConnection {
     host_bytes: AtomicBool,
     session: Mutex<RelaySession>,
     wire: Mutex<HashMap<RequestId, WireRequest>>,
-    standard_pending: Mutex<HashSet<RequestId>>,
+    standard_pending: Mutex<HashMap<RequestId, StandardRequestKind>>,
     input_history: Arc<AcpInputHistory>,
 }
 
@@ -223,8 +223,23 @@ impl AcpInputHistory {
 
 pub(super) enum IncomingFrame {
     Sdk(String),
-    StandardReply(RequestId, String),
+    StandardReply(RequestId, StandardRequestKind, String),
     Reverse(ReverseRequest),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StandardRequestKind {
+    SessionOpen,
+    Other,
+}
+
+impl StandardRequestKind {
+    fn for_method(method: &str) -> Self {
+        match method {
+            "session/new" | "session/load" | "session/fork" => Self::SessionOpen,
+            _ => Self::Other,
+        }
+    }
 }
 
 pub(super) struct ReverseRequest {
@@ -314,7 +329,7 @@ impl RelayConnection {
                 byte_grants: None,
             }),
             wire: Mutex::new(HashMap::new()),
-            standard_pending: Mutex::new(HashSet::new()),
+            standard_pending: Mutex::new(HashMap::new()),
             input_history: Arc::default(),
         }
     }
@@ -531,7 +546,10 @@ impl RelayConnection {
                 admission,
             }));
         }
-        self.standard_pending.lock().unwrap().insert(id.clone());
+        self.standard_pending
+            .lock()
+            .unwrap()
+            .insert(id.clone(), StandardRequestKind::for_method(&method));
         Ok(OutgoingFrame::Standard(StandardFrame {
             line,
             prompt_id: (method == "session/prompt").then(|| id.clone()),
@@ -541,14 +559,18 @@ impl RelayConnection {
     pub(super) fn observe_legacy_request(&self, line: &str) {
         if self.is_aelix_peer()
             && let Ok(header) = serde_json::from_str::<FrameHeader>(line)
-            && let (Some(id), Some(_)) = (header.id, header.method)
+            && let Some(method) = header.method_name()
+            && let Some(id) = header.id
         {
-            self.standard_pending.lock().unwrap().insert(id);
+            self.standard_pending
+                .lock()
+                .unwrap()
+                .insert(id, StandardRequestKind::for_method(&method));
         }
     }
 
-    pub(super) fn legacy_request_pending(&self, id: &RequestId) -> bool {
-        self.standard_pending.lock().unwrap().contains(id)
+    pub(super) fn pending_standard_request(&self, id: &RequestId) -> Option<StandardRequestKind> {
+        self.standard_pending.lock().unwrap().get(id).copied()
     }
 
     pub(super) fn complete_legacy_requests(&self, ids: HashSet<RequestId>) {
@@ -629,14 +651,6 @@ impl RelayConnection {
             }
             return Some(IncomingFrame::Sdk("{}".into()));
         };
-        if header.method.is_some()
-            && self.is_aelix_peer()
-            && let Some(id) = header.id.as_ref()
-            && self.legacy_request_pending(id)
-            && super::acp_error_wire::malformed_version_reply(&line).is_some_and(|(reply_id, _)| reply_id == *id)
-        {
-            return self.finish_standard_reply(id, line);
-        }
         let method = header.method_name();
         if let Some(name) = method.as_deref()
             && name.starts_with("_aelix/host/")
@@ -702,22 +716,19 @@ impl RelayConnection {
         }
         // When strict header parsing leaves no ID, only a public Aelix
         // reply can use the fallback, and its ID must be a standard request.
-        if let Some((id, _)) = super::acp_error_wire::malformed_version_reply(line) {
-            return Some(id);
-        }
+        let is_session_open =
+            |id: &RequestId| self.pending_standard_request(id) == Some(StandardRequestKind::SessionOpen);
         match serde_json::from_str::<Value>(line) {
             Ok(reply) if reply.get("method").is_none() && reply.get("result").is_none() => {
-                super::acp_error_wire::normalized_public_reply(&reply, Some(line)).map(|(id, _)| id)
+                super::acp_error_wire::normalized_public_reply(&reply, Some(line), &is_session_open).map(|(id, _)| id)
             }
-            Err(_) => super::acp_error_wire::undecodable_public_reply(line).map(|(id, _)| id),
+            Err(_) => super::acp_error_wire::undecodable_public_reply(line, &is_session_open).map(|(id, _)| id),
             Ok(_) => None,
         }
     }
 
     fn finish_standard_reply(&self, id: &RequestId, line: String) -> Option<IncomingFrame> {
-        if !self.standard_pending.lock().unwrap().remove(id) {
-            return None;
-        }
+        let kind = self.standard_pending.lock().unwrap().remove(id)?;
         let mut session = self.session.lock().unwrap();
         if let Some(prompt) = session.prompt.as_mut()
             && &prompt.request_id == id
@@ -725,13 +736,13 @@ impl RelayConnection {
             // Keep written for updates that already entered the ordered SDK queue.
             prompt.receiving_on_wire = false;
         }
-        Some(IncomingFrame::StandardReply(id.clone(), line))
+        Some(IncomingFrame::StandardReply(id.clone(), kind, line))
     }
 
     #[cfg(test)]
     pub(crate) fn incoming(&self, line: String) -> Option<String> {
         match self.classify_incoming(line)? {
-            IncomingFrame::Sdk(line) | IncomingFrame::StandardReply(_, line) => Some(line),
+            IncomingFrame::Sdk(line) | IncomingFrame::StandardReply(_, _, line) => Some(line),
             IncomingFrame::Reverse(_) => None,
         }
     }

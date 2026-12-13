@@ -921,8 +921,8 @@ async fn run_sdk_background(
                     Ok(line) if transcript.observe(&line) => return None,
                     Ok(line) if wire.candidate => match wire.classify_incoming(line)? {
                         acp_relay::IncomingFrame::Sdk(line) => Ok(line),
-                        acp_relay::IncomingFrame::StandardReply(id, line) => {
-                            standard_reply = Some(id);
+                        acp_relay::IncomingFrame::StandardReply(id, kind, line) => {
+                            standard_reply = Some((id, kind));
                             Ok(line)
                         }
                         acp_relay::IncomingFrame::Reverse(request) => {
@@ -948,8 +948,14 @@ async fn run_sdk_background(
                             None
                         } else {
                             let pending = |id: &agent_client_protocol::schema::v1::RequestId| {
-                                standard_reply.as_ref() == Some(id)
-                                    || (!wire.candidate && wire.legacy_request_pending(id))
+                                if wire.candidate {
+                                    standard_reply
+                                        .as_ref()
+                                        .filter(|(reply_id, _)| reply_id == id)
+                                        .map(|(_, kind)| *kind)
+                                } else {
+                                    wire.pending_standard_request(id)
+                                }
                             };
                             let (line, completed) = super::acp_error_wire::sanitize_public_errors(
                                 line,
@@ -1762,7 +1768,7 @@ mod tests {
                     let (line, completed) = super::super::acp_error_wire::sanitize_public_errors(
                         refusal.to_string(),
                         Some(refusal),
-                        Some(&|_| true),
+                        Some(&|_| Some(acp_relay::StandardRequestKind::SessionOpen)),
                     );
                     assert_eq!(completed.len(), 1);
                     send.send(Ok(line)).await.unwrap();

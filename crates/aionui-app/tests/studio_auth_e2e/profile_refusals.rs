@@ -39,6 +39,7 @@ async fn protected_session_load_refusals_reach_studio() {
         }),
         reselection,
         json!({"kind":"profile_unavailable","profile":"quiet"}),
+        json!({"kind":"profile_unavailable","profile":"Quiet"}),
         json!({"kind":"restrictions_unenforceable","methods":["agents/use","tools/set_active"]}),
         json!({"kind":"runtime_control_required","required":1}),
         json!({"kind":"managed_extension_conflict"}),
@@ -60,6 +61,10 @@ async fn protected_session_load_refusals_reach_studio() {
     ));
     cases.push((
         r#"{"kind":"runtime_control_required","required":1e400}"#.into(),
+        Value::Null,
+    ));
+    cases.push((
+        r#"{"kind":"profile_unavailable","profile":"sk-proj-abcdefgh"}"#.into(),
         Value::Null,
     ));
     for (wire, public) in cases {
@@ -118,7 +123,7 @@ async fn legacy_session_load_refusal_reaches_http_details() {
 }
 
 #[tokio::test]
-async fn legacy_unrelated_refusal_keeps_its_history_and_live_tip_shape() {
+async fn legacy_unknown_load_refusal_redacts_the_reply_and_keeps_the_generic_tip() {
     let directory = tempfile::tempdir().unwrap();
     let dir = directory.path();
     let host = start_relay_host(dir, fixture(dir).await).await;
@@ -133,17 +138,100 @@ async fn legacy_unrelated_refusal_keeps_its_history_and_live_tip_shape() {
     read(response, StatusCode::OK).await;
     host.tasks.kill_and_wait(&id, None).await;
 
-    let data = json!({"kind":"managed_extension_change_failed","extensionId":"example:tool",
-        "reason":"load_failed","recovered":true});
-    let message = "Could not apply the managed extension override";
     let frame = json!({"jsonrpc":"2.0","id":"fixture-rpc-id",
-        "error":{"code":-32004,"message":message,"data":data}});
+        "error":{"code":-32004,"message":"private-h1-standard-message",
+            "data":{"kind":"unknown","path":"private-h1-standard-path"}}});
     std::fs::write(dir.join("relay-calls.load-refusal"), frame.to_string()).unwrap();
-    let mut error = refusal_body(data);
-    error["detail"] = json!(message);
+    let error = refusal_body(Value::Null);
     let tip = json!({"type":"error","content":error["message"],"source":"send_failed",
-        "code":error["code"],"details":message,"error":error});
+        "code":error["code"],"details":error["detail"],"error":error});
     byte_grants::assert_studio_error_frame(&host, &id, "tips", tip.clone(), tip).await;
+}
+
+#[tokio::test]
+async fn unrelated_slash_action_refusals_keep_existing_prompt_details() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    std::fs::write(dir.join("relay-calls.host-bytes-enabled"), "").unwrap();
+    let host = start_relay_host(dir, fixture(dir).await).await;
+    for (agent, wire, public, detail) in [
+        (
+            "custom-aelix",
+            json!({"kind":"client_action_required","action":"new_session"}),
+            json!({"kind":"client_action_required","action":"new_session"}),
+            "/new_session requires Aelix Studio's client-action integration",
+        ),
+        (
+            "builtin-aelix",
+            json!({"kind":"extension_owned_by_launch","source":"/operator/private-extension.py"}),
+            json!({"kind":"extension_owned_by_launch","source":"launch-managed extension"}),
+            "ACP request failed",
+        ),
+    ] {
+        let frame = json!({"jsonrpc":"2.0","id":"fixture-rpc-id",
+            "error":{"code":-32004,"message":"/new_session requires Aelix Studio's client-action integration","data":wire}});
+        std::fs::write(dir.join("relay-calls.provider-raw-prompt-reply"), frame.to_string()).unwrap();
+        let id = create(&host, dir, agent).await;
+        let mut expected = refusal_body(public);
+        expected["detail"] = json!(detail);
+        let tip = json!({"type":"error","content":expected["message"],"error":expected});
+        byte_grants::assert_studio_error(&host, &id, expected, tip).await;
+        host.tasks.kill_and_wait(&id, None).await;
+    }
+}
+
+#[tokio::test]
+async fn invalid_version_load_refusal_settles_without_peer_text_in_sdk_tracing() {
+    for (agent, initialize) in [("builtin-aelix", "relay"), ("custom-aelix", "standard")] {
+        let trace = byte_grants::ByteTrace::default();
+        let capture = trace.clone();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(move || capture.clone())
+                .finish(),
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        std::fs::write(dir.join("relay-calls.host-bytes-enabled"), "").unwrap();
+        let host = start_relay_host(dir, fixture(dir).await).await;
+        let id = create(&host, dir, agent).await;
+        let ensure = || {
+            host.client
+                .post(format!("{}/api/conversations/{id}/runtime/ensure", host.url))
+                .header(PRIVATE_HEADER, FIXTURE_TOKEN)
+        };
+        read(ensure().send().await.unwrap(), StatusCode::OK).await;
+        assert_eq!(
+            std::fs::read_to_string(dir.join("relay-calls.initialize")).unwrap(),
+            initialize
+        );
+        host.tasks.kill_and_wait(&id, None).await;
+
+        // The stdio child sends this as its only reply and keeps reading stdin.
+        std::fs::write(
+            dir.join("relay-calls.load-refusal"),
+            r#"{"jsonrpc":2,"id":"fixture-rpc-id","error":{"code":-32004,"message":"/private/bad-version-message","data":{"kind":"profile_unavailable","profile":"/private/bad-version-profile"}}}"#,
+        )
+        .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(10), async {
+            read(ensure().send().await.unwrap(), StatusCode::BAD_GATEWAY).await
+        })
+        .await
+        .expect("the malformed refusal should settle without another reply");
+        assert_eq!(response["details"], refusal_body(Value::Null));
+
+        let log = String::from_utf8(trace.0.lock().unwrap().clone()).unwrap();
+        let mut sdk_lines = log.lines().filter(|line| line.contains("Received JSON-RPC message"));
+        if initialize == "relay" {
+            // The protected connection disables the SDK's frame diagnostics.
+            assert!(sdk_lines.next().is_none());
+        } else {
+            assert!(sdk_lines.any(|line| line.contains("ACP request failed") && line.contains("-32004")));
+        }
+        assert!(!log.contains("/private/bad-version-"));
+    }
 }
 
 #[tokio::test]

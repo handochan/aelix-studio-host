@@ -65,39 +65,35 @@ The seven reselection reasons are `declined`, `cancelled`, `unanswered`,
 `changed-again`, `invalid-record`, `guard-unavailable` and `outcome-unknown`.
 The original is required and is nullable for `invalid-record`. ProfileRef has
 exactly `name`, `scope` (`bundled|user|project`) and `revision` (`sha256:`
-followed by 64 lowercase hexadecimal characters). The original ref uses D16
-name validation, including a limit of 256 Unicode scalars, trimmed whitespace,
-and rejection of reserved names, path delimiters, non-displayable characters
-and credential markers. `profile_unavailable.profile` uses pinned native
-profile discovery's grammar, 1–64 ASCII characters matching
-`[a-z0-9]+(-[a-z0-9]+)*`. The host requires
+followed by 64 lowercase hexadecimal characters). Both the original ref name
+and `profile_unavailable.profile` use D16 name validation, including a limit of
+256 Unicode scalars, trimmed whitespace, and rejection of reserved names,
+path delimiters, non-displayable characters and credential markers. The host requires
 one to three distinct restriction methods. Standard new/load only reaches
 `unexpectedly_loaded` for this managed extension refusal.
 The host omits `extensionId` and all peer messages.
 [Reselection error construction](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/runtime/profile_reselection.py#L94-L117) ·
 [Restore reasons](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/runtime/studio_resources.py#L673-L706) ·
 [D16 profile name validation](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/runtime/profile_refs.py#L141-L150) ·
-[Native profile identifier rules](https://github.com/handochan/aelix-ai/blob/83714045/packages/aelix-coding-agent/src/aelix_coding_agent/agents/profile.py#L569-L589) ·
+[Unavailable profile construction](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/session.py#L495-L504) ·
 [Managed extension checks](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/runtime/managed_extensions.py#L205-L214)
 
-An initialized Aelix peer's correlated refusal is projected from the raw stdio
-reply before SDK tracing. Invalid data, duplicate members and extra fields in
-the startup kind objects omit `data` while retaining the error code. The same
-startup projection reaches legacy and protected connections. Well-formed
-unrelated legacy refusal kinds retain their existing RPC payload and live
-`tips` frame. A generic open refusal with omitted `data` also uses a live
-`tips` frame. The existing
+The host correlates startup refusals with a pending session-open request to an
+initialized Aelix peer and projects the raw reply before SDK tracing. Invalid
+data, unknown kinds, duplicate members and extra fields omit `data` while
+retaining the error code. The same startup projection reaches legacy and
+protected connections. A generic open refusal uses a live `tips` frame.
+Unrelated operations retain their existing error handling. The existing
 `model_selection_required` diagnostic applies to model input, while
 `extension_owned_by_launch`, `studio_extension_management_required` and
 `client_action_required` apply to extension management or slash actions.
 [Prompt model precondition](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/wire/errors.py#L67-L80) ·
 [Extension management refusals](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/runtime/extensions.py#L53-L86)
 
-A version-invalid Aelix refusal with an error member and a pending standard
-request ID completes that request with a host-authored `-32004` and omits
-`data`. This discards the peer bytes before tracing and settles the request
-even when the peer sends no replacement reply. A recognized provider failure
-keeps its existing generic `-33002` classification.
+A version-invalid Aelix reply with an unambiguous `-32004` error object and a
+pending session-open request ID completes the request with a host-authored
+`-32004` and omits `data`. This discards the peer bytes before tracing and
+settles the request even when the peer sends no replacement reply.
 
 For the six structured startup kinds, use the following envelope at
 `message.stream` `data.data`, history `tips` `content.error`, and HTTP 502

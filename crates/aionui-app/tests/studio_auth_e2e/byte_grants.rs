@@ -1,7 +1,7 @@
 use super::*;
 
 #[derive(Clone, Default)]
-struct ByteTrace(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+pub(super) struct ByteTrace(pub(super) std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
 impl Write for ByteTrace {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -522,18 +522,11 @@ async fn byte_grant_rpc_refusals_preserve_safe_studio_recovery_context() {
     let host = start_relay_host(dir, fixture(dir).await).await;
     let sensitive = r#"private-h1-"/operator/private-extension.py""#;
 
-    for (mut input, expected) in [
-        (
-            json!({"kind":"restrictions_unenforceable","methods":[
-                "agents/use", sensitive, "tools/set_active", "permissions/set", "permissions/set"
-            ]}),
-            Value::Null,
-        ),
-        (json!({"kind":"profile_unavailable","profile":sensitive}), Value::Null),
-        (
-            json!({"kind":"extension_owned_by_launch","source":sensitive}),
-            json!({"kind":"extension_owned_by_launch","source":"launch-managed extension"}),
-        ),
+    for mut input in [
+        json!({"kind":"restrictions_unenforceable","methods":[
+            "agents/use", sensitive, "tools/set_active", "permissions/set", "permissions/set"
+        ]}),
+        json!({"kind":"profile_unavailable","profile":sensitive}),
     ] {
         input["privateExtra"] = json!(sensitive);
         std::fs::write(dir.join("relay-calls.recovery-fixture"), input.to_string()).unwrap();
@@ -550,11 +543,7 @@ async fn byte_grant_rpc_refusals_preserve_safe_studio_recovery_context() {
         .await;
         assert_eq!(rejection["code"], "USER_AGENT_OPERATION_REFUSED");
         assert_eq!(rejection["details"]["protocol_code"], -32004);
-        if expected.is_null() {
-            assert!(rejection["details"].get("data").is_none());
-        } else {
-            assert_eq!(rejection["details"]["data"], expected);
-        }
+        assert!(rejection["details"].get("data").is_none());
         assert!(!rejection.to_string().contains("private-h1-"));
         assert!(!rejection.to_string().contains("private-extension.py"));
         host.tasks.kill_and_wait(&id, None).await;
