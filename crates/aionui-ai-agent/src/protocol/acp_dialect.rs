@@ -58,30 +58,6 @@ pub(crate) fn absorbed_kind(value: &Value) -> Option<AcpDialectSignalKind> {
     (has_compact_meta || has_compact_message_id).then_some(AcpDialectSignalKind::TokenPressure)
 }
 
-/// Extract non-sensitive correlation context from an absorbed dialect line for
-/// `info`-level logging. Returns `(session_id, session_update_marker)`; never
-/// touches content/summary/prompt payloads.
-pub(crate) fn absorbed_log_context(line: &str) -> (Option<String>, Option<String>) {
-    let Ok(value) = serde_json::from_str::<Value>(line) else {
-        return (None, None);
-    };
-    let session_id = value
-        .pointer("/params/sessionId")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let update = value.pointer("/params/update");
-    // Prefer the explicit compactType marker; otherwise the sessionUpdate kind.
-    let marker = update
-        .and_then(|u| {
-            u.get("_meta")
-                .and_then(|meta| meta.get(COMPACT_TYPE_META_KEY))
-                .and_then(Value::as_str)
-        })
-        .or_else(|| update.and_then(|u| u.get("sessionUpdate").and_then(Value::as_str)))
-        .map(str::to_owned);
-    (session_id, marker)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,16 +117,5 @@ mod tests {
     fn malformed_json_is_forwarded() {
         assert_eq!(absorb_kind("not json at all"), None);
         assert_eq!(absorb_kind("{\"method\":"), None);
-    }
-
-    #[test]
-    fn absorbed_log_context_extracts_session_and_marker_without_content() {
-        let (sid, marker) = absorbed_log_context(COMPACT_LINE);
-        assert_eq!(sid.as_deref(), Some("20bffd06-7f7a-4548-af8e-eea0ea3504ae"));
-        assert_eq!(marker.as_deref(), Some("emergency-auto"));
-
-        let (sid, marker) = absorbed_log_context(SESSION_END_LINE);
-        assert_eq!(sid.as_deref(), Some("19c4b027-88cd-41d7-a8fb-29dea4208737"));
-        assert_eq!(marker.as_deref(), Some("session_end"));
     }
 }

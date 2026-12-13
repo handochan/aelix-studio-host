@@ -123,13 +123,24 @@ impl Host {
     }
 
     async fn start_with_signing_key(root: &Path, descriptor: &str, protected: bool, signing_key: &str) -> Self {
+        let binary = std::env::var_os("HOST67_REVIEW_BASELINE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_aelix-studio-host").into());
+        Self::start_binary(root, descriptor, protected, signing_key, &binary, "debug").await
+    }
+
+    async fn start_binary(
+        root: &Path,
+        descriptor: &str,
+        protected: bool,
+        signing_key: &str,
+        binary: &Path,
+        log_filter: &str,
+    ) -> Self {
         let home = root.join("home");
         std::fs::create_dir_all(&home).unwrap();
         let log = root.join("host-capture.log");
         let log_file = std::fs::File::create(&log).unwrap();
-        let binary = std::env::var_os("HOST67_REVIEW_BASELINE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| env!("CARGO_BIN_EXE_aelix-studio-host").into());
         let mut command = Command::new(binary);
         command
             .args([
@@ -138,12 +149,15 @@ impl Host {
                 "--port",
                 "0",
                 "--log-level",
-                "debug",
+                log_filter,
                 "--data-dir",
             ])
             .arg(root)
+            .arg("--log-dir")
+            .arg(root.join("logs"))
             .env("HOME", &home)
             .env("USERPROFILE", &home)
+            .env("CFFIXED_USER_HOME", &home)
             .env(if cfg!(windows) { "jwt_secret" } else { "JWT_SECRET" }, signing_key)
             .env("AIONUI_ENCRYPTION_SECRET", "host78-fixture-encryption-root")
             .env("AIONCORE_BOOTSTRAP_SECRET", "host78-fixture-bootstrap-secret")
@@ -249,6 +263,157 @@ impl Host {
     async fn stop(mut self) {
         self.child.kill().await.unwrap();
     }
+}
+
+const LEGACY_TRACE_PEER: &str = r#"
+import json, pathlib, sys
+
+mode = sys.argv[1]
+marker = 'ACP_STANDALONE_PEER_PRIVACY_CANARY'
+witness = pathlib.Path(__file__).with_name('legacy-trace-' + mode + '.written')
+
+def write(frame):
+    sys.stdout.buffer.write(frame + b'\n')
+    sys.stdout.buffer.flush()
+
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get('method')
+    request_id = request.get('id')
+    if method == 'initialize':
+        # Let registration's disposable probe succeed. Fail the subsequent
+        # conversation runtime handshake so it exercises the real transport.
+        if mode == 'invalid-utf8' and witness.exists():
+            witness.write_text('invalid-utf8-live')
+            write(('{"probe":"' + marker).encode() + bytes([255]) + b'"}')
+            break
+        reply = {'jsonrpc': '2.0', 'id': request_id, 'result': {
+            'protocolVersion': 1, 'agentInfo': {'name': 'aelix-acp', 'version': 'fixture'},
+            '_meta': {'probe': marker},
+        }}
+        write(json.dumps(reply).encode())
+    elif method == 'session/new':
+        if mode == 'malformed':
+            write(json.dumps({'jsonrpc': '2.0', 'id': request_id, 'result': None,
+                              'error': {'code': -33002, 'message': marker}})[:-1].encode())
+        elif mode == 'duplicate':
+            write(('{"jsonrpc":"2.0","method":"fixture/status","params":'
+                   '{"probe":"' + marker + '","probe":"second"}}').encode())
+        elif mode == 'large-number':
+            write(('{"jsonrpc":"2.0","method":"fixture/status","params":'
+                   '{"probe":"' + marker + '","value":1e400}}').encode())
+        witness.write_text(mode)
+        write(json.dumps({'jsonrpc': '2.0', 'id': request_id,
+                          'result': {'sessionId': 'fixture-session'}}).encode())
+"#;
+
+#[tokio::test]
+async fn standalone_legacy_acp_diagnostics_exclude_peer_frames() {
+    let root = tempfile::tempdir().unwrap();
+    let binary = Path::new(env!("CARGO_BIN_EXE_aelix-studio-host"));
+    let host = Host::start_binary(
+        root.path(),
+        "",
+        true,
+        JWT_SECRET,
+        binary,
+        "trace,agent_client_protocol::jsonrpc=trace",
+    )
+    .await;
+    let peer = root.path().join("legacy-trace-peer.py");
+    let marker = "ACP_STANDALONE_PEER_PRIVACY_CANARY";
+    std::fs::write(&peer, LEGACY_TRACE_PEER).unwrap();
+
+    for mode in ["valid", "malformed", "duplicate", "large-number", "invalid-utf8"] {
+        let name = format!("Legacy diagnostic fixture {mode}");
+        host.ok(
+            Method::POST,
+            "/api/agents/custom",
+            json!({"name": name, "command": python(), "args": ["-I", "-B", peer, mode], "env": []}),
+        )
+        .await;
+        let assistants = host.ok(Method::GET, "/api/assistants", Value::Null).await;
+        let assistant = assistants
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|assistant| assistant["name"] == name)
+            .unwrap();
+        let conversation = host
+            .ok(
+                Method::POST,
+                "/api/conversations",
+                json!({
+                    "name": name,
+                    "assistant": {"id": assistant["id"]},
+                    "extra": {"workspace": root.path(), "custom_workspace": true}
+                }),
+            )
+            .await;
+        let route = format!("/api/conversations/{}", conversation["id"].as_str().unwrap());
+        let (status, body) = host
+            .call(
+                Method::POST,
+                &format!("{route}/runtime/ensure?view_id=legacy-trace"),
+                Value::Null,
+                None,
+            )
+            .await;
+        let witness = root.path().join(format!("legacy-trace-{mode}.written"));
+        if mode == "invalid-utf8" {
+            assert_eq!(std::fs::read_to_string(&witness).unwrap(), "invalid-utf8-live");
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+            assert_eq!(body["code"], "BAD_GATEWAY", "{body}");
+            assert_eq!(body["error"], "Upstream service unavailable.", "{body}");
+        } else {
+            assert_eq!(std::fs::read_to_string(&witness).unwrap(), mode);
+            assert_eq!(status, StatusCode::OK, "{mode}: {body}");
+            host.ok(
+                Method::POST,
+                &format!("{route}/runtime/release"),
+                json!({"view_id": "legacy-trace"}),
+            )
+            .await;
+        }
+    }
+    let console = std::fs::read_to_string(&host.log).unwrap();
+    assert!(console.contains("feedback.runtime.acp_initialize_success"));
+    let file_logs = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let logs = read_host_log_files(&root.path().join("logs"));
+            if logs.contains("Agent process exited before ACP handshake completed")
+                || logs.contains("Failed to establish ACP protocol connection")
+            {
+                break logs;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("startup failure must reach the Host log file");
+    assert!(file_logs.contains("feedback.runtime.acp_initialize_success"));
+    for log in [&console, &file_logs] {
+        assert!(!log.contains(marker), "the peer frame reached Host diagnostics");
+        assert!(
+            !log.contains("Received JSON-RPC message"),
+            "SDK ingress tracing was enabled"
+        );
+    }
+    host.stop().await;
+}
+
+fn read_host_log_files(root: &Path) -> String {
+    std::fs::read_dir(root)
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                read_host_log_files(&path)
+            } else {
+                std::fs::read_to_string(&path).unwrap_or_default()
+            }
+        })
+        .collect()
 }
 
 async fn initialized_catalog(root: &Path) -> sqlx::SqlitePool {

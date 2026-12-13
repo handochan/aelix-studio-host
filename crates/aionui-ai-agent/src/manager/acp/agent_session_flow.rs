@@ -208,9 +208,9 @@ impl AcpAgentManager {
         }
         warn!(
             conversation_id = %self.params.conversation_id,
-            stale_session_id = %stale_sid,
+            stale_session_id_present = !stale_sid.is_empty(),
             recovery_action = "replace_stale_session_binding",
-            error = %err,
+            error_code = ?crate::protocol::send_error::AgentSendError::from_acp_error_ref(err).code(),
             "open_session_resume: session id rejected by CLI; rebuilding via session/new"
         );
         {

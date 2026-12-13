@@ -297,7 +297,7 @@ async fn spawn_and_connect_acp_once(
                 conversation_id = %params.conversation_id,
                 exit_code = ?exit_code,
                 signal = ?signal,
-                stderr = %stderr,
+                stderr_present = !stderr.is_empty(),
                 "Agent process exited before ACP handshake completed"
             );
             let _ = unregister_agent_process(&params.data_dir, process.pid());
@@ -305,7 +305,7 @@ async fn spawn_and_connect_acp_once(
         }
         res = &mut connect_fut => match res {
             Ok(protocol) => protocol,
-            Err(e) => {
+            Err(_) => {
                 // The handshake future can WIN the race against `wait_for_exit`
                 // even when the child is what died: a crashing agent closes the
                 // pipe first, so connect fails with `incoming_transport_closed`
@@ -314,14 +314,11 @@ async fn spawn_and_connect_acp_once(
                 // — is lost, leaving the user a bare "upstream error"
                 // (AIONUI-DESKTOP-9D). Peek here too.
                 //
-                // stderr is for OUR logs only — never folded into the error that
-                // reaches the client ("stderr intentionally NOT included — may
-                // carry secrets", `protocol::error`).
+                // Keep stderr for classification and report only its presence.
                 let stderr = process.peek_stderr_tail(STARTUP_STDERR_PEEK_LINES).await;
                 error!(
                     conversation_id = %params.conversation_id,
-                    error = %ErrorChain(&e),
-                    stderr = %stderr,
+                    stderr_present = !stderr.is_empty(),
                     "Failed to establish ACP protocol connection"
                 );
                 process.force_kill_tree();
@@ -1056,7 +1053,7 @@ impl AcpAgentManager {
                             requested = %resolved_value,
                             set_path = set_path_label,
                             method,
-                            error = %err,
+                            error_code = ?AgentSendError::from_acp_error_ref(&err).code(),
                             "acp_config_option_command_failed"
                         );
                         AgentError::from(err)
@@ -1106,7 +1103,7 @@ impl AcpAgentManager {
                             requested = %resolved_value,
                             set_path = set_path_label,
                             method,
-                            error = %err,
+                            error_code = ?AgentSendError::from_acp_error_ref(&err).code(),
                             "acp_config_option_command_failed"
                         );
                         AgentError::from(err)
@@ -1141,7 +1138,7 @@ impl AcpAgentManager {
                             requested = %resolved_value,
                             set_path = set_path_label,
                             method,
-                            error = %err,
+                            error_code = ?AgentSendError::from_acp_error_ref(&err).code(),
                             "acp_config_option_command_failed"
                         );
                         AgentError::from(err)
@@ -1538,7 +1535,7 @@ impl AcpAgentManager {
         let result = self.ensure_session_opened().await.map(|_sid| ());
         match &result {
             Ok(()) => info!("ACP session warmed up"),
-            Err(e) => warn!(error = %ErrorChain(e), "ACP session warmup failed"),
+            Err(e) => warn!(error_code = ?AgentSendError::from_agent_error_ref(e).code(), "ACP session warmup failed"),
         }
         result
     }
@@ -1684,11 +1681,11 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
                 //      of the AgentError is the best we can do.
                 let close_reason = self.build_close_reason_from_error(&agent_err).await;
 
-                // Operator log: full error chain + the (raw, pre-redaction)
-                // stderr peek so on-call can correlate. The redacted summary
-                // is what reaches the UI.
-                let summary = close_reason.user_facing_message();
-                error!(error = %ErrorChain(&agent_err), close_reason_summary = %summary, "ACP send_message failed");
+                error!(
+                    error_code = ?send_error.code(),
+                    protocol_code = ?send_error.stream_error().protocol_code,
+                    "ACP send_message failed"
+                );
 
                 {
                     let mut session = self.session.write().await;
