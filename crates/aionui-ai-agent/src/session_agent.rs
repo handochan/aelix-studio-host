@@ -1336,9 +1336,7 @@ impl IAgentTask for SessionAgentTask {
     }
 
     async fn send_message(&self, data: SendMessageData) -> Result<(), AgentSendError> {
-        self.send_with_dispatch(data, &crate::types::TurnDispatch::default())
-            .await
-            .map(|_| ())
+        self.submit_message(data, None).await.map(|_| ())
     }
 
     async fn send_with_dispatch(
@@ -1346,81 +1344,13 @@ impl IAgentTask for SessionAgentTask {
         data: SendMessageData,
         gate: &crate::types::TurnDispatch,
     ) -> Result<bool, AgentSendError> {
-        if gate.is_stopped() {
-            return Ok(false);
-        }
-
-        self.runtime.touch();
-        let content = self.build_prompt_blocks(&data).await?;
-        // DEV (`--dump-prompts`): borrow the final blocks BEFORE they move into
-        // Command::Send. No-op / best-effort — never affects the dispatch.
-        self.dump_session_cli_final_input(&content, Some(data.msg_id.as_str()));
-
-        let cmd = Command::Send {
-            content,
-            metadata: CommandMeta {
-                command_id: self.next_command_id(),
-                cwd: None,
-                extra_args: Vec::new(),
-                client_msg_id: Some(data.msg_id),
-            },
-        };
-        let Some(send) = gate.handoff(|| {
-            // Publish Start before submitting the command, preserving stream order.
-            let _ = self.runtime.tx.send(AgentStreamEvent::Start(StartEventData {
-                session_id: self.runtime.session_id(),
-            }));
-            self.runtime.set_status(ConversationStatus::Running);
-            self.backend.dispatch(cmd)
-        }) else {
-            return Ok(false);
-        };
-        // The backend owns the command. Stop can use its existing Cancel path
-        // while pipe space or the receipt is pending.
-        let receipt = send.await;
-        match receipt {
-            Ok(_receipt) => Ok(true),
-            // Dead resume anchor surfaced at DISPATCH time (codex rejected the
-            // thread/resume → bound-thread poison, ELECTRON-3Q0): the stored anchor
-            // can never resume again — clear it NOW so the auto-replay (and any
-            // later send) rebuilds Fresh. The stream-side self-heal
-            // (`is_dead_resume_anchor`) cannot cover this path: a dispatch error
-            // never becomes a `TurnResult` on the event pump.
-            Err(BackendError::SessionNotFound(detail)) => {
-                if let Some(repo) = self.session_repo.as_ref() {
-                    match repo
-                        .clear_session_id_for_user(&self.user_id, &self.conversation_id)
-                        .await
-                    {
-                        Ok(_) => tracing::info!(
-                            conversation_id = %self.conversation_id,
-                            "send: cleared dead resume anchor (backend session not found) — next attempt opens Fresh"
-                        ),
-                        Err(err) => tracing::warn!(
-                            conversation_id = %self.conversation_id,
-                            error = %err,
-                            "send: clear_session_id failed"
-                        ),
-                    }
-                }
-                // The "Session not found" prefix classifies as
-                // `UserAgentSessionNotFound` (retryable) so `TurnRecoveryPolicy`
-                // auto-replays once — with the anchor cleared above, the replay
-                // opens Fresh and recovers transparently.
-                Err(AgentSendError::from_agent_error(AgentError::not_found(format!(
-                    "Session not found: {detail}"
-                ))))
-            }
-            Err(e) => Err(AgentSendError::from_agent_error(AgentError::bad_gateway(e.to_string()))),
-        }
+        self.submit_message(data, Some(gate)).await
     }
 
     async fn cancel(&self) -> Result<(), AgentError> {
         self.runtime.touch();
         self.backend
-            .dispatch(Command::Cancel {
-                target: aionui_session::CancelTarget::Turn,
-            })
+            .cancel_claimed_turn()
             .await
             .map(|_| ())
             .map_err(|e| AgentError::internal(e.to_string()))
@@ -1467,6 +1397,84 @@ impl IAgentTask for SessionAgentTask {
 }
 
 impl SessionAgentTask {
+    async fn submit_message(
+        &self,
+        data: SendMessageData,
+        gate: Option<&crate::types::TurnDispatch>,
+    ) -> Result<bool, AgentSendError> {
+        if gate.is_some_and(crate::types::TurnDispatch::is_stopped) {
+            return Ok(false);
+        }
+
+        self.runtime.touch();
+        let content = self.build_prompt_blocks(&data).await?;
+        // DEV (`--dump-prompts`): borrow the final blocks BEFORE they move into
+        // Command::Send. No-op / best-effort — never affects the dispatch.
+        self.dump_session_cli_final_input(&content, Some(data.msg_id.as_str()));
+
+        let cmd = Command::Send {
+            content,
+            metadata: CommandMeta {
+                command_id: self.next_command_id(),
+                cwd: None,
+                extra_args: Vec::new(),
+                client_msg_id: Some(data.msg_id),
+            },
+        };
+        let publish_start = || {
+            let _ = self.runtime.tx.send(AgentStreamEvent::Start(StartEventData {
+                session_id: self.runtime.session_id(),
+            }));
+            self.runtime.set_status(ConversationStatus::Running);
+        };
+        let receipt = match gate {
+            Some(gate) => {
+                self.backend
+                    .dispatch_with_admission(cmd, &|| gate.handoff(publish_start).is_some())
+                    .await
+            }
+            None => {
+                publish_start();
+                self.backend.dispatch(cmd).await
+            }
+        };
+        match receipt {
+            Ok(receipt) => Ok(receipt.accepted),
+            // Dead resume anchor surfaced at DISPATCH time (codex rejected the
+            // thread/resume → bound-thread poison, ELECTRON-3Q0): the stored anchor
+            // can never resume again — clear it NOW so the auto-replay (and any
+            // later send) rebuilds Fresh. The stream-side self-heal
+            // (`is_dead_resume_anchor`) cannot cover this path: a dispatch error
+            // never becomes a `TurnResult` on the event pump.
+            Err(BackendError::SessionNotFound(detail)) => {
+                if let Some(repo) = self.session_repo.as_ref() {
+                    match repo
+                        .clear_session_id_for_user(&self.user_id, &self.conversation_id)
+                        .await
+                    {
+                        Ok(_) => tracing::info!(
+                            conversation_id = %self.conversation_id,
+                            "send: cleared dead resume anchor (backend session not found) — next attempt opens Fresh"
+                        ),
+                        Err(err) => tracing::warn!(
+                            conversation_id = %self.conversation_id,
+                            error = %err,
+                            "send: clear_session_id failed"
+                        ),
+                    }
+                }
+                // The "Session not found" prefix classifies as
+                // `UserAgentSessionNotFound` (retryable) so `TurnRecoveryPolicy`
+                // auto-replays once — with the anchor cleared above, the replay
+                // opens Fresh and recovers transparently.
+                Err(AgentSendError::from_agent_error(AgentError::not_found(format!(
+                    "Session not found: {detail}"
+                ))))
+            }
+            Err(e) => Err(AgentSendError::from_agent_error(AgentError::bad_gateway(e.to_string()))),
+        }
+    }
+
     /// Awaitable force-kill (aligns with `AcpAgentManager::kill_and_wait`): the
     /// awaitable teardown entry the `UserCancel` watchdog uses. For a
     /// `UserCancelTimeout` kill it emits the clean `Finish` synchronously FIRST
@@ -6930,6 +6938,16 @@ mod pump_tests {
         #[async_trait::async_trait]
         impl SessionBackend for HeldReceipt {
             async fn dispatch(&self, cmd: Command) -> Result<CommandReceipt, BackendError> {
+                self.dispatch_with_admission(cmd, &|| true).await
+            }
+            async fn dispatch_with_admission(
+                &self,
+                cmd: Command,
+                admit: &(dyn Fn() -> bool + Sync),
+            ) -> Result<CommandReceipt, BackendError> {
+                if !admit() {
+                    return Ok(CommandReceipt::suppressed(1));
+                }
                 assert!(matches!(cmd, Command::Send { .. }));
                 self.sends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.entered.notify_one();

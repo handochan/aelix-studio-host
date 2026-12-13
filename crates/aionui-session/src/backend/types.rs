@@ -219,6 +219,16 @@ pub struct CommandReceipt {
     pub turn_gen: u64,
 }
 
+impl CommandReceipt {
+    pub fn suppressed(turn_gen: u64) -> Self {
+        Self {
+            accepted: false,
+            admission: Admission::NoTurn,
+            turn_gen,
+        }
+    }
+}
+
 /// HOW a command was admitted (§C1 / §9.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Admission {

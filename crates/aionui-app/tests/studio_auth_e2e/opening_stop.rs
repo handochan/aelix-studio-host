@@ -322,24 +322,54 @@ async fn aborted_restart_waiter_keeps_exclusive_reap_before_retry() {
     assert!(restart.await.unwrap_err().is_cancelled());
     assert!(!host.conversations.runtime_state().is_restarting(&id));
 
-    let mut ensure = tokio::spawn({
-        let r = host
-            .client
-            .post(format!("{root}/runtime/ensure"))
-            .header(PRIVATE_HEADER, FIXTURE_TOKEN);
-        async move { r.send().await.unwrap() }
-    });
-    // With the original implementation the replacement attempts flock while
-    // the old peer is held here and exits; that ensure can never succeed.
-    tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_secs(1)))
-        .await
-        .unwrap();
+    // Eviction synchronously removes the old slot. Drop its independent wait
+    // handle too: the successor must find the reap through the manager alone.
+    let mut removed = host.tasks.kill_and_wait(&id, Some(AgentKillReason::RuntimeRestart));
+    assert!(
+        futures_util::poll!(&mut removed).is_pending(),
+        "expected the actual provisional slot and its pending reap"
+    );
+    drop(removed);
+    let mut absent = host.tasks.kill_and_wait(&id, Some(AgentKillReason::RuntimeRestart));
+    assert!(
+        futures_util::poll!(&mut absent).is_ready(),
+        "provisional slot survived eviction"
+    );
+
+    // Observe the production admission wait in this successor's task only.
+    // Its peer must still own the kernel lock when the new slot reaches it.
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::prelude::*;
+    struct ReapWait(Arc<Notify>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ReapWait {
+        fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+            if event.metadata().name() == "waiting_for_previous_acp_exit" {
+                self.0.notify_one();
+            }
+        }
+    }
+    let waiting = Arc::new(Notify::new());
+    let subscriber = tracing_subscriber::registry().with(ReapWait(waiting.clone()));
+    let mut ensure = Box::pin(
+        host.conversations
+            .ensure_runtime("system_default_user", &id, &host.tasks)
+            .with_subscriber(subscriber),
+    );
+    tokio::select! {
+        result = &mut ensure => panic!("successor passed admission while the old peer held the lock: {result:?}"),
+        _ = waiting.notified() => {}
+    }
+    let lease = std::fs::File::open(dir.path().join("exclusive-load")).unwrap();
+    assert!(
+        matches!(lease.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+        "old peer lost the exclusive load lock"
+    );
     std::fs::write(dir.path().join("release-reap"), []).unwrap();
     resume_clock.send(()).unwrap();
     clock_guard.await.unwrap().unwrap();
     tokio::time::resume();
     let card = tokio::select! {
-        result = &mut ensure => panic!("successor finished before obtaining its independent card: {:?}", result.unwrap().status()),
+        result = &mut ensure => panic!("successor finished before obtaining its independent card: {:?}", result),
         card = pending(&host, &root, "profile-reselection") => card,
     };
     read(
@@ -353,5 +383,5 @@ async fn aborted_restart_waiter_keeps_exclusive_reap_before_retry() {
         StatusCode::OK,
     )
     .await;
-    read(ensure.await.unwrap(), StatusCode::OK).await;
+    ensure.await.unwrap();
 }

@@ -39,6 +39,12 @@ struct ConversationRuntimeState {
     shutting_down: bool,
 }
 
+impl ConversationRuntimeState {
+    fn is_cancelling(&self, id: &str) -> bool {
+        self.pending_stops.contains_key(id) || self.cancelling_conversations.contains(id)
+    }
+}
+
 struct TurnStop {
     turn_id: String,
     gate: Arc<TurnDispatch>,
@@ -570,7 +576,7 @@ impl ConversationRuntimeStateService {
     pub fn is_cancelling(&self, conversation_id: &str) -> bool {
         self.state
             .lock()
-            .map(|state| state.cancelling_conversations.contains(conversation_id))
+            .map(|state| state.is_cancelling(conversation_id))
             .unwrap_or(false)
     }
 
@@ -786,7 +792,7 @@ impl ConversationRuntimeStateService {
                     RuntimeLifecycleState::ShuttingDown
                 } else if state.deleting_conversations.contains(conversation_id) {
                     RuntimeLifecycleState::Deleting
-                } else if state.cancelling_conversations.contains(conversation_id) {
+                } else if state.is_cancelling(conversation_id) {
                     RuntimeLifecycleState::Cancelling
                 } else {
                     RuntimeLifecycleState::Active
@@ -816,7 +822,7 @@ impl ConversationRuntimeStateService {
             .map(|state| {
                 (
                     state.active_turns.get(conversation_id).cloned(),
-                    state.cancelling_conversations.contains(conversation_id),
+                    state.is_cancelling(conversation_id),
                     state.restarting_conversations.contains(conversation_id),
                 )
             })

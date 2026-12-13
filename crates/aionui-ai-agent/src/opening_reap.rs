@@ -36,6 +36,7 @@ impl OpeningReaps {
     pub(crate) async fn wait_previous(&self, id: &str) -> Result<(), AgentError> {
         let previous = self.0.lock().unwrap().get(id).cloned();
         if let Some(reap) = previous {
+            tracing::debug!(name: "waiting_for_previous_acp_exit", conversation_id = id, "Waiting for the previous provisional ACP load");
             reap.wait().await?;
         }
         Ok(())

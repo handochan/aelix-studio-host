@@ -31,7 +31,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
 use tokio::sync::Mutex;
 use tokio::task::{AbortHandle, JoinHandle};
@@ -75,6 +75,7 @@ impl Slot {
 /// timer-driven close can never race a dispatch-driven wake (no TOCTOU).
 pub struct SuspendController {
     slot: Mutex<Slot>,
+    preparing_sends: AtomicUsize,
     /// Last dispatch time (ms). Read by the idle check, written on every wake/note.
     last_activity: AtomicI64,
     /// None = never suspend (production default). Some(ttl) = close after `ttl` ms idle.
@@ -85,16 +86,31 @@ pub struct SuspendController {
     current_abort: std::sync::Mutex<Option<AbortHandle>>,
 }
 
+/// Protect preflight from the idle timer without advertising a cancellable turn.
+pub(crate) struct PreparingSend<'a>(&'a AtomicUsize);
+
+impl Drop for PreparingSend<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl SuspendController {
     /// Start Active with an already-spawned process pair.
     pub fn active(handle: ProcHandle, idle_ttl_ms: Option<i64>, now_ms: i64) -> Self {
         let abort = handle.reader.abort_handle();
         Self {
             slot: Mutex::new(Slot::Active(handle)),
+            preparing_sends: AtomicUsize::new(0),
             last_activity: AtomicI64::new(now_ms),
             idle_ttl_ms,
             current_abort: std::sync::Mutex::new(Some(abort)),
         }
+    }
+
+    pub(crate) fn prepare_send(&self) -> PreparingSend<'_> {
+        self.preparing_sends.fetch_add(1, Ordering::SeqCst);
+        PreparingSend(&self.preparing_sends)
     }
 
     /// The configured idle TTL (None = never suspend). Test/diagnostic.
@@ -147,14 +163,14 @@ impl SuspendController {
     /// Taking the SAME lock as `ensure_awake` is what makes close and wake
     /// mutually exclusive: a dispatch that just refreshed `last_activity` fails the
     /// idle check and nothing is closed.
-    pub async fn suspend_if_idle(&self, now_ms: i64, turn_active: bool) -> bool {
+    pub async fn suspend_if_idle(&self, now_ms: i64, turn_active: impl FnOnce() -> bool) -> bool {
         let Some(ttl) = self.idle_ttl_ms else {
             return false;
         };
-        if turn_active {
-            return false; // never suspend a live turn (the reader is producing output)
-        }
         let mut slot = self.slot.lock().await;
+        if self.preparing_sends.load(Ordering::SeqCst) > 0 || turn_active() {
+            return false;
+        }
         if slot.is_active() && now_ms - self.last_activity.load(Ordering::SeqCst) >= ttl {
             if let Slot::Active(handle) = std::mem::replace(&mut *slot, Slot::Dormant) {
                 handle.reader.abort(); // release the io clone the reader holds
@@ -227,7 +243,7 @@ pub fn spawn_idle_timer<N, T, S>(
 ) -> Option<JoinHandle<()>>
 where
     N: Fn() -> i64 + Send + 'static,
-    T: Fn() -> bool + Send + 'static,
+    T: Fn() -> bool + Send + Sync + 'static,
     // 009 R6: fired ONCE each time an idle-reap actually suspends. The backend
     // passes a closure that emits `SessionEvent::BackendSuspended` on its event_tx
     // so the orchestrator can clear the workflow_roster (cleanup path 3). Kept as a
@@ -243,7 +259,7 @@ where
             let Some(ctrl) = weak.upgrade() else {
                 break; // backend dropped → stop the timer
             };
-            if ctrl.suspend_if_idle(now(), turn_active()).await {
+            if ctrl.suspend_if_idle(now(), &turn_active).await {
                 on_suspend();
             }
         }
@@ -274,7 +290,7 @@ mod tests {
         let ctrl = SuspendController::active(h, None, 0);
         assert!(ctrl.is_active().await);
         // Even long past any ttl, suspend is a no-op when idle_ttl is None.
-        assert!(!ctrl.suspend_if_idle(1_000_000, false).await);
+        assert!(!ctrl.suspend_if_idle(1_000_000, || false).await);
         assert!(
             ctrl.is_active().await,
             "None ttl → stays Active forever (production parity)"
@@ -287,11 +303,11 @@ mod tests {
         let ctrl = SuspendController::active(h, Some(100), 0);
 
         // Not idle yet (50 < 100) → no suspend.
-        assert!(!ctrl.suspend_if_idle(50, false).await);
+        assert!(!ctrl.suspend_if_idle(50, || false).await);
         assert!(ctrl.is_active().await);
 
         // Idle past ttl → suspends + aborts the reader.
-        assert!(ctrl.suspend_if_idle(150, false).await);
+        assert!(ctrl.suspend_if_idle(150, || false).await);
         assert!(!ctrl.is_active().await);
         for _ in 0..40 {
             if abort0.is_finished() {
@@ -330,7 +346,7 @@ mod tests {
             .await
             .unwrap();
         // last_activity=100; idle check at 150 sees only 50ms → must NOT close.
-        assert!(!ctrl.suspend_if_idle(150, false).await);
+        assert!(!ctrl.suspend_if_idle(150, || false).await);
         assert!(ctrl.is_active().await);
     }
 
@@ -343,10 +359,13 @@ mod tests {
         let (h, _a) = fake_handle();
         let ctrl = SuspendController::active(h, Some(100), 0);
         // Way past the ttl, but a turn is in flight → must stay Active.
-        assert!(!ctrl.suspend_if_idle(10_000, true).await, "never suspend a live turn");
+        assert!(
+            !ctrl.suspend_if_idle(10_000, || true).await,
+            "never suspend a live turn"
+        );
         assert!(ctrl.is_active().await, "live turn kept the process resident");
         // Once the turn ends (turn_active=false) the same idle check suspends.
-        assert!(ctrl.suspend_if_idle(10_000, false).await);
+        assert!(ctrl.suspend_if_idle(10_000, || false).await);
         assert!(!ctrl.is_active().await);
     }
 
@@ -354,7 +373,7 @@ mod tests {
     async fn wake_failure_leaves_dormant() {
         let (h, _a) = fake_handle();
         let ctrl = SuspendController::active(h, Some(100), 0);
-        assert!(ctrl.suspend_if_idle(200, false).await);
+        assert!(ctrl.suspend_if_idle(200, || false).await);
         let r = ctrl
             .ensure_awake(300, || async { Err(BackendError::Transport("boom".into())) })
             .await;

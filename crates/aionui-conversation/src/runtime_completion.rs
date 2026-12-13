@@ -86,7 +86,7 @@ impl RuntimeCompletionPublisher {
             "session_id": conversation_id,
             "turn_id": turn_id,
             "status": "finished",
-            "canSendMessage": true,
+            "canSendMessage": runtime.as_ref().is_none_or(|summary| summary.can_send_message),
             "runtime": runtime,
         });
         self.broadcaster

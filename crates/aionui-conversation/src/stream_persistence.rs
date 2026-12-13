@@ -145,7 +145,7 @@ impl StreamPersistenceAdapter {
             "session_id": self.conversation_id,
             "turn_id": turn_id,
             "status": "finished",
-            "canSendMessage": true,
+            "canSendMessage": runtime.as_ref().is_none_or(|summary| summary.can_send_message),
             "runtime": runtime,
         });
         broadcaster.broadcast(WebSocketMessage::new("turn.completed", payload));

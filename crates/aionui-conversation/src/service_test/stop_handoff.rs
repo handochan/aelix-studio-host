@@ -212,10 +212,17 @@ async fn stop_handoff_pins_successor_and_preserves_acknowledged_watchdog() {
     assert!(
         matches!(state.try_claim_turn("conv","new"),Err(ConversationError::Busy{reason}) if reason.contains("already running a Stop handoff"))
     );
+    let summary = state.summary_from_parts("conv", Some(ConversationStatus::Finished), true, 0, false);
+    assert_eq!(
+        summary.state,
+        aionui_api_types::ConversationRuntimeStateKind::Cancelling
+    );
+    assert!(!summary.can_send_message);
     let mut wait = std::pin::pin!(state.wait_until_unclaimed("conv"));
     assert!(futures_util::poll!(&mut wait).is_pending());
     drop(outstanding);
     wait.await;
+    assert!(state.summary_from_parts("conv", None, false, 0, false).can_send_message);
     let _next = state.try_claim_turn("conv", "new").unwrap();
     assert!(!state.turn_dispatch("conv", "new").is_stopped());
 }

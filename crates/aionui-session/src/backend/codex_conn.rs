@@ -1368,9 +1368,70 @@ impl CodexSessionBackend {
         }
     }
 
+    async fn cancel_target(&self, target: CancelTarget, require_target: bool) -> Result<CommandReceipt, BackendError> {
+        if let CancelTarget::Tool(_) = target {
+            return Err(BackendError::CommandNotSupported { command: "cancel_tool" });
+        }
+        // REAL codex: `turn/interrupt{threadId, turnId}` (hard cancel).
+        // `turnId` is REQUIRED (non-Option on the wire). bound_thread first
+        // (establishes the handshake completed + lets the reader bind the
+        // active turn from turn/started).
+        let tid = self.bound_thread().await?;
+        // cancel-before-fold race (token-burn half): a cancel can arrive in the
+        // window between dispatch(Send) (which set turn_in_flight + wrote
+        // turn/start) and the reader binding `active_turn_id` from the async
+        // turn/started notification. If we no-op'd here, codex would keep
+        // running the turn (burning tokens) even though the user cancelled. So
+        // when a turn IS in flight but the id is not bound yet, briefly poll for
+        // the reader to bind it, then interrupt. A genuinely idle session
+        // (no turn_in_flight) still no-ops without writing a frame codex would
+        // reject. The orchestrator's lowered Cancel already folded the FSM to
+        // Idle (§004 S14); this only stops the backend's wasted work.
+        let mut active = self.active_turn_id.lock().await.clone();
+        if active.is_none() && self.turn_in_flight.load(Ordering::SeqCst) {
+            for _ in 0..50 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                active = self.active_turn_id.lock().await.clone();
+                if active.is_some() || !self.turn_in_flight.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+        }
+        let Some(turn_id) = active else {
+            if require_target && self.turn_in_flight.load(Ordering::SeqCst) {
+                return Err(BackendError::Transport(
+                    "Codex cancellation target is still unconfirmed".into(),
+                ));
+            }
+            return Ok(CommandReceipt {
+                accepted: true,
+                admission: Admission::NoTurn,
+                turn_gen: self.turn_gen.load(Ordering::SeqCst),
+            });
+        };
+        let id = self.next_rpc_id();
+        let frame = json!({
+            "jsonrpc": "2.0", "id": id, "method": "turn/interrupt",
+            "params": { "threadId": tid, "turnId": turn_id }
+        });
+        self.write_frame(frame).await?;
+        Ok(CommandReceipt {
+            accepted: true,
+            admission: Admission::NoTurn,
+            turn_gen: self.turn_gen.load(Ordering::SeqCst),
+        })
+    }
+
     /// Write one JSON-RPC frame (request or response) to stdin as a single line.
     async fn write_frame(&self, frame: Value) -> Result<(), BackendError> {
         let mut guard = self.stdin.lock().await;
+        Self::write_locked_frame(&mut guard, frame).await
+    }
+
+    async fn write_locked_frame(
+        guard: &mut Option<aionui_process::BoxedStdin>,
+        frame: Value,
+    ) -> Result<(), BackendError> {
         let stdin = guard
             .as_mut()
             .ok_or_else(|| BackendError::Transport("codex stdin unavailable".into()))?;
@@ -3903,9 +3964,22 @@ impl SessionBackend for CodexSessionBackend {
         self.suspend.terminate().await;
     }
 
+    async fn cancel_claimed_turn(&self) -> Result<CommandReceipt, BackendError> {
+        self.cancel_target(CancelTarget::Turn, true).await
+    }
+
     async fn dispatch(&self, command: Command) -> Result<CommandReceipt, BackendError> {
+        self.dispatch_with_admission(command, &|| true).await
+    }
+
+    async fn dispatch_with_admission(
+        &self,
+        command: Command,
+        admit: &(dyn Fn() -> bool + Sync),
+    ) -> Result<CommandReceipt, BackendError> {
         match command {
             Command::Send { content, metadata } => {
+                let _preparing = self.suspend.prepare_send();
                 // §C6 Layer-2: reject any block kind codex does not advertise
                 // (prompt_blocks: text + image) BEFORE wire-write — never silently
                 // drop it ("adapter authoritatively rejects → CommandNotSupported, never a silent drop"). An
@@ -3917,20 +3991,26 @@ impl SessionBackend for CodexSessionBackend {
                         command: crate::capability::block_kind_name(bad),
                     });
                 }
-                // While the first-turn title latch is armed, record the first
-                // prompt's text as the generation description (bounded inside;
-                // prompt content is never logged).
-                if self.reader_state.title_gen.is_armed() {
-                    let text = content
-                        .iter()
-                        .filter_map(|b| match b {
-                            ContentBlock::Text(t) => Some(t.as_str()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    self.reader_state.title_gen.record_first_prompt(&text);
-                }
+                let admit_send = || {
+                    if !admit() {
+                        return false;
+                    }
+                    // While the first-turn title latch is armed, record the first
+                    // prompt's text as the generation description (bounded inside;
+                    // prompt content is never logged).
+                    if self.reader_state.title_gen.is_armed() {
+                        let text = content
+                            .iter()
+                            .filter_map(|b| match b {
+                                ContentBlock::Text(t) => Some(t.as_str()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        self.reader_state.title_gen.record_first_prompt(&text);
+                    }
+                    true
+                };
                 // Bridge-parity slash routing (ELECTRON-3PX): the 6 advertised
                 // commands (builtin_slash_commands) translate to native ops the way
                 // the codex-acp bridge did in-process (v0.14.0 thread.rs:3252
@@ -3947,6 +4027,13 @@ impl SessionBackend for CodexSessionBackend {
                     self.suspend
                         .ensure_awake(aionui_common::now_ms(), || self.wake_handle())
                         .await?;
+                    let mut writer = self.stdin.lock().await;
+                    // Logout has no turn id. Keep Cancel from acknowledging an
+                    // empty target until this admitted no-turn frame is written.
+                    let _target = self.active_turn_id.lock().await;
+                    if !admit_send() {
+                        return Ok(CommandReceipt::suppressed(self.turn_gen.load(Ordering::SeqCst)));
+                    }
                     let id = self.next_rpc_id();
                     // NoTurn: an error response surfaces as a Notice (there is no
                     // turn to terminate); a result drains the pending queue.
@@ -3962,7 +4049,7 @@ impl SessionBackend for CodexSessionBackend {
                     let frame = json!({
                         "jsonrpc": "2.0", "id": id, "method": "account/logout", "params": Value::Null
                     });
-                    self.write_frame(frame).await?;
+                    Self::write_locked_frame(&mut writer, frame).await?;
                     emit(
                         &self.event_tx,
                         &self.session_id,
@@ -3990,6 +4077,9 @@ impl SessionBackend for CodexSessionBackend {
                 // (Slash commands during a live turn fold in as plain text — same
                 // merge semantics as any other flight-period input.)
                 if self.active_turn_id.lock().await.is_some() {
+                    if !admit_send() {
+                        return Ok(CommandReceipt::suppressed(self.turn_gen.load(Ordering::SeqCst)));
+                    }
                     return Ok(CommandReceipt {
                         accepted: true,
                         admission: Admission::NoTurn,
@@ -4003,22 +4093,18 @@ impl SessionBackend for CodexSessionBackend {
                 self.suspend
                     .ensure_awake(aionui_common::now_ms(), || self.wake_handle())
                     .await?;
-                // F-4: mark the turn in flight so the idle timer won't suspend the
-                // app-server mid-turn (the reader clears it at the terminal).
-                self.turn_in_flight.store(true, Ordering::SeqCst);
-                // REAL codex 0.137.0 turn-driver: `turn/start{threadId, input}`
-                // (verified against the aion-probe transcripts). Needs the bound
-                // threadId (waits briefly for the async thread/started; fails FAST
-                // when the resume was rejected — see `resume_poison`).
-                let tid = match self.bound_thread().await {
-                    Ok(tid) => tid,
-                    Err(e) => {
-                        // The turn never reached the wire — undo the in-flight mark
-                        // so a failed dispatch doesn't pin the idle timer awake.
-                        self.turn_in_flight.store(false, Ordering::SeqCst);
-                        return Err(e);
+                let tid = self.bound_thread().await?;
+                let mut writer = self.stdin.lock().await;
+                {
+                    // Publish the in-flight target while holding the lock Cancel
+                    // uses to inspect it. Cancel can resolve a bound target (or
+                    // report an unconfirmed one) independently of the frame write.
+                    let _target = self.active_turn_id.lock().await;
+                    if !admit_send() {
+                        return Ok(CommandReceipt::suppressed(self.turn_gen.load(Ordering::SeqCst)));
                     }
-                };
+                    self.turn_in_flight.store(true, Ordering::SeqCst);
+                }
                 let id = self.next_rpc_id();
                 // GAP-A: register the correlation so the reader can emit
                 // PromptAccepted when codex's synchronous turn/start RESPONSE lands
@@ -4061,7 +4147,7 @@ impl SessionBackend for CodexSessionBackend {
                     "method": method,
                     "params": params
                 });
-                self.write_frame(frame).await?;
+                Self::write_locked_frame(&mut writer, frame).await?;
                 let cur_gen = self.turn_gen.fetch_add(1, Ordering::SeqCst) + 1;
                 Ok(CommandReceipt {
                     accepted: true,
@@ -4069,54 +4155,7 @@ impl SessionBackend for CodexSessionBackend {
                     turn_gen: cur_gen,
                 })
             }
-            Command::Cancel { target } => {
-                if let CancelTarget::Tool(_) = target {
-                    return Err(BackendError::CommandNotSupported { command: "cancel_tool" });
-                }
-                // REAL codex: `turn/interrupt{threadId, turnId}` (hard cancel).
-                // `turnId` is REQUIRED (non-Option on the wire). bound_thread first
-                // (establishes the handshake completed + lets the reader bind the
-                // active turn from turn/started).
-                let tid = self.bound_thread().await?;
-                // cancel-before-fold race (token-burn half): a cancel can arrive in the
-                // window between dispatch(Send) (which set turn_in_flight + wrote
-                // turn/start) and the reader binding `active_turn_id` from the async
-                // turn/started notification. If we no-op'd here, codex would keep
-                // running the turn (burning tokens) even though the user cancelled. So
-                // when a turn IS in flight but the id is not bound yet, briefly poll for
-                // the reader to bind it, then interrupt. A genuinely idle session
-                // (no turn_in_flight) still no-ops without writing a frame codex would
-                // reject. The orchestrator's lowered Cancel already folded the FSM to
-                // Idle (§004 S14); this only stops the backend's wasted work.
-                let mut active = self.active_turn_id.lock().await.clone();
-                if active.is_none() && self.turn_in_flight.load(Ordering::SeqCst) {
-                    for _ in 0..50 {
-                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                        active = self.active_turn_id.lock().await.clone();
-                        if active.is_some() || !self.turn_in_flight.load(Ordering::SeqCst) {
-                            break;
-                        }
-                    }
-                }
-                let Some(turn_id) = active else {
-                    return Ok(CommandReceipt {
-                        accepted: true,
-                        admission: Admission::NoTurn,
-                        turn_gen: self.turn_gen.load(Ordering::SeqCst),
-                    });
-                };
-                let id = self.next_rpc_id();
-                let frame = json!({
-                    "jsonrpc": "2.0", "id": id, "method": "turn/interrupt",
-                    "params": { "threadId": tid, "turnId": turn_id }
-                });
-                self.write_frame(frame).await?;
-                Ok(CommandReceipt {
-                    accepted: true,
-                    admission: Admission::NoTurn,
-                    turn_gen: self.turn_gen.load(Ordering::SeqCst),
-                })
-            }
+            Command::Cancel { target } => self.cancel_target(target, false).await,
             Command::Steer { content, client_msg_id } => {
                 // REAL codex: `turn/steer{threadId, expectedTurnId, input,
                 // clientUserMessageId}` — a SOFT injection (queued to the active
@@ -7102,6 +7141,81 @@ mod tests {
         assert_eq!(rollback_to_turn(&serde_json::json!({"thread":{"id":"x"}})), 0);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn cancel_reports_an_unconfirmed_admitted_codex_target() {
+        let io = fake_with_binding("thread", None).with_gated_tail(vec![]);
+        let backend = CodexSessionBackend::build_with_io("conv", Box::new(io)).await;
+        backend
+            .dispatch(Command::Send {
+                content: vec![ContentBlock::Text("first".into())],
+                metadata: Default::default(),
+            })
+            .await
+            .unwrap();
+        let result = backend.cancel_claimed_turn().await;
+        assert!(
+            matches!(result, Err(BackendError::Transport(ref detail)) if detail == "Codex cancellation target is still unconfirmed"),
+            "Cancel acknowledged an unresolved target: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_cannot_pass_an_admitted_codex_no_turn_write() {
+        let io = fake_with_binding("thread", None).with_gated_tail(vec![]);
+        let backend = CodexSessionBackend::build_with_io("conv", Box::new(io)).await;
+        backend.bound_thread().await.unwrap();
+        let receipts = backend.pending_sends.lock().await;
+        let admitted = std::sync::atomic::AtomicBool::new(false);
+        let admit = || {
+            admitted.store(true, Ordering::SeqCst);
+            true
+        };
+        let mut send = std::pin::pin!(backend.dispatch_with_admission(
+            Command::Send {
+                content: vec![ContentBlock::Text("/logout".into())],
+                metadata: Default::default()
+            },
+            &admit
+        ));
+        assert!(futures_util::poll!(&mut send).is_pending());
+        assert!(admitted.load(Ordering::SeqCst));
+        let mut cancel = std::pin::pin!(backend.dispatch(Command::Cancel {
+            target: CancelTarget::Turn
+        }));
+        assert!(futures_util::poll!(&mut cancel).is_pending());
+        drop(receipts);
+        assert!(send.await.unwrap().accepted);
+        assert!(cancel.await.unwrap().accepted);
+    }
+
+    #[tokio::test]
+    async fn guarded_codex_sends_recheck_admission_after_waiting_for_the_writer() {
+        let io = fake_with_binding("thread", None).with_gated_tail(vec![]);
+        let written = io.captured_stdin();
+        let backend = CodexSessionBackend::build_with_io("conv", Box::new(io)).await;
+        backend.bound_thread().await.unwrap();
+        for text in ["first", "/init", "/compact", "/review", "/logout"] {
+            let writer = backend.stdin.lock().await;
+            let open = std::sync::atomic::AtomicBool::new(true);
+            let admit = || open.load(Ordering::SeqCst);
+            let mut send = std::pin::pin!(backend.dispatch_with_admission(
+                Command::Send {
+                    content: vec![ContentBlock::Text(text.into())],
+                    metadata: Default::default()
+                },
+                &admit
+            ));
+            assert!(futures_util::poll!(&mut send).is_pending());
+            open.store(false, Ordering::SeqCst);
+            drop(writer);
+            assert!(!send.await.unwrap().accepted, "stopped {text} was admitted");
+        }
+        assert!(backend.pending_sends.lock().await.is_empty());
+        assert!(!backend.turn_in_flight.load(Ordering::SeqCst));
+        tokio::task::yield_now().await;
+        assert!(written.lock().await.is_empty());
+    }
+
     #[tokio::test]
     async fn dispatch_cancel_with_no_active_turn_writes_no_frame() {
         // turn/interrupt requires a turnId (non-Option on the wire). With no active
@@ -9552,7 +9666,7 @@ mod tests {
         assert!(
             backend
                 .suspend
-                .suspend_if_idle(aionui_common::now_ms() + 10_000, false)
+                .suspend_if_idle(aionui_common::now_ms() + 10_000, || false)
                 .await
         );
         assert!(!backend.suspend.is_active().await, "now Dormant");
