@@ -512,7 +512,7 @@ fn model_selection_count(data: &serde_json::Value) -> Option<u32> {
 
 /// Project a startup diagnostic from the ACP data object. Verified adapter
 /// example: aelix-acp@7a2ca0e/src/aelix_acp/session.py and src/aelix_acp/wire/errors.py.
-fn safe_startup_diagnostic(data: Option<&serde_json::Value>) -> Option<(&'static str, serde_json::Value)> {
+pub(super) fn safe_startup_diagnostic(data: Option<&serde_json::Value>) -> Option<(&'static str, serde_json::Value)> {
     use serde_json::{Value, json};
 
     let data = data?;
@@ -578,6 +578,22 @@ pub(super) fn safe_application_data(code: i32, data: Option<&serde_json::Value>)
         (-32004, _) => super::acp_session_refusal::from_public_value(data),
         _ => None,
     }
+}
+
+/// Preserve the standard stale-session/resource distinction when redacting
+/// Aelix diagnostics. Downstream classification needs a marker, not a peer
+/// path or the free-form message that carried the session identifier.
+pub(super) fn public_resource_diagnostic(code: i32, data: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+    use serde_json::Value;
+    let data = data.filter(|d| d.is_object())?;
+    if matches!(
+        ErrorCode::from(code),
+        ErrorCode::ResourceNotFound | ErrorCode::InvalidParams | ErrorCode::InternalError | ErrorCode::Other(_)
+    ) && extract_session_not_found(Some(data)).is_some()
+    {
+        return Some(serde_json::json!({"error":"Session not found: saved session"}));
+    }
+    (code == -32002 && data.get("uri").is_some_and(Value::is_string)).then(|| serde_json::json!({"uri":"resource"}))
 }
 
 fn is_session_load_method(context: &str) -> bool {

@@ -83,7 +83,7 @@ initialized Aelix peer and projects the raw reply before SDK tracing. Invalid
 data, unknown kinds, duplicate members and extra fields omit `data` while
 retaining the error code. The same startup projection reaches legacy and
 protected connections. A generic open refusal uses a live `tips` frame.
-Unrelated operations retain their existing error handling. The existing
+Unrelated error codes retain their numeric classification. The existing
 `model_selection_required` diagnostic applies to model input, while
 `extension_owned_by_launch`, `studio_extension_management_required` and
 `client_action_required` apply to extension management or slash actions.
@@ -94,6 +94,24 @@ A version-invalid Aelix reply with an unambiguous `-32004` error object and a
 pending session-open request ID completes the request with a host-authored
 `-32004` and omits `data`. This discards the peer bytes before tracing and
 settles the request even when the peer sends no replacement reply.
+
+For the builtin launch, the Host checks frames before the initialize handshake.
+A generic connection holds a bounded prelude until a correlated initialize
+result identifies the peer. It discards that prelude for Aelix and releases
+it to the existing decoder for other peers. An anonymous initialization
+failure exposes a host-authored error with the original numeric code. The boundary admits a standard reply only for a live
+outgoing request, reconstructs its typed result or public error, and retires
+the ID once. Ambiguous headers, invalid calls, unknown IDs and late replies
+are discarded before transcript handling, dialect logging or SDK tracing.
+Legacy batch members are admitted in order. The protected resource relay
+keeps its own reply-size limit and opaque JSON result contract.
+
+The transport's 32 MiB line limit applies to both Aelix transports.
+Unanswered standard session opens expire after 120 seconds. Configuration
+calls retain their 10-second caller timeout, and a pending prompt has a
+one-hour outer deadline. A timed-out prompt has an unknown outcome. An
+explicit session Stop allows at most 120 seconds to drain the final reply.
+The Host retires request-ID cancellations immediately and drops later replies.
 
 For the six structured startup kinds, use the following envelope at
 `message.stream` `data.data`, history `tips` `content.error`, and HTTP 502
@@ -122,6 +140,11 @@ For the six structured startup kinds, use the following envelope at
   "feedback_recommended": false
 }
 ```
+
+Studio unit G passes `{code: body.protocol_code, data: body.data}` to the load-recovery
+parser after selecting the live error body, history `content.error`, or HTTP
+`details`. The top-level string `code` selects the Host locale entry.
+[Studio load-recovery parser](https://github.com/handochan/aelix-studio/blob/1a03b6b113cdbf5e2e50f12b728ef1c3389270a3/packages/desktop/src/renderer/services/runtime/NativeResources/parse.ts#L577-L597)
 
 Other session-open application diagnostics retain their existing mappings.
 ACP `-33001` carries `kind:"session_locked"`, string `sessionId`,

@@ -127,7 +127,7 @@ fn project(refusal: Refusal, on_wire: bool) -> Option<Value> {
     valid.then(|| serde_json::to_value(refusal).ok()).flatten()
 }
 
-fn valid_profile_name(name: &str) -> bool {
+pub(super) fn valid_profile_name(name: &str) -> bool {
     // aelix-acp@31928497/src/aelix_acp/runtime/profile_refs.py: valid_name.
     // The delimiter check rules out the path, URL and colon-key branches of
     // ACP's redactor. Match the remaining credential markers using Python's
@@ -162,7 +162,7 @@ fn valid_revision(revision: &str) -> bool {
 }
 
 // src/aelix_acp/runtime/managed_extensions.py: IDENTIFIER.
-fn valid_extension_id(id: &str) -> bool {
+pub(super) fn valid_extension_id(id: &str) -> bool {
     id.len() <= 256
         && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
         && id

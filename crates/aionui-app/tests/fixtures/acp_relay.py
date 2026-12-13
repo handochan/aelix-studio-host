@@ -28,6 +28,10 @@ byte_exchange = None
 host_bytes_enabled = counter.with_suffix(".host-bytes-enabled").exists()
 diagnostic_fixture = counter.with_suffix(".diagnostic-fixture").exists()
 attachment_fixture = counter.with_suffix(".attachment-fixture").exists()
+config_timeout_fixture = counter.with_suffix(".config-timeout").exists()
+config_pending = None
+config_options = [{"id": "fixture-choice", "name": "Fixture choice", "type": "select", "currentValue": "one",
+                   "options": [{"value": "one", "name": "One"}, {"value": "two", "name": "Two"}]}]
 resource_methods = {
     "_aelix/session/profiles/use", "_aelix/session/tools/set-active", "_aelix/session/selections/set",
 } if counter.with_suffix(".resource-refusals").exists() else set()
@@ -126,6 +130,14 @@ def send_provider_failure(rpc_id, path):
     if path.with_suffix(".provider-wrapped-reply").exists():
         frame = encode({"$serde_json::private::RawValue": frame})
     print(frame, flush=True)
+    if path.with_suffix(".provider-wrapped-reply").exists():
+        send_provider_followup(rpc_id)
+
+
+def send_provider_followup(rpc_id):
+    send({"id": rpc_id, "error": {"code": -33002, "message": raw_marker,
+          "data": {"kind": "turn_failed_after_dispatch", "retryable": False,
+                   "cause": {"kind": "provider_network", "retryable": False}}}})
 
 
 while True:
@@ -170,6 +182,8 @@ while True:
     elif method in ("session/new", "session/load", "session/fork"):
         refusal = counter.with_suffix(".load-refusal")
         if method == "session/load" and refusal.exists():
+            if counter.with_suffix(".oversized-line").exists():
+                print("private-h1-standard-oversized" + "x" * (32 * 1024 * 1024), flush=True)
             print(refusal.read_text(encoding="utf-8").replace('"fixture-rpc-id"', encode(rpc_id)), flush=True)
             continue
         provider_failure = counter.with_suffix(".provider-setup-failure")
@@ -196,17 +210,31 @@ while True:
             replay["params"]["update"]["content"]["resource"]["text"] = "r" * (16777274 - len(encode(replay)))
             print(encode(replay), flush=True)
         out = {"sessionId": session} if method != "session/load" else {}
+        if config_timeout_fixture:
+            out["configOptions"] = config_options
         if meta:
             out["_meta"] = {"aelix/sessionRelay": meta}
         if diagnostic_fixture:
             out.setdefault("_meta", {})["fixtureDiagnostic"] = [raw_marker, escaped_marker]
         result(rpc_id, out)
+    elif method == "session/set_config_option" and config_timeout_fixture:
+        if not counter.with_suffix(".config-waiting").exists():
+            config_pending = rpc_id
+            counter.with_suffix(".config-waiting").touch()
+        else:
+            config_options[0]["currentValue"] = params["value"]
+            result(rpc_id, {"configOptions": config_options})
+    elif method == "$/cancel_request" and config_timeout_fixture and params["requestId"] == config_pending:
+        send({"id": config_pending, "error": {"code": -32603, "message": "private-h1-standard-late-config"}})
+        counter.with_suffix(".late-config-sent").touch()
     elif method == "session/prompt":
         with counter.with_suffix(".prompt-requests").open("a", encoding="utf-8") as requests:
             requests.write(f"{os.getpid()}\n")
         raw_reply = counter.with_suffix(".provider-raw-prompt-reply")
         if raw_reply.exists():
             print(raw_reply.read_text(encoding="utf-8").replace('"fixture-rpc-id"', encode(rpc_id)), flush=True)
+            if counter.with_suffix(".provider-followup").exists():
+                send_provider_followup(rpc_id)
             continue
         provider_failure = counter.with_suffix(".provider-prompt-failure")
         if provider_failure.exists():
@@ -273,6 +301,10 @@ while True:
                 code = -33102 if method.endswith("/selections/set") else -33100
                 send({"id": rpc_id, "error": {"code": code, "message": escaped_marker,
                                              "data": {"private": raw_marker}}})
+        elif method.endswith("/echo") and counter.with_suffix(".extension-followup").exists():
+            send({"id": rpc_id, "result": {}, "error": {"code": -32603, "message": raw_marker}})
+            result(rpc_id, body["value"])
+            send({"id": rpc_id, "error": {"code": -32603, "message": raw_marker}})
         elif method.endswith(("/echo", "/queued")):
             result(rpc_id, body.get("value"))
         elif method.endswith("/size"):

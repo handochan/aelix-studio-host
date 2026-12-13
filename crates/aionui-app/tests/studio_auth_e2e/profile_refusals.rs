@@ -322,3 +322,6 @@ async fn protected_resource_relay_keeps_result_conflicts_and_code_only_errors() 
     );
     host.tasks.kill_and_wait(&id, None).await;
 }
+
+#[path = "inbound_admission.rs"]
+mod inbound_admission;

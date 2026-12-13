@@ -697,7 +697,11 @@ async fn provider_causes_reach_studio_live_and_history_without_redispatch() {
             r#"{"kind":false,"private":"private-h1-standard-data"}"#,
             r#"{"kind":"unrelated","kind":"turn_failed_after_dispatch","retryable":false,"cause":{"kind":"provider_auth","retryable":1e400}}"#,
         ].map(|wire| (wire.into(), None, false)));
-        cases.push((provider_failure_data(Some("provider_auth")).to_string(), None, true));
+        cases.push((
+            provider_failure_data(Some("provider_auth")).to_string(),
+            Some("provider_network"),
+            true,
+        ));
         for (index, (wire, kind, wrapped)) in cases.into_iter().enumerate() {
             if wrapped {
                 std::fs::write(dir.join("relay-calls.provider-wrapped-reply"), "").unwrap();
@@ -790,12 +794,13 @@ async fn assert_raw_provider_reply_is_redacted(reply: &str) {
             std::fs::write(dir.join("relay-calls.host-bytes-enabled"), "").unwrap();
         }
         std::fs::write(dir.join("relay-calls.provider-raw-prompt-reply"), reply).unwrap();
+        std::fs::write(dir.join("relay-calls.provider-followup"), "").unwrap();
         let host = start_relay_host(dir, fixture(dir).await).await;
         let id = create(&host, dir, backend).await;
         if backend == "builtin-aelix" {
             ensure_and_discover(&host, &format!("{}/api/conversations/{id}", host.url)).await;
         }
-        assert_studio_turn_error(&host, &id, provider_failure_body(None)).await;
+        assert_studio_turn_error(&host, &id, provider_failure_body(Some("provider_network"))).await;
         let requests = std::fs::read_to_string(dir.join("relay-calls.prompt-requests")).unwrap();
         assert_eq!(requests.lines().count(), 1, "{backend}: {requests}");
         host.tasks.kill_and_wait(&id, None).await;
