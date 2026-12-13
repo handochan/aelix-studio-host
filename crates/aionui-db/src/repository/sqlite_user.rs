@@ -250,10 +250,11 @@ impl IUserRepository for SqliteUserRepository {
             // skips rows that would collide with the new owner's existing rows on
             // per-user PK/UNIQUE tables (e.g. `system_settings.user_id`).
             for (table,) in &tables {
-                let result = sqlx::query(&format!(
+                let table = table.replace('"', "\"\"");
+                let result = sqlx::query(sqlx::AssertSqlSafe(format!(
                     "UPDATE OR IGNORE \"{table}\" SET \"{owner_column}\" = ? \
                      WHERE \"{owner_column}\" = 'system_default_user'"
-                ))
+                )))
                 .bind(owner_id)
                 .execute(&mut *tx)
                 .await?;

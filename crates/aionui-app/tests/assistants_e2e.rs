@@ -225,7 +225,7 @@ async fn fixture() -> Fixture {
         "assistant_overrides",
         "assistants",
     ] {
-        sqlx::query(&format!("DELETE FROM {table}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table}")))
             .execute(services.database.pool())
             .await
             .unwrap();

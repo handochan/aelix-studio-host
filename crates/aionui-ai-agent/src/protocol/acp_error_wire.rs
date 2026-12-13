@@ -95,11 +95,7 @@ fn raw_provider_data(error: &RawValue) -> Option<&RawValue> {
 }
 
 fn raw_provider_kind(data: Option<&RawValue>) -> Option<String> {
-    let data = data?.get();
-    if !data.trim_start().starts_with('{') {
-        return None;
-    }
-    Some(serde_json::from_str::<ErrorTag>(data).ok()?.kind)
+    member_kind(data.map(RawValue::get))
 }
 
 fn is_unrelated_provider_kind(kind: Option<&str>) -> bool {
@@ -209,33 +205,35 @@ pub(super) fn normalized_provider_reply_id(reply: &Value, raw: Option<&str>) -> 
 }
 
 fn raw_reply_allows_unrelated_provider_kind(line: &str) -> bool {
-    let error = serde_json::from_str::<BTreeMap<String, &RawValue>>(line)
-        .ok()
-        .and_then(|envelope| envelope.get("error").copied());
-    // The normalized view may synthesize a reply with no direct raw error.
-    // When raw data is available, duplicated data or kind cannot opt out.
-    error.is_none_or(|error| is_unrelated_provider_kind(raw_provider_kind(raw_provider_data(error)).as_deref()))
+    let Some(envelope) = raw_object_members(line) else {
+        return false;
+    };
+    // A normalized reply can come from an envelope with no direct raw error.
+    // For direct errors, only an unambiguous raw tag can opt out of redaction.
+    last_member(&envelope, "error").is_none_or(|raw_error| {
+        let kind = raw_object_members(raw_error).and_then(|error| member_kind(unique_member(&error, "data")));
+        is_unrelated_provider_kind(kind.as_deref())
+    })
 }
 
 pub(super) fn undecodable_provider_reply_id(line: &str) -> Option<RequestId> {
-    // Like the SDK's Value decoder, the maps keep the last occurrence of a
-    // header member. RawValue lets us read those headers even when a number
-    // inside the error data is out of range for Value.
-    let envelope: BTreeMap<String, &RawValue> = serde_json::from_str(line).ok()?;
-    if envelope.contains_key("method") || envelope.contains_key("result") {
-        return None;
-    }
-    let raw_error = envelope.get("error")?;
-    let error: BTreeMap<String, &RawValue> = serde_json::from_str(raw_error.get()).ok()?;
-    let member = |object: &BTreeMap<String, &RawValue>, key| serde_json::from_str::<Value>(object.get(key)?.get()).ok();
-    if member(&envelope, "jsonrpc")? != "2.0"
-        || member(&error, "code")?.as_i64() != Some(-33002)
-        || !member(&error, "message")?.is_string()
-        || is_unrelated_provider_kind(raw_provider_kind(raw_provider_data(raw_error)).as_deref())
+    // The normalized view keeps the last occurrence of header members. Read
+    // those fields even when the error payload cannot decode as a Value.
+    let envelope = raw_object_members(line)?;
+    if last_member(&envelope, "method").is_some()
+        || last_member(&envelope, "result").is_some()
+        || serde_json::from_str::<String>(last_member(&envelope, "jsonrpc")?).ok()? != "2.0"
     {
         return None;
     }
-    let id = RequestId::deserialize(member(&envelope, "id")?).ok()?;
+    let error = raw_object_members(last_member(&envelope, "error")?)?;
+    if serde_json::from_str::<i32>(last_member(&error, "code")?).ok()? != -33002
+        || is_unrelated_provider_kind(member_kind(unique_member(&error, "data")).as_deref())
+    {
+        return None;
+    }
+    serde_json::from_str::<String>(last_member(&error, "message")?).ok()?;
+    let id = serde_json::from_str(last_member(&envelope, "id")?).ok()?;
     (id != RequestId::Null).then_some(id)
 }
 
@@ -304,6 +302,97 @@ fn recover_undecodable_provider_reply(line: &str, correlate: &mut dyn FnMut(&Req
     correlate(&id).then(|| provider_reply(id, false, false, None).to_string())
 }
 
+const JSON_WHITESPACE: [char; 4] = [' ', '\n', '\r', '\t'];
+
+fn split_json_value(input: &str) -> Option<(&str, &str)> {
+    // IgnoredAny checks the syntax without constructing a RawValue.
+    let mut values = serde_json::Deserializer::from_str(input).into_iter::<IgnoredAny>();
+    values.next()?.ok()?;
+    let (raw, tail) = input.split_at(values.byte_offset());
+    Some((raw, tail.trim_start_matches(JSON_WHITESPACE)))
+}
+
+fn raw_object_members(input: &str) -> Option<Vec<(String, &str)>> {
+    let mut input = input
+        .trim_matches(JSON_WHITESPACE)
+        .strip_prefix('{')?
+        .trim_start_matches(JSON_WHITESPACE);
+    let mut members = Vec::new();
+    if input == "}" {
+        return Some(members);
+    }
+    loop {
+        let (key, tail) = split_json_value(input)?;
+        let key = serde_json::from_str(key).ok()?;
+        let (value, tail) = split_json_value(tail.strip_prefix(':')?.trim_start_matches(JSON_WHITESPACE))?;
+        members.push((key, value));
+        match tail.strip_prefix(',') {
+            Some(tail) => input = tail.trim_start_matches(JSON_WHITESPACE),
+            None => return (tail == "}").then_some(members),
+        }
+    }
+}
+
+fn raw_batch_entries(line: &str) -> Option<Vec<&str>> {
+    let mut input = line
+        .trim_matches(JSON_WHITESPACE)
+        .strip_prefix('[')?
+        .trim_start_matches(JSON_WHITESPACE);
+    let mut entries = Vec::new();
+    if input == "]" {
+        return Some(entries);
+    }
+    loop {
+        let (entry, tail) = split_json_value(input)?;
+        entries.push(entry);
+        match tail.strip_prefix(',') {
+            Some(tail) => input = tail.trim_start_matches(JSON_WHITESPACE),
+            None => return (tail == "]").then_some(entries),
+        }
+    }
+}
+
+fn last_member<'raw>(members: &[(String, &'raw str)], key: &str) -> Option<&'raw str> {
+    members.iter().rfind(|(name, _)| name == key).map(|(_, value)| *value)
+}
+
+fn unique_member<'raw>(members: &[(String, &'raw str)], key: &str) -> Option<&'raw str> {
+    let mut values = members.iter().filter(|(name, _)| name == key);
+    let (_, value) = values.next()?;
+    values.next().is_none().then_some(*value)
+}
+
+fn member_kind(data: Option<&str>) -> Option<String> {
+    let data = data?.trim_start();
+    if !data.starts_with('{') {
+        return None;
+    }
+    Some(serde_json::from_str::<ErrorTag>(data).ok()?.kind)
+}
+
+fn recover_model_refusal_from_headers(line: &str) -> Option<String> {
+    let envelope = raw_object_members(line)?;
+    if last_member(&envelope, "method").is_some()
+        || last_member(&envelope, "result").is_some()
+        || serde_json::from_str::<String>(unique_member(&envelope, "jsonrpc")?).ok()? != "2.0"
+    {
+        return None;
+    }
+    let id: RequestId = serde_json::from_str(unique_member(&envelope, "id")?).ok()?;
+    let error = raw_object_members(unique_member(&envelope, "error")?)?;
+    if serde_json::from_str::<i32>(unique_member(&error, "code")?).ok()? != -32004
+        || member_kind(unique_member(&error, "data")).as_deref() != Some(MODEL_SELECTION_REQUIRED)
+    {
+        return None;
+    }
+    serde_json::from_str::<String>(unique_member(&error, "message")?).ok()?;
+    Some(
+        json!({"jsonrpc": "2.0", "id": id,
+        "error": {"code": -32004, "message": ACP_REQUEST_FAILED}})
+        .to_string(),
+    )
+}
+
 /// Project provider failures from raw replies for the initialized Aelix peer.
 /// Use the SDK's normalized view to identify model refusals, but validate their
 /// data against the original JSON, which retains duplicate keys and types.
@@ -336,7 +425,10 @@ fn project_public_errors(
     mut correlate_aelix_reply: Option<&mut dyn FnMut(&RequestId) -> bool>,
 ) -> String {
     if line.trim_start().starts_with('[')
-        && let Ok(raw) = serde_json::from_str::<Vec<&RawValue>>(&line)
+        && let Some(raw) = serde_json::from_str::<Vec<&RawValue>>(&line)
+            .ok()
+            .map(|raw| raw.into_iter().map(RawValue::get).collect())
+            .or_else(|| raw_batch_entries(&line))
     {
         // Legacy stdio supports batches. Preserve the raw text of siblings
         // since reserializing a Value can change how the SDK parses them.
@@ -344,7 +436,6 @@ fn project_public_errors(
         let entries: Vec<_> = raw
             .into_iter()
             .map(|raw| {
-                let raw = raw.get();
                 let normalized = serde_json::from_str::<Value>(raw).ok();
                 let rewritten = correlate_aelix_reply
                     .as_mut()
@@ -357,7 +448,8 @@ fn project_public_errors(
                         None => correlate_aelix_reply
                             .as_mut()
                             .and_then(|correlate| recover_undecodable_provider_reply(raw, *correlate))
-                            .or_else(|| recover_undecodable_model_refusal(raw)),
+                            .or_else(|| recover_undecodable_model_refusal(raw))
+                            .or_else(|| recover_model_refusal_from_headers(raw)),
                     });
                 match rewritten {
                     Some(entry) => {
@@ -383,6 +475,7 @@ fn project_public_errors(
         return correlate_aelix_reply
             .and_then(|correlate| recover_undecodable_provider_reply(&line, correlate))
             .or_else(|| recover_undecodable_model_refusal(&line))
+            .or_else(|| recover_model_refusal_from_headers(&line))
             .unwrap_or(line);
     };
     let changed = if let Some(entries) = normalized.as_array_mut() {

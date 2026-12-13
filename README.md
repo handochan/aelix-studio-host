@@ -386,24 +386,22 @@ python3 -I -B -m unittest discover -s scripts/deny -p 'test_*.py' -v
   [#7](https://github.com/handochan/aelix-studio-host/issues/7). Calamine 0.38
   also addresses RUSTSEC-2026-0436, published on 2026-11-03. New advisories fail
   the advisory check, including transitive unsound notices (`unsound = "all"`),
-  except for the documented baseline and approved exceptions below. Host #23 upgrades rmcp to
+  except for the approved exceptions below. Host #23 upgrades rmcp to
   3.9.0 (0462), removes pin-utils through AWS updates (0441), and updates
   event-listener to 5.4.2 (0221) and lru to 0.18.2 (0253).
   [The dependency change record](docs/host-23-dependencies.md) lists every
   changed crate, its reason, and the SDK HTTP test scope.
-- **Unresolved advisory baseline (2026-11-10):** RUSTSEC-2026-0459 remains for
-  `libsqlite3-sys` 0.30.1 through unchanged `rusqlite` and `sqlx` dependencies.
-  SQLx SQLite 0.9.0 requires libsqlite3-sys <0.38, which conflicts with the
-  patched 0.39 through `links = "sqlite3"`. The owner chose to wait for a
-  compatible SQLx release without vendoring, patching, or adding an exception.
-  Recheck at Beta preparation in
-  [#23](https://github.com/handochan/aelix-studio-host/issues/23). This baseline
-  is not a fix or risk acceptance; the advisory remains a Beta blocker.
+- **Pre-Beta advisory batch:** [#34](https://github.com/handochan/aelix-studio-host/issues/34)
+  updates Calamine to 0.39.0 (0628), Ed25519 Dalek to 3.0.0 with Curve25519
+  Dalek 5.1.0 (0620), and serde_json to 1.0.157 (0649, 0650, 0659).
+  SQLx SQLite 0.9.1 and rusqlite 0.41.1 now share libsqlite3-sys 0.39.1
+  with bundled SQLite 3.54.1, resolving the RUSTSEC-2026-0459 baseline
+  tracked in [#23](https://github.com/handochan/aelix-studio-host/issues/23).
 - **User-approved advisory exception (2026-11-03):** RUSTSEC-2024-0449 is an
   unmaintained notice for `unsafe-libyaml`, with no patched version. It remains
   through both the host's `serde_yaml` and upstream aionrs' `aion-memory`;
-  changing only the host parser cannot remove it. The owner approved this one
-  exception separately from the unresolved baseline. Removal is tracked in
+  changing only the host parser cannot remove it. The owner approved this
+  standing exception. Removal is tracked in
   [Later #18](https://github.com/handochan/aelix-studio-host/issues/18).
 - **User-approved maintenance exceptions (2026-11-17):** RUSTSEC-2026-0543
   (`chrono` 0.4.44) and RUSTSEC-2026-0555 (`chrono-tz` 0.10.4) are unmaintained
@@ -447,9 +445,9 @@ Every entry pins the package version, original `.crate` SHA-256, unpacked packag
 file inventory, native file inventory, build recipe, component/source hashes,
 license conditions and verbatim notice-file hashes. Components include libgit2
 1.9.3 with its complete `COPYING`/LINKING EXCEPTION, llhttp, xdiff, PCRE, libgit2's
-alternative zlib/winhttp sources, SQLite 3.46.0's disclaimer/blessing and optional
-SQLCipher source, AWS-LC and its Fiat/s2n-bignum/Jitter Entropy code, ring, zlib/
-zlib-ng, Zstandard 1.5.7 and the BZip2 Rust implementation/header. Snapshot-only
+alternative zlib/winhttp sources, SQLite 3.54.1's disclaimer and blessing,
+AWS-LC and its Fiat/s2n-bignum/Jitter Entropy code, ring, zlib/zlib-ng,
+Zstandard 1.5.7 and the BZip2 Rust implementation/header. Snapshot-only
 subcomponents are identified by their containing package version and exact source
 hash rather than an invented upstream version. Compiler probes, benchmark/test
 files and Windows import libraries are also inventoried, with their package

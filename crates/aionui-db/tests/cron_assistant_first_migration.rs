@@ -16,8 +16,7 @@ async fn run_migrations_through(pool: &sqlx::SqlitePool, max_version: i64) {
     let migrator = Migrator {
         migrations: Cow::Owned(migrations),
         ignore_missing: false,
-        locking: true,
-        no_tx: false,
+        ..Migrator::DEFAULT
     };
     migrator.run(pool).await.unwrap();
 }
@@ -33,8 +32,7 @@ async fn run_migration(pool: &sqlx::SqlitePool, version: i64) {
     let migrator = Migrator {
         migrations: Cow::Owned(migrations),
         ignore_missing: true,
-        locking: true,
-        no_tx: false,
+        ..Migrator::DEFAULT
     };
     migrator.run(pool).await.unwrap();
 }

@@ -529,7 +529,7 @@ impl IConversationRepository for SqliteConversationRepository {
             set_parts.join(", ")
         );
 
-        let mut query = sqlx::query(&sql);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
         for bind in &binds {
             query = bind_value(query, bind);
         }
@@ -604,7 +604,7 @@ impl IConversationRepository for SqliteConversationRepository {
              LIMIT ?"
         );
 
-        let mut query = sqlx::query_as::<_, ConversationRow>(&sql);
+        let mut query = sqlx::query_as::<_, ConversationRow>(sqlx::AssertSqlSafe(sql));
         for bind in &binds {
             query = bind_value_as(query, bind);
         }
@@ -695,7 +695,7 @@ impl IConversationRepository for SqliteConversationRepository {
         binds.push(BindValue::I64(i64::from(params.limit.max(1))));
         binds.push(BindValue::I64(i64::from(params.offset)));
 
-        let mut query = sqlx::query_as::<_, ConversationRow>(&sql);
+        let mut query = sqlx::query_as::<_, ConversationRow>(sqlx::AssertSqlSafe(sql));
         for bind in &binds {
             query = bind_value_as(query, bind);
         }
@@ -734,7 +734,7 @@ impl IConversationRepository for SqliteConversationRepository {
              AND (json_extract(c.extra, '$.cronJobId') = ? OR json_extract(c.extra, '$.cron_job_id') = ?) \
              ORDER BY c.updated_at DESC"
         );
-        let rows = sqlx::query_as::<_, ConversationRow>(&sql)
+        let rows = sqlx::query_as::<_, ConversationRow>(sqlx::AssertSqlSafe(sql))
             .bind(user_id)
             .bind(cron_job_id)
             .bind(cron_job_id)
@@ -1154,7 +1154,7 @@ impl IConversationRepository for SqliteConversationRepository {
             set_parts.join(", ")
         );
 
-        let mut query = sqlx::query(&sql);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
         for bind in &binds {
             query = bind_value(query, bind);
         }
@@ -1427,7 +1427,7 @@ impl IConversationRepository for SqliteConversationRepository {
              INNER JOIN conversations c ON m.conversation_id = c.id \
              WHERE c.user_id = ? AND m.content LIKE ? AND {PUBLISHED_FORK_OR_CONVERSATION}"
         );
-        let count_row: (i64,) = sqlx::query_as(&count_sql)
+        let count_row: (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(count_sql))
             .bind(user_id)
             .bind(&like_pattern)
             .fetch_one(&self.pool)
@@ -1458,7 +1458,7 @@ impl IConversationRepository for SqliteConversationRepository {
              ORDER BY m.created_at DESC \
              LIMIT ? OFFSET ?"
         );
-        let rows = sqlx::query_as::<_, MessageSearchRow>(&rows_sql)
+        let rows = sqlx::query_as::<_, MessageSearchRow>(sqlx::AssertSqlSafe(rows_sql))
             .bind(user_id)
             .bind(&like_pattern)
             .bind(fetch_limit)
@@ -1698,9 +1698,9 @@ fn escape_like_pattern(term: &str) -> String {
 
 /// Binds a `BindValue` to a raw `sqlx::query::Query`.
 fn bind_value<'q>(
-    query: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
+    query: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>,
     val: &'q BindValue,
-) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
+) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments> {
     match val {
         BindValue::Str(s) => query.bind(s.as_str()),
         BindValue::OptStr(s) => query.bind(s.as_deref()),
@@ -1712,9 +1712,9 @@ fn bind_value<'q>(
 
 /// Binds a `BindValue` to a `sqlx::query::QueryAs`.
 fn bind_value_as<'q, T>(
-    query: sqlx::query::QueryAs<'q, sqlx::Sqlite, T, sqlx::sqlite::SqliteArguments<'q>>,
+    query: sqlx::query::QueryAs<'q, sqlx::Sqlite, T, sqlx::sqlite::SqliteArguments>,
     val: &'q BindValue,
-) -> sqlx::query::QueryAs<'q, sqlx::Sqlite, T, sqlx::sqlite::SqliteArguments<'q>> {
+) -> sqlx::query::QueryAs<'q, sqlx::Sqlite, T, sqlx::sqlite::SqliteArguments> {
     match val {
         BindValue::Str(s) => query.bind(s.as_str()),
         BindValue::OptStr(s) => query.bind(s.as_deref()),
@@ -1765,7 +1765,7 @@ fn build_count_sql(user_id: &str, filters: &ConversationFilters) -> (String, Vec
 
 /// Executes a dynamic count query.
 async fn execute_count(pool: &SqlitePool, sql: &str, binds: &[BindValue]) -> Result<u64, DbError> {
-    let mut query = sqlx::query_as::<_, (i64,)>(sql);
+    let mut query = sqlx::query_as::<_, (i64,)>(sqlx::AssertSqlSafe(sql));
     for bind in binds {
         query = bind_value_as(query, bind);
     }
