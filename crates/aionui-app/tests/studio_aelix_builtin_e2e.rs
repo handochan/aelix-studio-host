@@ -123,13 +123,24 @@ impl Host {
     }
 
     async fn start_with_signing_key(root: &Path, descriptor: &str, protected: bool, signing_key: &str) -> Self {
+        let binary = std::env::var_os("HOST67_REVIEW_BASELINE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_aelix-studio-host").into());
+        Self::start_binary(root, descriptor, protected, signing_key, &binary, "debug").await
+    }
+
+    async fn start_binary(
+        root: &Path,
+        descriptor: &str,
+        protected: bool,
+        signing_key: &str,
+        binary: &Path,
+        log_filter: &str,
+    ) -> Self {
         let home = root.join("home");
         std::fs::create_dir_all(&home).unwrap();
         let log = root.join("host-capture.log");
         let log_file = std::fs::File::create(&log).unwrap();
-        let binary = std::env::var_os("HOST67_REVIEW_BASELINE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| env!("CARGO_BIN_EXE_aelix-studio-host").into());
         let mut command = Command::new(binary);
         command
             .args([
@@ -138,12 +149,15 @@ impl Host {
                 "--port",
                 "0",
                 "--log-level",
-                "debug",
+                log_filter,
                 "--data-dir",
             ])
             .arg(root)
+            .arg("--log-dir")
+            .arg(root.join("logs"))
             .env("HOME", &home)
             .env("USERPROFILE", &home)
+            .env("CFFIXED_USER_HOME", &home)
             .env(if cfg!(windows) { "jwt_secret" } else { "JWT_SECRET" }, signing_key)
             .env("AIONUI_ENCRYPTION_SECRET", "host78-fixture-encryption-root")
             .env("AIONCORE_BOOTSTRAP_SECRET", "host78-fixture-bootstrap-secret")
@@ -249,6 +263,239 @@ impl Host {
     async fn stop(mut self) {
         self.child.kill().await.unwrap();
     }
+}
+
+const LEGACY_TRACE_PEER: &str = r#"
+import json, pathlib, sys
+
+mode = sys.argv[1]
+marker = 'ACP_STANDALONE_PEER_PRIVACY_CANARY'
+witness = pathlib.Path(__file__).with_name('legacy-trace-' + mode + '.written')
+replies = pathlib.Path(__file__).with_name('legacy-trace-' + mode + '.replies')
+# Any other agent name selects the Host's existing decoder instead of Aelix admission.
+agent = 'fixture-agent' if mode == 'other-malformed' else 'aelix-acp'
+
+def write(frame):
+    sys.stdout.buffer.write(frame + b'\n')
+    sys.stdout.buffer.flush()
+
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get('method')
+    request_id = request.get('id')
+    if method is None and 'error' in request:
+        # Record what the Host's SDK answers to an undecodable line.
+        with replies.open('a') as recorded:
+            recorded.write(line)
+    elif method == 'initialize':
+        # Let registration's disposable probe succeed. Fail the subsequent
+        # conversation runtime handshake so it exercises the real transport.
+        if mode == 'invalid-utf8' and witness.exists():
+            witness.write_text('invalid-utf8-live')
+            write(('{"probe":"' + marker).encode() + bytes([255]) + b'"}')
+            break
+        if mode == 'init-error' and witness.exists():
+            witness.write_text('init-error-live')
+            write(json.dumps({'jsonrpc': '2.0', 'id': request_id,
+                              'error': {'code': -32603, 'message': marker}}).encode())
+            continue
+        reply = {'jsonrpc': '2.0', 'id': request_id, 'result': {
+            'protocolVersion': 1, 'agentInfo': {'name': agent, 'version': 'fixture'},
+            '_meta': {'probe': marker},
+        }}
+        write(json.dumps(reply).encode())
+    elif method == 'session/new':
+        if mode in ('malformed', 'other-malformed'):
+            write(json.dumps({'jsonrpc': '2.0', 'id': request_id, 'result': None,
+                              'error': {'code': -33002, 'message': marker}})[:-1].encode())
+        elif mode == 'duplicate':
+            write(('{"jsonrpc":"2.0","method":"fixture/status","params":'
+                   '{"probe":"' + marker + '","probe":"second"}}').encode())
+        elif mode == 'large-number':
+            write(('{"jsonrpc":"2.0","method":"fixture/status","params":'
+                   '{"probe":"' + marker + '","value":1e400}}').encode())
+        witness.write_text(mode)
+        write(json.dumps({'jsonrpc': '2.0', 'id': request_id,
+                          'result': {'sessionId': 'fixture-session'}}).encode())
+"#;
+
+/// Lines of a Host log whose `[ACP]` summary records the agent's reply to
+/// `initialize`. The SDK connection future emits it.
+fn initialize_summaries(log: &str) -> usize {
+    log.lines()
+        .filter(|line| line.contains("[ACP] <-") && line.contains("agent_response") && line.contains("initialize"))
+        .count()
+}
+
+#[tokio::test]
+async fn standalone_legacy_acp_diagnostics_exclude_peer_frames() {
+    let root = tempfile::tempdir().unwrap();
+    // Run this same fixture against another Host with HOST67_REVIEW_BASELINE.
+    let binary = std::env::var_os("HOST67_REVIEW_BASELINE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_aelix-studio-host").into());
+    let host = Host::start_binary(
+        root.path(),
+        "",
+        true,
+        JWT_SECRET,
+        &binary,
+        "trace,agent_client_protocol::jsonrpc=trace",
+    )
+    .await;
+    let peer = root.path().join("legacy-trace-peer.py");
+    let marker = "ACP_STANDALONE_PEER_PRIVACY_CANARY";
+    std::fs::write(&peer, LEGACY_TRACE_PEER).unwrap();
+
+    for mode in [
+        "valid",
+        "malformed",
+        "other-malformed",
+        "duplicate",
+        "large-number",
+        "invalid-utf8",
+        "init-error",
+    ] {
+        let name = format!("Legacy diagnostic fixture {mode}");
+        host.ok(
+            Method::POST,
+            "/api/agents/custom",
+            json!({"name": name, "command": python(), "args": ["-I", "-B", peer, mode], "env": []}),
+        )
+        .await;
+        let assistants = host.ok(Method::GET, "/api/assistants", Value::Null).await;
+        let assistant = assistants
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|assistant| assistant["name"] == name)
+            .unwrap();
+        let conversation = host
+            .ok(
+                Method::POST,
+                "/api/conversations",
+                json!({
+                    "name": name,
+                    "assistant": {"id": assistant["id"]},
+                    "extra": {"workspace": root.path(), "custom_workspace": true}
+                }),
+            )
+            .await;
+        let route = format!("/api/conversations/{}", conversation["id"].as_str().unwrap());
+        let (status, body) = host
+            .call(
+                Method::POST,
+                &format!("{route}/runtime/ensure?view_id=legacy-trace"),
+                Value::Null,
+                None,
+            )
+            .await;
+        let witness = root.path().join(format!("legacy-trace-{mode}.written"));
+        if matches!(mode, "invalid-utf8" | "init-error") {
+            assert_eq!(std::fs::read_to_string(&witness).unwrap(), format!("{mode}-live"));
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{mode}: {body}");
+            assert_eq!(body["code"], "BAD_GATEWAY", "{mode}: {body}");
+            assert_eq!(body["error"], "Upstream service unavailable.", "{mode}: {body}");
+        } else {
+            assert_eq!(std::fs::read_to_string(&witness).unwrap(), mode);
+            assert_eq!(status, StatusCode::OK, "{mode}: {body}");
+            if mode == "valid" {
+                // The SDK stays silent, but the Host's own events inside the
+                // SDK connection future still arrive.
+                let console = std::fs::read_to_string(&host.log).unwrap();
+                assert!(
+                    initialize_summaries(&console) > 0,
+                    "the Host's initialize summary is missing"
+                );
+            }
+            if mode == "other-malformed" {
+                // The SDK answers the undecodable line before the peer exits.
+                let replies = root.path().join("legacy-trace-other-malformed.replies");
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !std::fs::read_to_string(&replies).is_ok_and(|replies| replies.lines().count() >= 2) {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                    }
+                })
+                .await
+                .expect("the probe and the runtime connection must answer the undecodable line");
+            }
+            host.ok(
+                Method::POST,
+                &format!("{route}/runtime/release"),
+                json!({"view_id": "legacy-trace"}),
+            )
+            .await;
+        }
+    }
+    // Another agent keeps its established handling: the SDK received the
+    // undecodable line unchanged and echoed it in its parse error to the
+    // peer. The SDK's diagnostics of that line stay out of the logs below.
+    let replies = std::fs::read_to_string(root.path().join("legacy-trace-other-malformed.replies")).unwrap();
+    for reply in replies.lines() {
+        let reply: Value = serde_json::from_str(reply).unwrap();
+        assert_eq!(reply["error"]["code"], -32700, "{reply}");
+        assert!(
+            reply["error"]["data"]["line"]
+                .as_str()
+                .is_some_and(|line| line.contains(marker)),
+            "{reply}"
+        );
+    }
+
+    let console = std::fs::read_to_string(&host.log).unwrap();
+    assert!(console.contains("feedback.runtime.acp_initialize_success"));
+    let file_logs = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let logs = read_host_log_files(&root.path().join("logs"));
+            if logs
+                .lines()
+                .any(|line| line.contains("Failed to establish ACP protocol connection") && line.contains("-32603"))
+            {
+                break logs;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("startup failure must reach the Host log file");
+    assert!(file_logs.contains("feedback.runtime.acp_initialize_success"));
+    for log in [&console, &file_logs] {
+        assert!(!log.contains(marker), "the peer frame reached Host diagnostics");
+        assert!(
+            !log.contains("Received JSON-RPC message"),
+            "SDK ingress tracing was enabled"
+        );
+        // The Host's events inside the SDK connection future: an initialize
+        // summary per handshake and the inbound admission warnings.
+        assert!(initialize_summaries(log) >= 7, "initialize summaries are missing");
+        assert!(
+            log.lines()
+                .any(|line| line.contains("WARN") && line.contains("Rejected Aelix inbound frame")),
+            "admission warnings are missing"
+        );
+        // The startup failure keeps the Host classification of the error.
+        for line in log
+            .lines()
+            .filter(|line| line.contains("Failed to establish ACP protocol connection"))
+        {
+            assert!(line.contains("error_kind") && line.contains("code"), "{line}");
+        }
+    }
+    host.stop().await;
+}
+
+fn read_host_log_files(root: &Path) -> String {
+    std::fs::read_dir(root)
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                read_host_log_files(&path)
+            } else {
+                std::fs::read_to_string(&path).unwrap_or_default()
+            }
+        })
+        .collect()
 }
 
 async fn initialized_catalog(root: &Path) -> sqlx::SqlitePool {

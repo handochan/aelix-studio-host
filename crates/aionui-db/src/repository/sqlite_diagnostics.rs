@@ -548,13 +548,16 @@ impl SqliteFeedbackDiagnosticsRepository {
         query.push_str(" ORDER BY updated_at DESC LIMIT 20");
 
         let rows = if let Some(provider_id) = provider_id.as_deref() {
-            sqlx::query(&query)
+            sqlx::query(sqlx::AssertSqlSafe(query))
                 .bind(&request.user_id)
                 .bind(provider_id)
                 .fetch_all(&self.pool)
                 .await?
         } else {
-            sqlx::query(&query).bind(&request.user_id).fetch_all(&self.pool).await?
+            sqlx::query(sqlx::AssertSqlSafe(query))
+                .bind(&request.user_id)
+                .fetch_all(&self.pool)
+                .await?
         };
 
         let providers = rows
@@ -750,13 +753,16 @@ impl SqliteFeedbackDiagnosticsRepository {
         query.push_str(" ORDER BY updated_at DESC LIMIT 30");
 
         let rows = if let Some(mcp_server_id) = request.context.mcp_server_id.as_deref() {
-            sqlx::query(&query)
+            sqlx::query(sqlx::AssertSqlSafe(query))
                 .bind(&request.user_id)
                 .bind(mcp_server_id)
                 .fetch_all(&self.pool)
                 .await?
         } else {
-            sqlx::query(&query).bind(&request.user_id).fetch_all(&self.pool).await?
+            sqlx::query(sqlx::AssertSqlSafe(query))
+                .bind(&request.user_id)
+                .fetch_all(&self.pool)
+                .await?
         };
 
         let servers = rows

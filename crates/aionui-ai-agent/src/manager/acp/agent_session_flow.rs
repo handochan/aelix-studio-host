@@ -35,7 +35,7 @@ fn aelix_fork_head_capability(meta: Option<&serde_json::Map<String, Value>>) -> 
 pub(super) enum PromptOutcome {
     Completed { session_id: String },
     Cancelled { session_id: String },
-    TerminalError { session_id: String, error: ErrorEventData },
+    TerminalError { error: ErrorEventData },
     InfoTip { session_id: String, tips: TipsEventData },
     WarningTip { session_id: String, tips: TipsEventData },
 }
@@ -208,9 +208,9 @@ impl AcpAgentManager {
         }
         warn!(
             conversation_id = %self.params.conversation_id,
-            stale_session_id = %stale_sid,
+            stale_session_id_present = !stale_sid.is_empty(),
             recovery_action = "replace_stale_session_binding",
-            error = %err,
+            error_code = ?crate::protocol::send_error::AgentSendError::from_acp_error_ref(err).code(),
             "open_session_resume: session id rejected by CLI; rebuilding via session/new"
         );
         {
@@ -691,10 +691,7 @@ impl AcpAgentManager {
         let observations = drain_turn_observations(&mut probe_rx);
         let empty_turn = observations.empty;
         if empty_turn && let Some(error) = self.empty_turn_terminal_error().await {
-            return Ok(PromptOutcome::TerminalError {
-                session_id: sid.to_owned(),
-                error,
-            });
+            return Ok(PromptOutcome::TerminalError { error });
         }
 
         // On an empty end-of-turn, surface the agent's advertised login method

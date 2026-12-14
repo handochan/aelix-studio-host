@@ -609,8 +609,8 @@ async fn legacy_prompt_model_selection_refusal_hides_peer_text() {
     );
     let log = String::from_utf8(trace.0.lock().unwrap().clone()).unwrap();
     assert!(
-        log.contains("Received JSON-RPC message"),
-        "legacy SDK tracing must be exercised"
+        !log.contains("Received JSON-RPC message"),
+        "legacy SDK wire tracing must be suppressed"
     );
     assert!(
         !log.contains("private-h1-standard"),
@@ -738,17 +738,12 @@ async fn provider_causes_reach_studio_live_and_history_without_redispatch() {
             std::fs::read_to_string(dir.join("relay-calls.initialize")).unwrap(),
             initialize
         );
-        if initialize == "standard" {
-            let log = String::from_utf8(trace.0.lock().unwrap().clone()).unwrap();
-            assert!(
-                log.lines().any(|line| {
-                    line.contains("Received JSON-RPC message") && line.contains("turn_failed_after_dispatch")
-                }),
-                "legacy SDK tracing must include the sanitized provider reply"
-            );
-        }
     }
     let log = String::from_utf8(trace.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        !log.contains("Received JSON-RPC message"),
+        "SDK ingress tracing was enabled"
+    );
     assert!(
         !log.contains("private-h1-standard"),
         "provider text reached SDK tracing"
@@ -806,14 +801,12 @@ async fn assert_raw_provider_reply_is_redacted(reply: &str) {
         let requests = std::fs::read_to_string(dir.join("relay-calls.prompt-requests")).unwrap();
         assert_eq!(requests.lines().count(), 1, "{backend}: {requests}");
         host.tasks.kill_and_wait(&id, None).await;
-        if backend == "custom-aelix" {
-            let log = String::from_utf8(trace.0.lock().unwrap().clone()).unwrap();
-            assert!(log.lines().any(|line| {
-                line.contains("Received JSON-RPC message") && line.contains("turn_failed_after_dispatch")
-            }));
-        }
     }
     let log = String::from_utf8(trace.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        !log.contains("Received JSON-RPC message"),
+        "SDK ingress tracing was enabled"
+    );
     assert!(
         !log.contains("private-h1-standard"),
         "provider text reached SDK tracing"

@@ -48,9 +48,9 @@ async fn aionpro_startup_writes_no_system_default_user_rows() {
             if column != "user_id" && column != "owner_user_id" {
                 continue;
             }
-            let count: i64 = sqlx::query_scalar(&format!(
+            let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT COUNT(*) FROM \"{table}\" WHERE \"{column}\" = 'system_default_user'"
-            ))
+            )))
             .fetch_one(pool)
             .await
             .unwrap();

@@ -153,11 +153,11 @@ impl ConversationTurnOrchestrator {
                         "OpenClaw Gateway unreachable during ACP startup"
                     );
                 }
+                // The build error can quote agent-reported text; keep its code.
                 error!(
                     conversation_id = %input.conv_id,
                     turn_id = %input.turn_id,
                     error_code = ?send_error.code(),
-                    error = %ErrorChain(&err),
                     "Agent task build failed"
                 );
                 let failure_message = send_error_display_message(&send_error);

@@ -1,7 +1,9 @@
 //! Error projections. Only the non-Aelix compatibility adapter returns raw lines.
+use super::acp_relay::peer_json;
 use super::error::{
     ACP_REQUEST_FAILED, MODEL_SELECTION_REQUIRED, TURN_FAILED_AFTER_DISPATCH, safe_application_data, turn_failure_data,
 };
+use agent_client_protocol::schema::v1::RequestId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use std::borrow::Cow;
@@ -97,18 +99,48 @@ fn recover_undecodable_model_refusal(line: &str) -> Option<String> {
     serde_json::to_string(&reply).ok()
 }
 
+/// serde_json 1.0.157 refuses to capture a RawValue that contains its private
+/// token (serde_json-1.0.157/src/de.rs:1396-1398), which Value still decodes,
+/// so the recovery above misses such a refusal. Read its members
+/// syntactically instead; a repeated or private member name defeats recovery.
+fn recover_model_refusal_from_headers(line: &str) -> Option<String> {
+    let envelope = peer_json::fields(line)?;
+    if envelope.contains_key("method")
+        || envelope.contains_key("result")
+        || serde_json::from_str::<String>(envelope.get("jsonrpc")?).ok()? != "2.0"
+    {
+        return None;
+    }
+    let id: RequestId = serde_json::from_str(envelope.get("id")?).ok()?;
+    let error = peer_json::fields(envelope.get("error")?)?;
+    serde_json::from_str::<String>(error.get("message")?).ok()?;
+    let data = error.get("data")?;
+    if serde_json::from_str::<i32>(error.get("code")?).ok()? != -32004
+        || !data.trim_start().starts_with('{')
+        || serde_json::from_str::<ErrorTag>(data).ok()?.kind.as_deref() != Some(MODEL_SELECTION_REQUIRED)
+    {
+        return None;
+    }
+    Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32004,"message":ACP_REQUEST_FAILED}}).to_string())
+}
+
+fn recover_model_refusal(line: &str) -> Option<String> {
+    recover_undecodable_model_refusal(line).or_else(|| recover_model_refusal_from_headers(line))
+}
+
 /// Historical model-refusal compatibility for peers outside the Aelix boundary.
 pub(super) fn other_peer(line: String, normalized: Option<Value>) -> String {
+    // Split a batch syntactically: a RawValue capture fails for the private
+    // token, and siblings keep their raw text either way.
     if line.trim_start().starts_with('[')
-        && let Ok(entries) = serde_json::from_str::<Vec<&RawValue>>(&line)
+        && let Some(entries) = peer_json::batch(&line)
     {
         let entries: Vec<_> = entries
-            .iter()
-            .map(|entry| {
-                let raw = entry.get();
+            .into_iter()
+            .map(|raw| {
                 let replacement = match serde_json::from_str(raw) {
                     Ok(mut value) => sanitize_model_refusal(&mut value, Some(raw)).then(|| value.to_string()),
-                    Err(_) => recover_undecodable_model_refusal(raw),
+                    Err(_) => recover_model_refusal(raw),
                 };
                 replacement.map_or(Cow::Borrowed(raw), Cow::Owned)
             })
@@ -123,7 +155,7 @@ pub(super) fn other_peer(line: String, normalized: Option<Value>) -> String {
 
 fn project_other(line: &str, normalized: Option<Value>) -> Option<String> {
     let Some(mut value) = normalized else {
-        return recover_undecodable_model_refusal(line);
+        return recover_model_refusal(line);
     };
     let changed = if let Some(entries) = value.as_array_mut() {
         let mut changed = false;

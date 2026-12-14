@@ -78,8 +78,7 @@ async fn collision_upgrade(physical_id: &str, old_logical_id: &str) {
                 .collect(),
         ),
         ignore_missing: false,
-        locking: true,
-        no_tx: false,
+        ..Migrator::DEFAULT
     };
     v45.run(&pool).await.unwrap();
     sqlx::query(

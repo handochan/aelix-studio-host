@@ -425,7 +425,6 @@
       "agent-client-protocol-derive@2.0.0",
       "agent-client-protocol-schema@1.5.0",
       "agent-client-protocol@2.0.0",
-      "ahash@0.8.12",
       "allocator-api2@0.2.21",
       "anstream@1.0.0",
       "anstyle-parse@1.0.0",
@@ -530,7 +529,7 @@
       "dunce@1.0.5",
       "dyn-clone@1.0.20",
       "ecdsa@0.17.0",
-      "ed25519@2.2.3",
+      "ed25519@3.0.0",
       "either@1.15.0",
       "elliptic-curve@0.14.3",
       "encoding_rs@0.8.35",
@@ -548,7 +547,7 @@
       "find-msvc-tools@0.1.9",
       "fixedbitset@0.5.7",
       "flate2@1.1.9",
-      "flume@0.11.1",
+      "flume@0.12.0",
       "fnv@1.0.7",
       "form_urlencoded@1.2.3",
       "fs2@0.4.3",
@@ -574,9 +573,10 @@
       "group@0.14.0",
       "hashbrown@0.14.5",
       "hashbrown@0.15.5",
+      "hashbrown@0.16.1",
       "hashbrown@0.17.1",
-      "hashlink@0.10.0",
-      "hashlink@0.9.1",
+      "hashlink@0.11.1",
+      "hashlink@0.12.3",
       "heck@0.5.0",
       "hex@0.4.3",
       "hmac@0.13.0",
@@ -683,7 +683,7 @@
       "serde_core@1.0.229",
       "serde_derive@1.0.229",
       "serde_derive_internals@0.29.1",
-      "serde_json@1.0.149",
+      "serde_json@1.0.157",
       "serde_path_to_error@0.1.20",
       "serde_spanned@0.6.9",
       "serde_spanned@1.1.1",
@@ -706,11 +706,11 @@
       "smallvec@1.15.1",
       "socket2@0.6.3",
       "spki@0.8.1",
-      "sqlx-core@0.8.6",
-      "sqlx-macros-core@0.8.6",
-      "sqlx-macros@0.8.6",
-      "sqlx-sqlite@0.8.6",
-      "sqlx@0.8.6",
+      "sqlx-core@0.9.1",
+      "sqlx-macros-core@0.9.1",
+      "sqlx-macros@0.9.1",
+      "sqlx-sqlite@0.9.1",
+      "sqlx@0.9.1",
       "stable_deref_trait@1.2.1",
       "symlink@0.1.0",
       "syn@2.0.117",
@@ -752,6 +752,7 @@
       "vcpkg@0.2.15",
       "version_check@0.9.5",
       "wait-timeout@0.2.1",
+      "web-time@1.1.0",
       "winapi@0.3.9",
       "windows-core@0.56.0",
       "windows-implement@0.56.0",
@@ -1672,6 +1673,215 @@
             "LICENSE-MIT": "b38f11f6096706e6de553dabe2a7ed142d59b6fa8c97e290c67496154745cdd5"
           },
           "verifiedRepository": "servo/rust-url",
+          "noticeFiles": []
+        }
+      ]
+    },
+    "preBetaDependencyRefresh": {
+      "scope": "New Apache-licensed packages in the union of the five default-feature release graphs, including build dependencies. Registry checksums bind the archives; published VCS manifests and original licenses were compared against package files. The package subtree and repository-root NOTICE files were checked at each published revision.",
+      "results": [
+        {
+          "crate": "ed25519",
+          "version": "3.0.0",
+          "repository": "RustCrypto/signatures",
+          "vcs": {
+            "git": {
+              "sha1": "f2b087c0f38fa67b62ad1bc16a2ea62a80227fc9"
+            },
+            "path_in_vcs": "ed25519"
+          },
+          "packageSha256": "29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a",
+          "licensingFileSha256": {
+            "LICENSE-APACHE": "78779d420019e6b4630376af8e86b6b335ee8a2f89ede6e0411e0469a326aaa4",
+            "LICENSE-MIT": "9aa4f92bfcde293ebeca9e2379fa18d1d61f000977da144c7b74c2986c9b6466"
+          },
+          "noticeFiles": []
+        },
+        {
+          "crate": "flume",
+          "version": "0.12.0",
+          "repository": "zesterer/flume",
+          "vcs": {
+            "git": {
+              "sha1": "58e0c09b7af2c135d13017c1fd56b8ed9d0c76a5"
+            },
+            "path_in_vcs": ""
+          },
+          "packageSha256": "5e139bc46ca777eb5efaf62df0ab8cc5fd400866427e56c68b22e414e53bd3be",
+          "licensingFileSha256": {
+            "LICENSE-APACHE": "d8621ec2eee5b9ca3c65f8492505f3590de8574fac0fdf5132a77232dba47abc",
+            "LICENSE-MIT": "30fefc3a7d6a0041541858293bcbea2dde4caa4c0a5802f996a7f7e8c0085652"
+          },
+          "noticeFiles": []
+        },
+        {
+          "crate": "hashbrown",
+          "version": "0.16.1",
+          "repository": "rust-lang/hashbrown",
+          "vcs": {
+            "git": {
+              "sha1": "1876e4f02708b93903d55ef598f68e82a826518f"
+            },
+            "path_in_vcs": ""
+          },
+          "packageSha256": "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100",
+          "licensingFileSha256": {
+            "LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+            "LICENSE-MIT": "ff8f68cb076caf8cefe7a6430d4ac086ce6af2ca8ce2c4e5a2004d4552ef52a2"
+          },
+          "noticeFiles": []
+        },
+        {
+          "crate": "hashlink",
+          "version": "0.11.1",
+          "repository": "djc/hashlink",
+          "vcs": {
+            "git": {
+              "sha1": "fe151cc410a22009eb56157ce9ec101daad174ae"
+            },
+            "path_in_vcs": ""
+          },
+          "packageSha256": "824e001ac4f3012dd16a264bec811403a67ca9deb6c102fc5049b32c4574b35f",
+          "licensingFileSha256": {
+            "LICENSE-APACHE": "c144680885b29e4719e2a51f0aab5439a1e02d980692b5aaf086cae12727f28b",
+            "LICENSE-MIT": "e915669a595b11a200873df8286561881b0e04932f6412a585db6297ba0bc97c"
+          },
+          "noticeFiles": []
+        },
+        {
+          "crate": "hashlink",
+          "version": "0.12.3",
+          "repository": "djc/hashlink",
+          "vcs": {
+            "git": {
+              "sha1": "e5ed7e854d9a515cb39075dfb8b4bd2a392113c2"
+            },
+            "path_in_vcs": ""
+          },
+          "packageSha256": "8fe4badf6aa94b0c8888a01da97c6c5b5757556ca683880f3bc77ff3ca3d2aae",
+          "licensingFileSha256": {
+            "LICENSE-APACHE": "c144680885b29e4719e2a51f0aab5439a1e02d980692b5aaf086cae12727f28b",
+            "LICENSE-MIT": "e915669a595b11a200873df8286561881b0e04932f6412a585db6297ba0bc97c"
+          },
+          "noticeFiles": []
+        },
+        {
+          "crate": "serde_json",
+          "version": "1.0.157",
+          "repository": "serde-rs/json",
+          "vcs": {
+            "git": {
+              "sha1": "fb0e0849a5f39efdf2847519d762fd130ec9f290"
+            },
+            "path_in_vcs": ""
+          },
+          "packageSha256": "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc",
+          "licensingFileSha256": {
+            "LICENSE-APACHE": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+            "LICENSE-MIT": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+          },
+          "noticeFiles": []
+        },
+        {
+          "crate": "sqlx",
+          "version": "0.9.1",
+          "repository": "transact-rs/sqlx",
+          "vcs": {
+            "git": {
+              "sha1": "30f4eae0793ecaafbf6808623c84ff57e8001222"
+            },
+            "path_in_vcs": ""
+          },
+          "packageSha256": "edb1dddfbdfe5fb99dba0541a87b2edb8adbd59e45815db22d32d4fbbb8813dd",
+          "licensingFileSha256": {
+            "LICENSE-APACHE": "c8f5453612253e8ea8bad241617fe74c4a6d5d592ba64ff881668c211b50ac99",
+            "LICENSE-MIT": "5abbdd842310c8f1650fcde3a5a51a3e09412b9e5a6eea87519e0db9e32b339d"
+          },
+          "noticeFiles": []
+        },
+        {
+          "crate": "sqlx-core",
+          "version": "0.9.1",
+          "repository": "transact-rs/sqlx",
+          "vcs": {
+            "git": {
+              "sha1": "30f4eae0793ecaafbf6808623c84ff57e8001222"
+            },
+            "path_in_vcs": "sqlx-core"
+          },
+          "packageSha256": "c08f9787cc5aff062567dea2205f8ae37a617b04342633ab4f74944858ea6072",
+          "licensingFileSha256": {
+            "LICENSE-APACHE": "c8f5453612253e8ea8bad241617fe74c4a6d5d592ba64ff881668c211b50ac99",
+            "LICENSE-MIT": "5abbdd842310c8f1650fcde3a5a51a3e09412b9e5a6eea87519e0db9e32b339d"
+          },
+          "noticeFiles": []
+        },
+        {
+          "crate": "sqlx-macros",
+          "version": "0.9.1",
+          "repository": "transact-rs/sqlx",
+          "vcs": {
+            "git": {
+              "sha1": "30f4eae0793ecaafbf6808623c84ff57e8001222"
+            },
+            "path_in_vcs": "sqlx-macros"
+          },
+          "packageSha256": "bf62c58a1e7fd6031ee684eee21d07572f5aebe71c273a01ae4f04eeeba47c47",
+          "licensingFileSha256": {
+            "LICENSE-APACHE": "c8f5453612253e8ea8bad241617fe74c4a6d5d592ba64ff881668c211b50ac99",
+            "LICENSE-MIT": "5abbdd842310c8f1650fcde3a5a51a3e09412b9e5a6eea87519e0db9e32b339d"
+          },
+          "noticeFiles": []
+        },
+        {
+          "crate": "sqlx-macros-core",
+          "version": "0.9.1",
+          "repository": "transact-rs/sqlx",
+          "vcs": {
+            "git": {
+              "sha1": "30f4eae0793ecaafbf6808623c84ff57e8001222"
+            },
+            "path_in_vcs": "sqlx-macros-core"
+          },
+          "packageSha256": "c1ff75c9d609ac84aa8a3e0d92b5c0c54bf541a7f70db492fb40c9a4bea792c8",
+          "licensingFileSha256": {
+            "LICENSE-APACHE": "c8f5453612253e8ea8bad241617fe74c4a6d5d592ba64ff881668c211b50ac99",
+            "LICENSE-MIT": "5abbdd842310c8f1650fcde3a5a51a3e09412b9e5a6eea87519e0db9e32b339d"
+          },
+          "noticeFiles": []
+        },
+        {
+          "crate": "sqlx-sqlite",
+          "version": "0.9.1",
+          "repository": "transact-rs/sqlx",
+          "vcs": {
+            "git": {
+              "sha1": "30f4eae0793ecaafbf6808623c84ff57e8001222"
+            },
+            "path_in_vcs": "sqlx-sqlite"
+          },
+          "packageSha256": "88b6b78a34ddcb1db4046d462db8f79cee811019d7297b99fca8fac5de26672e",
+          "licensingFileSha256": {
+            "LICENSE-APACHE": "c8f5453612253e8ea8bad241617fe74c4a6d5d592ba64ff881668c211b50ac99",
+            "LICENSE-MIT": "5abbdd842310c8f1650fcde3a5a51a3e09412b9e5a6eea87519e0db9e32b339d"
+          },
+          "noticeFiles": []
+        },
+        {
+          "crate": "web-time",
+          "version": "1.1.0",
+          "repository": "daxpedda/web-time",
+          "vcs": {
+            "git": {
+              "sha1": "2d200ded30bbcab66f6a4bfa277ac546685728db"
+            },
+            "path_in_vcs": ""
+          },
+          "packageSha256": "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb",
+          "licensingFileSha256": {
+            "LICENSE-APACHE": "54a744942eb3fa63a74d8d359989ed6962c04f3f10ff20cfa08ff8aa7efbe4e6",
+            "LICENSE-MIT": "f428305bbf2e70fbd807af0f3c7ac1b7acfb95311640f451e9d2e48db6d7e96b"
+          },
           "noticeFiles": []
         }
       ]

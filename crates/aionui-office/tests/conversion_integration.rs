@@ -53,12 +53,13 @@ async fn excel_to_json_reads_xlsx_fixture() {
 }
 
 #[test]
-fn xls_short_cfb_directory_chunk_does_not_panic() {
-    use calamine::Reader;
-
-    let workbook = calamine::open_workbook_auto(fixture("cfb_dir_short_chunk_panic.xls")).unwrap();
-    assert!(matches!(workbook, calamine::Sheets::Xls(_)));
-    assert_eq!(workbook.sheet_names(), ["Sheet1"]);
+fn xls_rejects_an_inconsistent_cfb_fat() {
+    // Calamine 0.39 rejects this truncated container before parsing the workbook.
+    assert!(matches!(
+        calamine::open_workbook_auto(fixture("cfb_dir_short_chunk_panic.xls")),
+        Err(calamine::Error::Xls(calamine::XlsError::Cfb(error)))
+            if error.to_string().contains("Malformed FAT")
+    ));
 }
 
 #[tokio::test]

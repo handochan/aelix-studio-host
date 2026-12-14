@@ -298,7 +298,7 @@ async fn spawn_and_connect_acp_once(
                 conversation_id = %params.conversation_id,
                 exit_code = ?exit_code,
                 signal = ?signal,
-                stderr = %stderr,
+                stderr_present = !stderr.is_empty(),
                 "Agent process exited before ACP handshake completed"
             );
             let _ = unregister_agent_process(&params.data_dir, process.pid());
@@ -315,9 +315,7 @@ async fn spawn_and_connect_acp_once(
                 // — is lost, leaving the user a bare "upstream error"
                 // (AIONUI-DESKTOP-9D). Peek here too.
                 //
-                // stderr is for OUR logs only — never folded into the error that
-                // reaches the client ("stderr intentionally NOT included — may
-                // carry secrets", `protocol::error`).
+                // Keep stderr for classification and report only its presence.
                 let stderr = process.peek_stderr_tail(STARTUP_STDERR_PEEK_LINES).await;
                 // An Aelix initialize error keeps only its code, so the Host
                 // classification is the cause this line must retain.
@@ -326,8 +324,7 @@ async fn spawn_and_connect_acp_once(
                     conversation_id = %params.conversation_id,
                     error_kind,
                     code,
-                    error = %ErrorChain(&e),
-                    stderr = %stderr,
+                    stderr_present = !stderr.is_empty(),
                     "Failed to establish ACP protocol connection"
                 );
                 process.force_kill_tree();
@@ -1062,7 +1059,7 @@ impl AcpAgentManager {
                             requested = %resolved_value,
                             set_path = set_path_label,
                             method,
-                            error = %err,
+                            error_code = ?AgentSendError::from_acp_error_ref(&err).code(),
                             "acp_config_option_command_failed"
                         );
                         AgentError::from(err)
@@ -1112,7 +1109,7 @@ impl AcpAgentManager {
                             requested = %resolved_value,
                             set_path = set_path_label,
                             method,
-                            error = %err,
+                            error_code = ?AgentSendError::from_acp_error_ref(&err).code(),
                             "acp_config_option_command_failed"
                         );
                         AgentError::from(err)
@@ -1147,7 +1144,7 @@ impl AcpAgentManager {
                             requested = %resolved_value,
                             set_path = set_path_label,
                             method,
-                            error = %err,
+                            error_code = ?AgentSendError::from_acp_error_ref(&err).code(),
                             "acp_config_option_command_failed"
                         );
                         AgentError::from(err)
@@ -1208,8 +1205,7 @@ impl AcpAgentManager {
                 config_id = %config_id,
                 set_path = set_path.log_label(),
                 method,
-                confirmed_session_id = %session_id,
-                active_session_id = ?session.session_id(),
+                active_session_present = session.session_id().is_some(),
                 "acp_config_option_session_changed"
             );
             return Err(AgentError::conflict(
@@ -1549,28 +1545,28 @@ impl AcpAgentManager {
         let result = self.ensure_session_opened().await.map(|_sid| ());
         match &result {
             Ok(()) => info!("ACP session warmed up"),
-            Err(e) => warn!(error = %ErrorChain(e), "ACP session warmup failed"),
+            Err(e) => warn!(error_code = ?AgentSendError::from_agent_error_ref(e).code(), "ACP session warmup failed"),
         }
         result
     }
 }
 
+/// The peer assigns ACP session IDs; correlate through the Host conversation ID.
 fn log_idle_acp_shutdown_started(conversation_id: &str, backend: &str, session_id: Option<&str>, pid: u32) {
     info!(
         conversation_id = %conversation_id,
         backend = %backend,
-        session_id = %session_id.unwrap_or("none"),
+        session_present = session_id.is_some(),
         pid,
         reason = %"IdleTimeout",
         "Idle kill: ACP shutdown started"
     );
 }
 
-fn log_idle_acp_cancel_sent(conversation_id: &str, backend: &str, session_id: &str, pid: u32) {
+fn log_idle_acp_cancel_sent(conversation_id: &str, backend: &str, pid: u32) {
     info!(
         conversation_id = %conversation_id,
         backend = %backend,
-        session_id = %session_id,
         pid,
         "Idle kill: ACP session cancel sent"
     );
@@ -1670,23 +1666,23 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
                 Ok(true)
             }
             Ok(PromptOutcome::InfoTip { session_id, tips } | PromptOutcome::WarningTip { session_id, tips }) => {
+                // The span carries the Host conversation and message IDs; the
+                // peer-assigned session ID stays out of the log.
                 info!(
                     agent_type = "acp",
                     terminal_kind = "finish",
                     source = "empty_response",
-                    session_id = %session_id,
                     "ACP send_message completed without visible output"
                 );
                 self.runtime.emit(AgentStreamEvent::Tips(tips));
                 self.runtime.emit_finish(Some(session_id));
                 Ok(true)
             }
-            Ok(PromptOutcome::TerminalError { session_id, error }) => {
+            Ok(PromptOutcome::TerminalError { error }) => {
                 info!(
                     agent_type = "acp",
                     terminal_kind = "error",
                     source = "empty_response_stderr",
-                    session_id = %session_id,
                     error_code = ?error.code,
                     "ACP send_message empty turn classified as terminal upstream error"
                 );
@@ -1709,11 +1705,11 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
                 //      of the AgentError is the best we can do.
                 let close_reason = self.build_close_reason_from_error(&agent_err).await;
 
-                // Operator log: full error chain + the (raw, pre-redaction)
-                // stderr peek so on-call can correlate. The redacted summary
-                // is what reaches the UI.
-                let summary = close_reason.user_facing_message();
-                error!(error = %ErrorChain(&agent_err), close_reason_summary = %summary, "ACP send_message failed");
+                error!(
+                    error_code = ?send_error.code(),
+                    protocol_code = ?send_error.stream_error().protocol_code,
+                    "ACP send_message failed"
+                );
 
                 {
                     let mut session = self.session.write().await;
@@ -1744,7 +1740,7 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
         info!(
             agent_type = "acp",
             source = "cancel_request",
-            session_id = session_id.as_deref().unwrap_or("none"),
+            session_present = session_id.is_some(),
             "ACP cancel requested; waiting for prompt outcome before terminal finish"
         );
 
@@ -1789,7 +1785,7 @@ impl AcpAgentManager {
         if let Some(sid) = session_id.as_deref() {
             self.protocol.cancel(CancelNotification::new(SessionId::new(sid)));
             if idle_timeout {
-                log_idle_acp_cancel_sent(&self.params.conversation_id, backend, sid, pid);
+                log_idle_acp_cancel_sent(&self.params.conversation_id, backend, pid);
             }
         } else if idle_timeout {
             log_idle_acp_cancel_skipped(&self.params.conversation_id, backend, pid);
@@ -2260,7 +2256,11 @@ mod tests {
         assert!(captured.contains("Idle kill: ACP shutdown started"));
         assert!(captured.contains("conversation_id=conv_openclaw"));
         assert!(captured.contains("backend=openclaw"));
-        assert!(captured.contains("session_id=session_123"));
+        assert!(captured.contains("session_present=true"));
+        assert!(
+            !captured.contains("session_123"),
+            "peer-assigned session IDs stay out of logs"
+        );
         assert!(captured.contains("pid=4242"));
         assert!(captured.contains("reason=IdleTimeout"));
     }

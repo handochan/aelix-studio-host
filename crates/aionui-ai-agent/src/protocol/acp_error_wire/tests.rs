@@ -651,3 +651,37 @@ fn generic_codes_and_stale_resource_classification_survive_without_peer_prose() 
         assert!(!line.contains("private"));
     }
 }
+
+/// Under serde_json 1.0.157 a RawValue capture rejects the private token, so
+/// only the header scanner can recover these refusals from another agent.
+#[test]
+fn other_peer_recovers_a_token_wrapped_refusal_and_keeps_batch_siblings_raw() {
+    let refusal = r#"{"jsonrpc":"2.0","id":"prompt","error":{"code":-32004,"message":"private refusal",
+        "data":{"kind":"model_selection_required","configId":"model",
+            "availableModels":{"$serde_json::private::RawValue":"invalid numeric content"},"retryable":false}}}"#;
+    assert!(serde_json::from_str::<Value>(refusal).is_err());
+    assert!(serde_json::from_str::<Vec<&RawValue>>(&format!("[{refusal}]")).is_err());
+    let expected = json!({"jsonrpc":"2.0","id":"prompt","error":{"code":-32004,"message":ACP_REQUEST_FAILED}});
+    let output = other_peer(refusal.into(), None);
+    assert_eq!(serde_json::from_str::<Value>(&output).unwrap(), expected);
+
+    let sibling = r#"{"jsonrpc":"2.0", "id":2, "result":{"value":{"$serde_json::private::RawValue":"2"}}}"#;
+    let output = other_peer(format!("[{refusal}, {sibling}]"), None);
+    assert!(!output.contains("private refusal"), "{output}");
+    assert!(output.ends_with(&format!(",{sibling}]")), "{output}");
+    let first = output
+        .strip_prefix('[')
+        .unwrap()
+        .strip_suffix(&format!(",{sibling}]"))
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(first).unwrap(), expected);
+
+    // A repeated or private envelope name defeats recovery, and the line
+    // reaches the SDK as before.
+    for line in [
+        refusal.replacen(r#""id":"prompt""#, r#""id":"prompt","id":"other""#, 1),
+        json!({"$serde_json::private::RawValue": refusal}).to_string(),
+    ] {
+        assert_eq!(other_peer(line.clone(), serde_json::from_str(&line).ok()), line);
+    }
+}

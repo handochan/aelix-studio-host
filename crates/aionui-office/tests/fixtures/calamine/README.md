@@ -3,8 +3,8 @@ v0.38.0, commit `a4dba3b5309d81b2774018a13be39e68d938c3c7`.
 
 - Source: `tests/issues.{xls,xlsb,xlsx}`, `tests/cfb_dir_short_chunk_panic.xls`,
   and `tests/cfb_difat_oom.xls` at that commit.
-- Expected `issue2` cells and CFB regression behavior come from the upstream
-  `tests/test.rs` tests for those files.
+- Expected `issue2` cells come from the upstream v0.38.0 tests. Calamine
+  0.39.0 rejects the short-directory fixture with a malformed FAT error.
 - License: MIT; the upstream `LICENSE-MIT.md` is included verbatim.
 - These files are only parsed as test input. No macro execution is part of the tests.
 

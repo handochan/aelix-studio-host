@@ -1181,7 +1181,8 @@ async fn reader_task(ctx: ReaderCtx) {
                                 tracing::error!(
                                     conversation_id = %session_id,
                                     set = %label,
-                                    "ACP set_mode/set_model rejected by agent: {message}"
+                                    protocol_code = ?err.get("code").and_then(|code| code.as_i64()),
+                                    "ACP set_mode/set_model rejected by agent"
                                 );
                                 emit(
                                     &event_tx,

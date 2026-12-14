@@ -38,7 +38,6 @@ use agent_client_protocol::schema::v1::{
 use agent_client_protocol::{
     Agent, Client, ConnectionTo, Lines, Responder, UntypedMessage, on_receive_notification, on_receive_request,
 };
-use aionui_common::ErrorChain;
 use futures_util::{Sink, SinkExt, StreamExt, TryStreamExt};
 use tokio::process::ChildStdout;
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -47,12 +46,12 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::instrument::WithSubscriber;
 use tracing::{debug, info, warn};
 
-use crate::protocol::acp_dialect;
 use crate::protocol::acp_init_budget::InitBudget;
 use crate::protocol::acp_relay::{self, RelayCall, RelayConnection, RelayError, RelayWriteAdmission};
 use crate::protocol::acp_transcript::{self, CaptureGuard, HiddenInputStage, ReplayStage, Snapshot, TranscriptCapture};
 use crate::protocol::error::AcpError;
 use crate::protocol::events::{self as stream_event, AgentStreamEvent};
+use crate::protocol::sdk_tracing::{self, without_sdk_diagnostics};
 
 use agent_client_protocol::schema::v1::{
     AgentCapabilities, AuthMethod, AuthenticateRequest, CancelNotification, CloseSessionRequest, ExtNotification,
@@ -471,11 +470,14 @@ impl AcpProtocol {
         let send = || {
             if let Some(hidden) = hidden {
                 hidden.register(|| {
-                    let sent = self.relay.start_standard(method, || self.connection.send_request(req));
+                    let sent = self
+                        .relay
+                        .start_standard(method, || without_sdk_diagnostics(|| self.connection.send_request(req)));
                     (sent.id().clone(), sent)
                 })
             } else {
-                self.relay.start_standard(method, || self.connection.send_request(req))
+                self.relay
+                    .start_standard(method, || without_sdk_diagnostics(|| self.connection.send_request(req)))
             }
         };
         let rsp = if let Some(turn_id) = turn_id.filter(|_| self.relay.candidate) {
@@ -512,11 +514,15 @@ impl AcpProtocol {
             sent.block_task().await
         };
         self.relay.log_settlement(method);
-        if let Err(error) = &rsp
+        // Only Aelix admission sets Host deadlines; elsewhere the marker is
+        // peer data, as in map_sdk_error.
+        if self.relay.aelix_admission()
+            && let Err(error) = &rsp
             && local_request_timeout(error)
         {
             // The Host deadline settled the prompt locally. Stop the turn at
             // the peer as well; its late result is dropped at admission.
+            // `cancel` sends without SDK diagnostics.
             self.cancel(CancelNotification::new(sid.clone()));
         }
         if !self.private_peer_diagnostics() {
@@ -536,7 +542,7 @@ impl AcpProtocol {
         if !self.private_peer_diagnostics() {
             log_client_notify(AGENT_METHOD_NAMES.session_cancel, &json_str(&notification));
         }
-        let _ = self.connection.send_notification(notification);
+        let _ = without_sdk_diagnostics(|| self.connection.send_notification(notification));
     }
 
     /// Set the session mode.
@@ -627,7 +633,7 @@ impl AcpProtocol {
             // The SDK allocates and owns the ID. Sensitive params are inserted
             // at the wire sink, after the SDK's outgoing tracing.
             let request = UntypedMessage::new(method, serde_json::json!({})).expect("empty JSON object");
-            let sdk_request = self.connection.send_request(request);
+            let sdk_request = without_sdk_diagnostics(|| self.connection.send_request(request));
             let id = sdk_request.id().clone();
             sent = Some(sdk_request);
             id
@@ -719,7 +725,7 @@ impl AcpProtocol {
             log_client_notify(&method, &json_str(&notification));
         }
         let wrapped = ClientNotification::ExtNotification(notification);
-        let _ = self.connection.send_notification(wrapped);
+        let _ = without_sdk_diagnostics(|| self.connection.send_notification(wrapped));
     }
 
     /// Check whether the SDK connection is still alive.
@@ -770,7 +776,9 @@ impl AcpProtocol {
         let connection = self.connection.clone();
         let method_owned = method.to_owned();
         let private = self.private_peer_diagnostics();
-        let sent = self.relay.start_standard(method, || connection.send_request(req));
+        let sent = self
+            .relay
+            .start_standard(method, || without_sdk_diagnostics(|| connection.send_request(req)));
         let id = sent.id().clone();
         let sdk_result = Self::await_config_rpc_detached(method, duration, async move {
             let rsp = sent.block_task().await;
@@ -784,7 +792,7 @@ impl AcpProtocol {
             // Wake the detached SDK receiver. The outbound cancellation also
             // fences a request still queued at the transport when time expired.
             self.relay.cancel_standard(&id);
-            let _ = self.connection.send_cancel_request(id);
+            let _ = without_sdk_diagnostics(|| self.connection.send_cancel_request(id));
         }
         self.relay.log_settlement(method);
         let sdk_result = sdk_result?;
@@ -833,7 +841,7 @@ impl AcpProtocol {
         }
         let rsp = self
             .relay
-            .start_standard(method, || self.connection.send_request(req))
+            .start_standard(method, || without_sdk_diagnostics(|| self.connection.send_request(req)))
             .block_task()
             .await;
         self.relay.log_settlement(method);
@@ -863,14 +871,15 @@ impl AcpProtocol {
         let untyped = UntypedMessage::new(method, &req).map_err(|e| self.map_sdk_error(e, method))?;
         let sent = if let Some(replay) = replay {
             replay.register(|| {
-                let sent = self
-                    .relay
-                    .start_standard(method, || self.connection.send_request(untyped));
+                let sent = self.relay.start_standard(method, || {
+                    without_sdk_diagnostics(|| self.connection.send_request(untyped))
+                });
                 (sent.id().clone(), sent)
             })
         } else {
-            self.relay
-                .start_standard(method, || self.connection.send_request(untyped))
+            self.relay.start_standard(method, || {
+                without_sdk_diagnostics(|| self.connection.send_request(untyped))
+            })
         };
         let raw = sent.block_task().await;
         self.relay.log_settlement(method);
@@ -1071,9 +1080,10 @@ async fn run_sdk_background(
     let phase_for_main = Arc::clone(&phase);
 
     let handshake_relay = relay.clone();
-    // SDK 2.0.0 logs complete frames from its transport actor and typed
-    // dispatch. Both are polled by connect_with. Scope the dispatch per
-    // connection so TRACE remains available elsewhere and no frame is edited.
+    // SDK 2.0.0 traces lines before parsing and can include peer data in
+    // typed dispatch errors. Every Host connection, legacy stdio included,
+    // polls the SDK under a dispatcher that drops the SDK's own diagnostics
+    // and forwards the Host's.
     let sdk = Client
         .builder()
         .on_receive_notification(
@@ -1275,11 +1285,8 @@ async fn run_sdk_background(
             }
             Ok(())
         });
-    let result = if private_peer_diagnostics {
-        sdk.with_subscriber(tracing::Dispatch::none()).await
-    } else {
-        sdk.await
-    };
+    let host = tracing::dispatcher::get_default(Clone::clone);
+    let result = sdk.with_subscriber(sdk_tracing::host_only(host)).await;
 
     alive.store(false, Ordering::Release);
     relay.disconnected();
@@ -1315,8 +1322,7 @@ async fn run_sdk_background(
 
     match result {
         Ok(_) => debug!(?close_phase, "ACP SDK connection closed normally"),
-        Err(_) if private_peer_diagnostics => warn!(?close_phase, "ACP SDK connection closed with error"),
-        Err(e) => warn!(?close_phase, error = %ErrorChain(&e), "ACP SDK connection closed with error"),
+        Err(_) => warn!(?close_phase, "ACP SDK connection closed with error"),
     }
 }
 
@@ -1438,7 +1444,7 @@ async fn handle_terminal_create(
             let _ = responder.respond(response);
         }
         Err(err) => {
-            warn!(error = %err, "terminal/create failed");
+            warn!("ACP terminal creation failed");
             let _ = responder.respond_with_internal_error(err);
         }
     }
@@ -1547,36 +1553,16 @@ fn is_streaming_chunk(body: &str) -> bool {
 struct AcpLogSummary {
     payload_bytes: usize,
     payload_json: bool,
-    session_id: Option<String>,
-    session_update_kind: Option<String>,
 }
 
 impl AcpLogSummary {
     fn from_payload(payload: &str) -> Self {
         let payload_bytes = payload.len();
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
-            return Self {
-                payload_bytes,
-                payload_json: false,
-                session_id: None,
-                session_update_kind: None,
-            };
-        };
-
         Self {
             payload_bytes,
-            payload_json: true,
-            session_id: string_pointer(&value, &["/sessionId", "/session_id"]),
-            session_update_kind: string_pointer(&value, &["/update/sessionUpdate", "/update/session_update"]),
+            payload_json: serde_json::from_str::<serde::de::IgnoredAny>(payload).is_ok(),
         }
     }
-}
-
-fn string_pointer(value: &serde_json::Value, pointers: &[&str]) -> Option<String> {
-    pointers
-        .iter()
-        .find_map(|pointer| value.pointer(pointer).and_then(serde_json::Value::as_str))
-        .map(str::to_owned)
 }
 
 fn log_acp_initialize_start(init_budget: InitBudget) {
@@ -1618,7 +1604,6 @@ fn log_client_request(method: &str, body: &str) {
             method,
             payload_bytes = summary.payload_bytes,
             payload_json = summary.payload_json,
-            session_id = summary.session_id.as_deref().unwrap_or("none"),
             "[ACP] ->"
         );
     } else {
@@ -1627,7 +1612,6 @@ fn log_client_request(method: &str, body: &str) {
             method,
             payload_bytes = summary.payload_bytes,
             payload_json = summary.payload_json,
-            session_id = summary.session_id.as_deref().unwrap_or("none"),
             "[ACP] ->"
         );
     }
@@ -1643,7 +1627,6 @@ fn log_agent_response(method: &str, body: &str) {
             method,
             payload_bytes = summary.payload_bytes,
             payload_json = summary.payload_json,
-            session_id = summary.session_id.as_deref().unwrap_or("none"),
             "[ACP] <- ${method}"
         );
     } else {
@@ -1652,7 +1635,6 @@ fn log_agent_response(method: &str, body: &str) {
             method,
             payload_bytes = summary.payload_bytes,
             payload_json = summary.payload_json,
-            session_id = summary.session_id.as_deref().unwrap_or("none"),
             "[ACP] <- ${method}"
         );
     }
@@ -1666,7 +1648,6 @@ fn log_client_notify(method: &str, body: &str) {
         method,
         payload_bytes = summary.payload_bytes,
         payload_json = summary.payload_json,
-        session_id = summary.session_id.as_deref().unwrap_or("none"),
         "[ACP] -> ${method}"
     );
 }
@@ -1681,8 +1662,6 @@ fn log_agent_notify(method: &str, body: &str) {
             method,
             payload_bytes = summary.payload_bytes,
             payload_json = summary.payload_json,
-            session_id = summary.session_id.as_deref().unwrap_or("none"),
-            session_update_kind = summary.session_update_kind.as_deref().unwrap_or("none"),
             "[ACP] <- ${method}"
         );
     } else {
@@ -1691,29 +1670,17 @@ fn log_agent_notify(method: &str, body: &str) {
             method,
             payload_bytes = summary.payload_bytes,
             payload_json = summary.payload_json,
-            session_id = summary.session_id.as_deref().unwrap_or("none"),
-            session_update_kind = summary.session_update_kind.as_deref().unwrap_or("none"),
             "[ACP] <- ${method}"
         );
     }
 }
 
-/// Log that the tolerant transport layer absorbed a CodeBuddy dialect
-/// notification the stock ACP schema would otherwise `-32602`-reject.
-///
-/// Low-volume, production-diagnostic (`info`): once the layer absorbs a line
-/// the SDK never sees it, so the SDK's `-32602 warn` disappears — this restores
-/// that visibility. Records only the signal kind and non-sensitive correlation
-/// context (`session_id`, the sessionUpdate/compactType marker); never the
-/// compaction summary, prompt, tokens, or other payload.
-pub(super) fn log_acp_dialect_absorbed(kind: stream_event::AcpDialectSignalKind, line: &str) {
-    let (session_id, marker) = acp_dialect::absorbed_log_context(line);
+/// Log only the host's classified signal at the tolerant transport boundary.
+pub(super) fn log_acp_dialect_absorbed(kind: stream_event::AcpDialectSignalKind) {
     info!(
         direction = "agent_notify",
         method = "session/update",
         dialect_signal = ?kind,
-        session_id = session_id.as_deref().unwrap_or("none"),
-        marker = marker.as_deref().unwrap_or("none"),
         "[ACP] absorbed CodeBuddy dialect notification (tolerant layer); not forwarded to SDK"
     );
 }
@@ -1726,7 +1693,6 @@ fn log_agent_request(method: &str, body: &str) {
         method,
         payload_bytes = summary.payload_bytes,
         payload_json = summary.payload_json,
-        session_id = summary.session_id.as_deref().unwrap_or("none"),
         "[ACP] <- ${method}"
     );
 }
@@ -1739,7 +1705,6 @@ fn log_client_response(method: &str, body: &str) {
         method,
         payload_bytes = summary.payload_bytes,
         payload_json = summary.payload_json,
-        session_id = summary.session_id.as_deref().unwrap_or("none"),
         "[ACP] -> ${method}"
     );
 }
@@ -1971,8 +1936,8 @@ mod tests {
             "streaming chunk should NOT appear at info level: {captured}"
         );
         assert!(
-            captured.contains("current_mode_update"),
-            "non-streaming update should appear at info level: {captured}"
+            captured.lines().filter(|line| line.contains("agent_notify")).count() == 1,
+            "only the non-streaming update should appear at info level: {captured}"
         );
         assert!(
             !captured.contains("hidden stream text"),

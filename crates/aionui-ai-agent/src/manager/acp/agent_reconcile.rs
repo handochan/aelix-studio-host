@@ -96,7 +96,7 @@ impl AcpAgentManager {
                             warn!(
                                 conversation_id = %self.params.conversation_id,
                                 mode_id = %normalized,
-                                error = %e,
+                                error_code = ?crate::protocol::send_error::AgentSendError::from_acp_error_ref(&e).code(),
                                 "reconcile_session: set_mode hit SessionNotFound; aborting reconcile"
                             );
                             return Err(e);
@@ -104,7 +104,7 @@ impl AcpAgentManager {
                         error!(
                             conversation_id = %self.params.conversation_id,
                             mode_id = %normalized,
-                            error = %e,
+                            error_code = ?crate::protocol::send_error::AgentSendError::from_acp_error_ref(&e).code(),
                             "reconcile_session: set_mode failed"
                         );
                         continue;
@@ -117,7 +117,7 @@ impl AcpAgentManager {
                             warn!(
                                 conversation_id = %self.params.conversation_id,
                                 model_id = %model,
-                                error = %e,
+                                error_code = ?crate::protocol::send_error::AgentSendError::from_acp_error_ref(&e).code(),
                                 "reconcile_session: set_model hit SessionNotFound; aborting reconcile"
                             );
                             return Err(e);
@@ -125,7 +125,7 @@ impl AcpAgentManager {
                         error!(
                             conversation_id = %self.params.conversation_id,
                             model_id = %model,
-                            error = %e,
+                            error_code = ?crate::protocol::send_error::AgentSendError::from_acp_error_ref(&e).code(),
                             "reconcile_session: set_model failed"
                         );
                         continue;
@@ -211,7 +211,7 @@ impl AcpAgentManager {
                                     conversation_id = %self.params.conversation_id,
                                     config_id = %key,
                                     desired = %resolved_value,
-                                    error = %err,
+                                    error_code = ?crate::protocol::send_error::AgentSendError::from_acp_error_ref(&err).code(),
                                     "reconcile_session: set_config_option hit SessionNotFound; aborting reconcile"
                                 );
                                 return Err(err);
@@ -220,7 +220,7 @@ impl AcpAgentManager {
                                 conversation_id = %self.params.conversation_id,
                                 config_id = %key,
                                 desired = %resolved_value,
-                                error = %err,
+                                error_code = ?crate::protocol::send_error::AgentSendError::from_acp_error_ref(&err).code(),
                                 "reconcile_session: set_config_option failed; skipping"
                             );
                             continue;

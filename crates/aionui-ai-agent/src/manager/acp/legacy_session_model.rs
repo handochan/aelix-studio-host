@@ -136,7 +136,8 @@ fn parse_entries_lenient(value: &Value) -> Vec<LegacyModelEntry> {
                     None
                 }
                 Err(error) => {
-                    tracing::warn!(%error, "skipped malformed legacy model list entry");
+                    // The serde message can quote the peer's entry.
+                    tracing::warn!(error_category = ?error.classify(), "skipped malformed legacy model list entry");
                     None
                 }
             },

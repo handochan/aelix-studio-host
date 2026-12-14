@@ -228,13 +228,10 @@ async fn invalid_version_load_refusal_settles_without_peer_text_in_sdk_tracing()
         assert_eq!(response["details"], refusal_body(Value::Null));
 
         let log = String::from_utf8(trace.0.lock().unwrap().clone()).unwrap();
-        // The invariant is that no peer text reaches the trace, whether or not
-        // a legacy connection traces SDK frames. The HTTP details above show
-        // that the SDK received the Host-built refusal.
-        if initialize == "relay" {
-            // The protected connection disables the SDK's frame diagnostics.
-            assert!(!log.contains("Received JSON-RPC message"));
-        }
+        // No peer text reaches the trace. The HTTP details above show that
+        // the SDK received the Host-built refusal; no Host connection traces
+        // SDK frames.
+        assert!(!log.contains("Received JSON-RPC message"), "{initialize}");
         assert!(!log.contains("/private/bad-version-"));
     }
 }

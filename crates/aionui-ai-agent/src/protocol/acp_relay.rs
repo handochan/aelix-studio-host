@@ -3,6 +3,7 @@ mod inbound;
 mod pending;
 pub(super) use inbound::INVALID_PARAMS_STUB;
 pub(crate) use inbound::PeerLines;
+pub(super) use inbound::json as peer_json;
 pub(super) use pending::LOCAL_TIMEOUT;
 
 use std::collections::{HashMap, HashSet};

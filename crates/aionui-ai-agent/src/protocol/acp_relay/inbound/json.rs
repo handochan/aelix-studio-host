@@ -17,7 +17,9 @@ fn split(input: &str) -> Option<(&str, &str)> {
     Some((raw, tail.trim_start_matches(WHITESPACE)))
 }
 
-pub(super) fn fields(raw: &str) -> Option<BTreeMap<String, &str>> {
+/// The members of a JSON object, or `None` if it repeats a name or uses a
+/// serde_json private name.
+pub(in crate::protocol) fn fields(raw: &str) -> Option<BTreeMap<String, &str>> {
     let mut input = raw
         .trim_matches(WHITESPACE)
         .strip_prefix('{')?
@@ -40,7 +42,8 @@ pub(super) fn fields(raw: &str) -> Option<BTreeMap<String, &str>> {
     }
 }
 
-pub(super) fn batch(raw: &str) -> Option<Vec<&str>> {
+/// The raw text of each member of a JSON array.
+pub(in crate::protocol) fn batch(raw: &str) -> Option<Vec<&str>> {
     let mut input = raw
         .trim_matches(WHITESPACE)
         .strip_prefix('[')?

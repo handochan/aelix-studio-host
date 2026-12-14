@@ -4,7 +4,7 @@
 //! request once, with a Host parse error if its body cannot be typed. A
 //! rejected peer request is answered by a Host stub.
 mod codec;
-mod json;
+pub(in crate::protocol) mod json;
 mod rejection;
 
 use super::{
@@ -206,7 +206,7 @@ impl RelayConnection {
             .as_ref()
             .and_then(crate::protocol::acp_dialect::absorbed_kind)
         {
-            crate::protocol::acp::log_acp_dialect_absorbed(kind, &line);
+            crate::protocol::acp::log_acp_dialect_absorbed(kind);
             return Some(IncomingFrame::Dialect(kind));
         }
         Some(IncomingFrame::Sdk(acp_error_wire::other_peer(line, normalized)))

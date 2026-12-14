@@ -153,10 +153,11 @@ impl TerminalRegistry {
             .chain(params.args.iter().map(String::as_str))
             .collect::<Vec<_>>()
             .join(" ");
+        // The agent supplies the command line; it stays out of the log.
         info!(
             conversation_id = %self.label,
             terminal_id = %id,
-            command = %command_line,
+            args = params.args.len(),
             "client terminal created"
         );
 

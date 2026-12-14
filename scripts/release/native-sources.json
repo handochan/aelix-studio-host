@@ -510,48 +510,39 @@
       }
     },
     {
-      "buildScriptsSha256": "0ca3504525a3b556497a0a5952b0a210465715c1640e5fb1148433a7454b562c",
+      "buildScriptsSha256": "e0685e8ae3f4668756fad10e63b2243da8612b362e56e644eae4d8138b6f455e",
       "components": [
         {
           "component": "SQLite C amalgamation",
-          "licenseConditions": "Public-domain copyright disclaimer and blessing in sqlite3/sqlite3.c; no substitution with Unlicense.",
+          "licenseConditions": "Public-domain copyright disclaimers and blessings in sqlite3/sqlite3.c and the packaged WASI VFS sample.",
           "notices": [
             {
-              "endLine": 39,
+              "endLine": 42,
               "path": "sqlite3/sqlite3.c",
               "sha256": "85a5af182b96fd6917f6807346148632860816c1a180f3fe09f2ee8fa0fa2e1e",
-              "startLine": 29
+              "startLine": 32
+            },
+            {
+              "endLine": 10,
+              "path": "sqlite3/wasm32-wasi-vfs.c",
+              "sha256": "72ed025aac6eb4de7b0da1a0aee6f3cbfb8cb394136c4313338939e6ea9a10e8",
+              "startLine": 1
             }
           ],
           "sourcePrefixes": [
             ""
           ],
-          "sourceSha256": "4a99fb76c3002f6337e0591ed361048d1d9ab9e494ec55d6943aec161a50d38e",
-          "version": "3.46.0"
-        },
-        {
-          "component": "SQLCipher alternative",
-          "licenseConditions": "BSD-style conditions in sqlcipher/LICENSE; disabled alternatives are retained in source inventory.",
-          "notices": [
-            {
-              "path": "sqlcipher/LICENSE",
-              "sha256": "ea4fcb309f14a22065e1ea45362d494d320012249ed865fe9c7c0946db754131"
-            }
-          ],
-          "sourcePrefixes": [
-            "sqlcipher/"
-          ],
-          "sourceSha256": "6de58a37e444da3c2c9e9edd76eff202ff4578aaef0f580148a3660ed1610eb1",
-          "version": "packaged snapshot in libsqlite3-sys 0.30.1"
+          "sourceSha256": "2c246f313eedce0986548abb1fd60ddb6084374b8b22cb979fd5eb96cbd3652b",
+          "version": "3.54.1"
         }
       ],
       "crate": "libsqlite3-sys",
       "links": "sqlite3",
-      "nativeFileCount": 9,
-      "nativeFilesSha256": "4a99fb76c3002f6337e0591ed361048d1d9ab9e494ec55d6943aec161a50d38e",
-      "packagedFilesSha256": "3e6c75aeeb7077862abcf05ab150b4287fe7e886a69dee3cc29d67f58518d172",
-      "sourceArchiveSha256": "2e99fb7a497b1e3339bc746195567ed8d3e24945ecd636e3619d20b9de9e9149",
-      "version": "0.30.1"
+      "nativeFileCount": 6,
+      "nativeFilesSha256": "2c246f313eedce0986548abb1fd60ddb6084374b8b22cb979fd5eb96cbd3652b",
+      "packagedFilesSha256": "13336b3757cbe8ff6069a42776d03d25028b5ef19b659b43f6ed9ebacb52dd0c",
+      "sourceArchiveSha256": "14a5f01b87b92705d07b433c06f96cbc764637d81a0bffb5734ce17cf0f9a2b3",
+      "version": "0.39.1"
     },
     {
       "buildScriptsSha256": "e0df0ce1c7ada894df91b96960a9caf7d425e5c7287a779be4e6b314d0e5c644",

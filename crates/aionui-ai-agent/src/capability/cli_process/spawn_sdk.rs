@@ -4,7 +4,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Child;
 use tokio::sync::{Mutex, watch};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info};
 
 use crate::error::AgentError;
 
@@ -97,7 +97,7 @@ impl CliAgentProcess {
 
         let (exit_tx, exit_rx) = watch::channel(None);
 
-        // Background task: read stderr → ring buffer + log
+        // Keep peer stderr in the ring buffer for classification, never in tracing.
         let stderr_buffer = Arc::new(Mutex::new(String::new()));
         let stderr_buf_clone = Arc::clone(&stderr_buffer);
         let stderr_handle = tokio::spawn(async move {
@@ -106,10 +106,6 @@ impl CliAgentProcess {
             let mut lines = reader.lines();
 
             while let Ok(Some(line)) = lines.next_line().await {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    warn!(pid, stderr = trimmed, "CLI process stderr");
-                }
                 let mut buf = stderr_buf_clone.lock().await;
                 buf.push_str(&line);
                 buf.push('\n');

@@ -97,8 +97,9 @@ pending session-open request ID completes the request with a host-authored
 settles even when the peer sends no replacement reply.
 
 The Host admits each stdout line of an Aelix peer at one boundary, before the
-SDK, transcript handling or dialect logging receives any of it. This holds
-whether or not SDK frame tracing is enabled on the connection. The builtin
+SDK, transcript handling or dialect logging receives any of it. No Host
+connection emits the SDK's own diagnostics, whatever the log filter; the
+Host's events inside the SDK connection keep their usual routing. The builtin
 launch is an Aelix peer from spawn. A generic connection holds a bounded
 prelude until its correlated initialize result. An `aelix-acp` result, or a
 result the Host cannot read, discards the prelude and makes the connection an

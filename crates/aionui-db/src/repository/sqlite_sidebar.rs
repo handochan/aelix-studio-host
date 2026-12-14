@@ -70,7 +70,10 @@ impl ISidebarStore for SqliteSidebarStore {
              FROM conversations c \
              WHERE user_id = ? AND {archived} AND {HEALTH_CHECK_KEEP} AND {PUBLISHED_FORK_OR_CONVERSATION}"
         );
-        let rows = sqlx::query(&sql).bind(user_id).fetch_all(&self.pool).await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(user_id)
+            .fetch_all(&self.pool)
+            .await?;
 
         Ok(rows
             .into_iter()
@@ -94,7 +97,10 @@ impl ISidebarStore for SqliteSidebarStore {
              FROM teams \
              WHERE user_id = ? AND {archived}"
         );
-        let rows = sqlx::query(&sql).bind(user_id).fetch_all(&self.pool).await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(user_id)
+            .fetch_all(&self.pool)
+            .await?;
 
         Ok(rows
             .into_iter()
@@ -145,7 +151,7 @@ impl ISidebarStore for SqliteSidebarStore {
              WHERE user_id = ? AND {archived} AND {HEALTH_CHECK_KEEP} AND {PUBLISHED_FORK_OR_CONVERSATION} AND id IN ({})",
             placeholders(ids.len())
         );
-        let mut query = sqlx::query_as::<_, ConversationRow>(&sql);
+        let mut query = sqlx::query_as::<_, ConversationRow>(sqlx::AssertSqlSafe(sql));
         query = query.bind(user_id);
         for id in ids {
             query = query.bind(id);
