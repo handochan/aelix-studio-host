@@ -290,6 +290,12 @@ impl AgentInstance {
         self.as_task().supports_midturn_delivery()
     }
 
+    /// Whether a new prompt would be refused before it reaches the agent. Only
+    /// the protected ACP relay refuses after an unconfirmed idle Stop.
+    pub fn refuses_prompts(&self) -> bool {
+        matches!(self, Self::Acp(m) if m.refuses_prompts())
+    }
+
     /// Send a user message to the agent.
     pub async fn send_message(&self, data: SendMessageData) -> Result<(), AgentSendError> {
         self.as_task().send_message(data).await

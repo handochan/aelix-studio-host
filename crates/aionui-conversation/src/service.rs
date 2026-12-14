@@ -852,13 +852,19 @@ impl ConversationService {
             None => self.static_supports_midturn_delivery(conversation_id).await,
         };
 
-        self.runtime_state.summary_from_parts(
+        let mut summary = self.runtime_state.summary_from_parts(
             conversation_id,
             task_status,
             has_task,
             pending_confirmations,
             supports_midturn_delivery,
-        )
+        );
+        // After an unconfirmed protected Stop the binding refuses prompts
+        // until Restart replaces it. Do not advertise a Send that would fail.
+        if agent.as_ref().is_some_and(AgentInstance::refuses_prompts) {
+            summary.can_send_message = false;
+        }
+        summary
     }
 
     /// Backend-static `supports_midturn_delivery` for a conversation with no

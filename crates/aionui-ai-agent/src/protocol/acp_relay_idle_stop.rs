@@ -37,6 +37,16 @@ impl IdleStop {
         })
     }
 
+    /// Waiters are refused rather than held once the outcome failed or its
+    /// deadline passed. A late confirmation can still settle the receipt.
+    fn unconfirmed(&self) -> bool {
+        match &*self.result.borrow() {
+            Some(Ok(())) => false,
+            Some(Err(_)) => true,
+            None => Instant::now() >= self.deadline,
+        }
+    }
+
     pub(super) fn fail(&self, reason: RelayError) {
         self.result.send_if_modified(|outcome| {
             if outcome.is_some() {
@@ -211,6 +221,12 @@ impl RelayConnection {
         let session = self.session.lock().unwrap();
         session.binding.as_ref().filter(|(bound, _)| bound == sid)?;
         session.idle_stop.as_ref()?.receipt()
+    }
+
+    /// The live binding refuses new prompts after an unconfirmed idle Stop.
+    pub(crate) fn refuses_prompts(&self) -> bool {
+        let session = self.session.lock().unwrap();
+        session.binding.is_some() && session.idle_stop.as_ref().is_some_and(IdleStop::unconfirmed)
     }
 }
 

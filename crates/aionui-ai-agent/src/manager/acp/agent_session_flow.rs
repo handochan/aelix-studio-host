@@ -886,9 +886,10 @@ struct TurnObservations {
 }
 
 fn prompt_was_rejected(error: &AcpError, rx: &mut tokio::sync::broadcast::Receiver<AgentStreamEvent>) -> bool {
-    // Only the pre-SDK connection check returns NotConnected. A loss after
-    // handoff is PromptOutcomeUnknown and cannot restore the prelude.
-    if matches!(error, AcpError::NotConnected) {
+    // Only the pre-SDK connection check returns NotConnected, and only the
+    // pre-SDK Stop fence returns CancellationUnconfirmed. A loss after handoff
+    // is PromptOutcomeUnknown and cannot restore the prelude.
+    if matches!(error, AcpError::NotConnected | AcpError::CancellationUnconfirmed) {
         return true;
     }
     // Require an explicit request rejection and disqualify it if the peer
@@ -1756,6 +1757,10 @@ mod tests {
     fn prelude_restoration_distinguishes_pre_sdk_failure_from_unknown_delivery() {
         let (_tx, mut rx) = broadcast::channel::<AgentStreamEvent>(8);
         assert!(super::prompt_was_rejected(&super::AcpError::NotConnected, &mut rx));
+        assert!(super::prompt_was_rejected(
+            &super::AcpError::CancellationUnconfirmed,
+            &mut rx
+        ));
         assert!(!super::prompt_was_rejected(&super::AcpError::AuthRequired, &mut rx));
         assert!(!super::prompt_was_rejected(
             &super::AcpError::PromptOutcomeUnknown,

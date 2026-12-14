@@ -516,3 +516,226 @@ async fn idle_stop_waits_for_every_admitted_request_and_a_delimited_cancel_reply
     assert!(relay.classify_incoming(reply).is_none());
     waiting.await.unwrap();
 }
+
+/// A live binding with one manual write whose first byte reached the pipe,
+/// stopped while idle. Returns the receipt and the cancel's RPC ID after its LF.
+async fn stopped_with_started_write(
+    relay: &RelayConnection,
+    write: i64,
+) -> (crate::protocol::acp_relay::ManualStopWait, Value) {
+    use crate::protocol::acp_relay::OutgoingFrame;
+    use std::task::Poll;
+
+    let mut meta = None;
+    let open = relay.prepare_open(&mut meta, None);
+    relay.opened(SessionId::new("saved"), open, meta.as_ref());
+    let (tx, mut rx) = mpsc::channel(2);
+    relay.approvals.attach_writer(tx.downgrade());
+    let id: RequestId = serde_json::from_value(json!(write)).unwrap();
+    relay.dispatch(selection(relay), admission(), |_| id.clone()).unwrap();
+    let OutgoingFrame::Relay(frame) = relay
+        .outgoing(json!({"id":write,"method":"_aelix/session/selections/set"}).to_string())
+        .unwrap()
+    else {
+        panic!("expected H1 frame")
+    };
+    assert!(matches!(
+        relay.first_write(&id, frame.generation, || Poll::Ready(Ok(1))),
+        Some(Poll::Ready(Ok(1)))
+    ));
+    let stop = relay.stop_idle_approvals().unwrap();
+    let cancel = rx.recv().await.unwrap();
+    let cancel_id = serde_json::from_str::<Value>(&cancel.line).unwrap()["id"].clone();
+    let (mut writer, mut peer) = tokio::io::duplex(1024);
+    cancel
+        .idle_cancel
+        .unwrap()
+        .write(&mut writer, relay, &cancel.line)
+        .await
+        .unwrap();
+    let mut bytes = vec![0; cancel.line.len()];
+    peer.read_exact(&mut bytes).await.unwrap();
+    assert!(rx.try_recv().is_err());
+    (stop, cancel_id)
+}
+
+fn selection(relay: &RelayConnection) -> aionui_api_types::AcpExtensionRequest {
+    aionui_api_types::AcpExtensionRequest {
+        binding_id: relay.discovery().unwrap().binding_id,
+        method: "_aelix/session/selections/set".into(),
+        payload: Default::default(),
+    }
+}
+
+#[tokio::test]
+async fn unconfirmed_idle_stop_refuses_writes_and_prompts_until_replacement() {
+    use crate::protocol::acp_relay::RelayError;
+
+    let sid = SessionId::new("saved");
+    for (reply, reason) in [
+        (
+            json!({"error":{"code":-32603,"message":"Native cancel failed"}}),
+            RelayError::Agent(-32603),
+        ),
+        (json!({"result":{"cancelled":true}}), RelayError::TransportUnknown),
+    ] {
+        let relay = connected();
+        let (stop, cancel_id) = stopped_with_started_write(&relay, 71).await;
+        // The captured write settles normally. Only the cancel reply fails.
+        relay.classify_incoming(json!({"jsonrpc":"2.0","id":71,"result":{"withdrawn":true}}).to_string());
+        let mut frame = reply.clone();
+        frame["jsonrpc"] = json!("2.0");
+        frame["id"] = cancel_id;
+        assert!(relay.classify_incoming(frame.to_string()).is_none());
+        assert_eq!(stop.wait().await, Err(reason), "{reply}");
+        assert!(relay.refuses_prompts());
+        assert_eq!(relay.prompt_stop_wait(&sid).unwrap().wait().await, Err(reason));
+        assert_eq!(
+            relay.manual_write_wait(&selection(&relay)).unwrap().wait().await,
+            Err(reason)
+        );
+        assert!(matches!(
+            relay.dispatch(selection(&relay), admission(), |_| panic!(
+                "refused write reached the SDK"
+            )),
+            Err(RelayError::Unavailable)
+        ));
+        let repeated = relay.stop_idle_approvals().expect("a second Stop shares the receipt");
+        assert_eq!(repeated.wait().await, Err(reason));
+
+        let mut meta = None;
+        let open = relay.prepare_open(&mut meta, None);
+        relay.opened(sid.clone(), open, meta.as_ref());
+        assert!(!relay.refuses_prompts(), "replacement admits prompts");
+        assert!(relay.prompt_stop_wait(&sid).is_none());
+        assert!(relay.manual_write_wait(&selection(&relay)).is_none());
+        let fresh: RequestId = serde_json::from_value(json!(72)).unwrap();
+        relay
+            .dispatch(selection(&relay), admission(), |_| fresh.clone())
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn idle_stop_fails_when_a_captured_write_is_lost() {
+    use crate::protocol::acp_relay::RelayError;
+
+    let sid = SessionId::new("saved");
+    let relay = connected();
+    let (stop, cancel_id) = stopped_with_started_write(&relay, 73).await;
+    // The SDK lost the started write, so its outcome is unknown.
+    relay.discard_request(&serde_json::from_value(json!(73)).unwrap());
+    assert!(
+        relay
+            .classify_incoming(json!({"jsonrpc":"2.0","id":cancel_id,"result":{}}).to_string())
+            .is_none()
+    );
+    assert_eq!(stop.wait().await, Err(RelayError::TransportUnknown));
+    assert!(relay.refuses_prompts());
+    assert_eq!(
+        relay.prompt_stop_wait(&sid).unwrap().wait().await,
+        Err(RelayError::TransportUnknown)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_stop_deadline_refuses_until_a_late_confirmation() {
+    use crate::protocol::acp_relay::{DEADLINE, RelayError};
+
+    let sid = SessionId::new("saved");
+    let relay = connected();
+    let (stop, cancel_id) = stopped_with_started_write(&relay, 81).await;
+    assert!(!relay.refuses_prompts(), "a pending Stop holds rather than refuses");
+    tokio::time::advance(DEADLINE).await;
+    assert!(relay.refuses_prompts());
+    let bound = std::time::Duration::from_secs(1);
+    assert_eq!(
+        tokio::time::timeout(bound, stop.wait()).await,
+        Ok(Err(RelayError::DeadlineUnknown))
+    );
+    let prompt = relay.prompt_stop_wait(&sid).expect("prompt is refused, not admitted");
+    assert_eq!(
+        tokio::time::timeout(bound, prompt.wait()).await,
+        Ok(Err(RelayError::DeadlineUnknown))
+    );
+    let repeated = relay
+        .stop_idle_approvals()
+        .expect("a second Stop returns the expired receipt");
+    assert_eq!(
+        tokio::time::timeout(bound, repeated.wait()).await,
+        Ok(Err(RelayError::DeadlineUnknown))
+    );
+    // A late confirmation with the captured reply still settles the receipt.
+    assert!(
+        relay
+            .classify_incoming(json!({"jsonrpc":"2.0","id":cancel_id,"result":{}}).to_string())
+            .is_none()
+    );
+    relay.classify_incoming(json!({"jsonrpc":"2.0","id":81,"result":{"withdrawn":true}}).to_string());
+    assert!(!relay.refuses_prompts());
+    assert!(relay.prompt_stop_wait(&sid).is_none());
+    assert!(relay.manual_write_wait(&selection(&relay)).is_none());
+    let fresh: RequestId = serde_json::from_value(json!(82)).unwrap();
+    relay
+        .dispatch(selection(&relay), admission(), |_| fresh.clone())
+        .unwrap();
+}
+
+#[tokio::test]
+async fn idle_stop_reports_a_revoked_unsent_write_as_unavailable() {
+    use crate::protocol::acp_relay::RelayError;
+    use futures_util::SinkExt as _;
+
+    struct HeldLock;
+    impl aionui_db::AcpRelayWriteLock for HeldLock {}
+
+    let relay = Arc::new(connected());
+    let mut meta = None;
+    let open = relay.prepare_open(&mut meta, None);
+    relay.opened(SessionId::new("saved"), open, meta.as_ref());
+    // Park the write in its database fence, before its first byte.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let fence = {
+        let entered = entered.clone();
+        move || {
+            let entered = entered.clone();
+            async move {
+                entered.notify_one();
+                std::future::pending::<()>().await;
+                Ok::<_, aionui_db::DbError>(aionui_db::AcpRelayWriteFence::Granted(Box::new(HeldLock)))
+            }
+        }
+    };
+    let admission = admission().with_database_fence(fence);
+    let call = relay
+        .dispatch(selection(&relay), admission, |_| RequestId::Number(91))
+        .unwrap();
+    let (writer, mut peer) = tokio::io::duplex(1024);
+    let (local, _completion) = mpsc::unbounded_channel();
+    let (sink, driver) = super::super::acp_relay_writer::sink_with_reverse(
+        writer,
+        relay.clone(),
+        local,
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        mpsc::channel(1).1,
+    );
+    let mut sink = Box::pin(sink);
+    sink.send(json!({"jsonrpc":"2.0","id":91,"method":"_aelix/session/selections/set","params":{}}).to_string())
+        .await
+        .unwrap();
+    entered.notified().await;
+    assert!(
+        relay.stop_idle_approvals().is_none(),
+        "nothing reached the pipe, so no cancel is sent"
+    );
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(2), call.reply)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply, Err(RelayError::Unavailable), "the binding did not change");
+    drop(sink);
+    driver.await.unwrap();
+    let mut received = Vec::new();
+    peer.read_to_end(&mut received).await.unwrap();
+    assert!(received.is_empty(), "the revoked write reached the pipe");
+}

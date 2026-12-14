@@ -57,6 +57,7 @@ fn acp_error_to_api_error(err: AcpError) -> ApiError {
             }
         }
         AcpError::NotConnected | AcpError::PromptOutcomeUnknown => ApiError::BadGateway(acp_error_public_message(&err)),
+        AcpError::CancellationUnconfirmed => ApiError::Conflict(acp_error_public_message(&err)),
         AcpError::InitTimeout { .. } => ApiError::BadGateway(acp_error_public_message(&err)),
         // Short config/mode/model RPC timeout: connection is alive, the agent
         // just did not answer in time. Surface as a retryable Timeout so the
@@ -83,6 +84,9 @@ fn acp_error_public_message(err: &AcpError) -> String {
         }
         AcpError::NotConnected => "ACP protocol is not connected.".to_owned(),
         AcpError::PromptOutcomeUnknown => "The prompt was sent, but its outcome is unknown.".to_owned(),
+        AcpError::CancellationUnconfirmed => {
+            "The previous Stop is unconfirmed; restart the Agent before sending.".to_owned()
+        }
         AcpError::InitTimeout { .. } => "Agent initialization timed out.".to_owned(),
         AcpError::RequestTimeout { .. } => "Agent did not respond to the request in time.".to_owned(),
     }
@@ -141,6 +145,7 @@ mod tests {
             ),
             (AcpError::NotConnected, StatusCode::BAD_GATEWAY),
             (AcpError::PromptOutcomeUnknown, StatusCode::BAD_GATEWAY),
+            (AcpError::CancellationUnconfirmed, StatusCode::CONFLICT),
             (AcpError::InitTimeout { timeout_secs: 30 }, StatusCode::BAD_GATEWAY),
         ];
 

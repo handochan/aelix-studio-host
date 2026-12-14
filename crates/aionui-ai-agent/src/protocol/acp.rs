@@ -435,14 +435,17 @@ impl AcpProtocol {
         // existing retry policy. After handoff there is no delivery receipt:
         // connection loss cannot prove that the agent did not execute it.
         self.ensure_connected()?;
+        // Hold a prompt behind a protected idle Stop on this binding. An
+        // unconfirmed outcome is a host refusal: nothing reaches the agent.
         if let Some(stop) = self.relay.prompt_stop_wait(&req.session_id) {
             let settled = stop.wait().await;
             if gate.is_stopped() {
                 return Ok(None);
             }
-            settled.map_err(|_| AcpError::InvalidRequest {
-                message: "Previous protected session cancellation is unconfirmed".into(),
-            })?;
+            if let Err(reason) = settled {
+                tracing::warn!(?reason, "Prompt refused after an unconfirmed protected Stop");
+                return Err(AcpError::CancellationUnconfirmed);
+            }
         }
         let method = AGENT_METHOD_NAMES.session_prompt;
         if !self.private_peer_diagnostics() {
@@ -638,6 +641,10 @@ impl AcpProtocol {
         request: &aionui_api_types::AcpExtensionRequest,
     ) -> Option<acp_relay::ManualStopWait> {
         self.relay.manual_write_wait(request)
+    }
+
+    pub(crate) fn refuses_prompts(&self) -> bool {
+        self.relay.refuses_prompts()
     }
 
     pub(crate) fn stop_bound_approvals(&self) {

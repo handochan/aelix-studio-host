@@ -1897,6 +1897,12 @@ impl AcpAgentManager {
         self.protocol.manual_write_wait(request)
     }
 
+    /// Prompts are refused until the binding is replaced or a late
+    /// confirmation settles the previous protected Stop.
+    pub fn refuses_prompts(&self) -> bool {
+        self.protocol.refuses_prompts()
+    }
+
     pub fn stop_bound_approvals(&self) {
         self.protocol.stop_bound_approvals();
     }

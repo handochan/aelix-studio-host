@@ -260,7 +260,9 @@ async fn write_relay(
                 continue;
             }
             _ = tokio::time::sleep_until(deadline) => Err(RelayError::DeadlineUnknown),
-            _ = frame.revoked.cancelled() => Err(RelayError::StaleBinding),
+            // An idle Stop withdrew this write before its first byte. Nothing
+            // was sent, and the binding is unchanged.
+            _ = frame.revoked.cancelled() => Err(RelayError::Unavailable),
             result = admission.acquire() => result,
         };
         let lock = match lock {
@@ -309,6 +311,8 @@ async fn write_relay(
             None => {
                 let reason = if admission.browser.as_ref().is_some_and(|guard| !guard.valid()) {
                     RelayError::AuthorizationRevoked
+                } else if frame.revoked.is_cancelled() {
+                    RelayError::Unavailable
                 } else {
                     RelayError::StaleBinding
                 };

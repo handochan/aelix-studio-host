@@ -14,11 +14,17 @@ pending = {}
 held_write = held_cancel = None
 stalled = (root / "hold-stop-settlement").exists()
 profile = "_aelix/session/profiles/use"
+tools = "_aelix/session/tools/set-active"
 legacy = (root / "legacy-id").exists()
 
 
 def send(**frame):
     print(json.dumps({"jsonrpc": "2.0", **frame}), flush=True)
+
+
+def record(name, value):
+    with (root / name).open("a") as f:
+        print(value, file=f)
 
 
 def legacy_card(tool_id):
@@ -52,7 +58,7 @@ for raw in sys.stdin.buffer:
         send(id=rpc, result={"protocolVersion": 1, "agentInfo": {"name": "aelix-acp", "version": "test"},
                              "agentCapabilities": {"loadSession": True, "_meta": {
                                  **({} if legacy else {tag: {"version": 1}}),
-                                 relay: {"version": 1, "requests": [select, profile, barrier], "notifications": []}}}})
+                                 relay: {"version": 1, "requests": [select, profile, tools, barrier], "notifications": []}}}})
     elif method == "session/load" and legacy:
         binding = params["_meta"][relay]["bindingId"]
         assert tag not in params["_meta"]
@@ -67,7 +73,11 @@ for raw in sys.stdin.buffer:
         binding = params["_meta"][relay]["bindingId"]
         assert tag not in params["_meta"]
         card(rpc, "profile-reselection", "load", {"_meta": {relay: {"bindingId": binding}}})
+    elif method == tools:
+        record("h1-frames", method)
+        send(id=rpc, result={"accepted": True})
     elif method in (select, profile):
+        record("h1-frames", method)
         if stalled and (held_write is not None or held_cancel is not None):
             send(id=rpc, result={"accepted": False, "reason": "busy"})
             continue
@@ -77,6 +87,9 @@ for raw in sys.stdin.buffer:
         if not params["payload"].get("beforeCard"):
             purpose = "project-file-create" if method == select else "profile-reselection"
             card(rpc, purpose, params["_meta"][tag]["operation"], {"finished": True})
+    elif method == "session/cancel" and rpc is None:
+        # A turn Stop is the standard notification and has no reply.
+        record("notified-cancels", params["sessionId"])
     elif method == "session/cancel" and held_write is not None:
         assert rpc is not None and params == {"sessionId": session}
         held_cancel = rpc
@@ -89,16 +102,23 @@ for raw in sys.stdin.buffer:
             outer, _, _ = pending.pop(request)
             send(method="$/cancel_request", params={"requestId": request})
             send(id=outer, result={"withdrawn": True})
-        send(id=rpc, result={})
+        override = root / "cancel-reply"
+        send(id=rpc, **(json.loads(override.read_text()) if override.exists() else {"result": {}}))
+    elif method == "session/prompt":
+        record("prompts", params["sessionId"])
+        send(id=rpc, result={"stopReason": "end_turn"})
     elif method == barrier:
         release = params["payload"].get("release")
         if release == "write":
             assert held_write is not None
             send(id=held_write, result={"withdrawn": True})
             held_write = None
-        if release == "cancel":
+        if release in ("cancel", "cancel-error"):
             assert held_cancel is not None
-            send(id=held_cancel, result={})
+            if release == "cancel":
+                send(id=held_cancel, result={})
+            else:
+                send(id=held_cancel, error={"code": -32603, "message": "Native cancel failed"})
             held_cancel = None
         if params["payload"].get("withdraw"):
             for request in list(pending):

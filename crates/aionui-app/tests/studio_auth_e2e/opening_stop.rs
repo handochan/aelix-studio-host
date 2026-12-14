@@ -478,3 +478,6 @@ async fn wait_marker(path: &Path) {
     .await
     .expect("peer reached the requested checkpoint");
 }
+
+#[path = "idle_stop.rs"]
+mod idle_stop;

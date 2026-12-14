@@ -174,6 +174,10 @@ pub enum AcpError {
     /// a response. Execution may already have happened; never replay this turn.
     PromptOutcomeUnknown,
 
+    /// The host withheld the prompt: the agent did not confirm the previous
+    /// protected Stop on this binding. Nothing reached the agent.
+    CancellationUnconfirmed,
+
     /// Initialize handshake timed out.
     InitTimeout { timeout_secs: u64 },
 
@@ -273,6 +277,9 @@ impl std::fmt::Display for AcpError {
             AcpError::NotConnected => f.write_str("ACP protocol not connected"),
             AcpError::PromptOutcomeUnknown => {
                 f.write_str("The prompt was sent, but the Agent connection was lost and its outcome is unknown")
+            }
+            AcpError::CancellationUnconfirmed => {
+                f.write_str("The host did not send this prompt because the Agent never confirmed the previous Stop")
             }
             AcpError::InitTimeout { timeout_secs } => {
                 write!(f, "Initialize handshake timed out after {timeout_secs}s")

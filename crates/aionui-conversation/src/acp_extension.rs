@@ -462,9 +462,12 @@ fn response(
     call: &RelayCall,
     reply: Result<Result<serde_json::Value, RelayError>, tokio::sync::oneshot::error::RecvError>,
 ) -> Result<serde_json::Value, RelayError> {
+    // The writer reports these only before the first byte: nothing was sent.
     if matches!(
         reply,
-        Ok(Err(RelayError::AuthorizationRevoked | RelayError::StaleBinding))
+        Ok(Err(RelayError::AuthorizationRevoked
+            | RelayError::StaleBinding
+            | RelayError::Unavailable))
     ) {
         return reply.unwrap();
     }
