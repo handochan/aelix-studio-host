@@ -319,8 +319,13 @@ async fn spawn_and_connect_acp_once(
                 // reaches the client ("stderr intentionally NOT included — may
                 // carry secrets", `protocol::error`).
                 let stderr = process.peek_stderr_tail(STARTUP_STDERR_PEEK_LINES).await;
+                // An Aelix initialize error keeps only its code, so the Host
+                // classification is the cause this line must retain.
+                let (error_kind, code) = e.diagnostic_class();
                 error!(
                     conversation_id = %params.conversation_id,
+                    error_kind,
+                    code,
                     error = %ErrorChain(&e),
                     stderr = %stderr,
                     "Failed to establish ACP protocol connection"

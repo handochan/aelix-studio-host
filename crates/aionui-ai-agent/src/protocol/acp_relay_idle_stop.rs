@@ -72,24 +72,18 @@ impl IdleStop {
         }
     }
 
-    pub(super) fn cancel_reply(&mut self, id: &RequestId, line: &str) -> bool {
-        if &self.cancel_id != id {
+    /// Count the cancel's reply once, after inbound admission checked its
+    /// envelope. A reply before the cancel's LF, or a repeated one, counts
+    /// for nothing.
+    fn cancel_reply(&mut self, reply: Result<Value, RelayError>) -> bool {
+        if !self.cancel_written || self.cancel_replied {
             return false;
         }
-        if self.cancel_written && !self.cancel_replied {
-            let reply = if line.len() <= EXT_FRAME_LIMIT {
-                decode_reply(line)
-            } else {
-                Err(RelayError::TransportUnknown)
-            };
-            match reply {
-                Ok(Value::Object(fields)) if fields.is_empty() => {
-                    self.cancel_replied = true;
-                    self.check_settled();
-                }
-                Err(error) => self.fail(error),
-                Ok(_) => self.fail(RelayError::TransportUnknown),
-            }
+        self.cancel_replied = true;
+        match reply {
+            Ok(Value::Object(fields)) if fields.is_empty() => self.check_settled(),
+            Err(error) => self.fail(error),
+            Ok(_) => self.fail(RelayError::TransportUnknown),
         }
         true
     }
@@ -169,7 +163,7 @@ impl RelayConnection {
             line: json!({"jsonrpc":"2.0","id":cancel_id,"method":"session/cancel","params":{"sessionId":sid}})
                 .to_string()
                 + "\n",
-            prompt_id: None,
+            request_id: None,
             manual: None,
             idle_cancel: Some(IdleCancelFrame {
                 id: cancel_id.clone(),
@@ -227,6 +221,32 @@ impl RelayConnection {
     pub(crate) fn refuses_prompts(&self) -> bool {
         let session = self.session.lock().unwrap();
         session.binding.is_some() && session.idle_stop.as_ref().is_some_and(IdleStop::unconfirmed)
+    }
+
+    pub(super) fn is_idle_cancel(&self, id: &RequestId) -> bool {
+        let session = self.session.lock().unwrap();
+        session.idle_stop.as_ref().is_some_and(|stop| &stop.cancel_id == id)
+    }
+
+    /// `None` when `id` names no idle cancel; otherwise whether the admitted
+    /// reply counted.
+    pub(super) fn idle_cancel_reply(
+        &self,
+        id: &RequestId,
+        reply: impl FnOnce() -> Result<Value, RelayError>,
+    ) -> Option<bool> {
+        let mut session = self.session.lock().unwrap();
+        let stop = session.idle_stop.as_mut().filter(|stop| &stop.cancel_id == id)?;
+        Some(stop.cancel_reply(reply()))
+    }
+
+    /// An extension request left the wire: end its approval operation and
+    /// settle it in a captured idle Stop.
+    pub(super) fn extension_retired(&self, id: &RequestId, outcome: &Result<Value, RelayError>) {
+        self.approvals.end_operation(id);
+        if let Some(stop) = self.session.lock().unwrap().idle_stop.as_mut() {
+            stop.write_settled(id, outcome);
+        }
     }
 }
 

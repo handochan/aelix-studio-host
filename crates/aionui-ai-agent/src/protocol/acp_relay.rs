@@ -1,4 +1,10 @@
 //! Host-side ACP session relay. Feature payloads stay opaque at this boundary.
+mod inbound;
+mod pending;
+pub(super) use inbound::INVALID_PARAMS_STUB;
+pub(crate) use inbound::PeerLines;
+pub(super) use pending::LOCAL_TIMEOUT;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -110,13 +116,17 @@ pub(crate) struct RelayConnection {
     pub(crate) candidate: bool,
     pub(super) offer_host_bytes: bool,
     requests: OnceLock<Vec<String>>,
-    aelix_peer: AtomicBool,
+    aelix_peer: OnceLock<bool>,
+    bootstrap_prelude: Mutex<Vec<String>>,
     host_bytes: AtomicBool,
     pub(crate) approvals: Arc<super::bound_approval::BoundApprovals>,
     session: Mutex<RelaySession>,
     wire: Mutex<HashMap<RequestId, WireRequest>>,
-    standard_pending: Mutex<HashSet<RequestId>>,
+    standard_pending: Mutex<HashMap<RequestId, pending::PendingStandard>>,
+    pending_changed: tokio::sync::Notify,
+    pub(super) local_incoming: OnceLock<tokio::sync::mpsc::UnboundedSender<std::io::Result<String>>>,
     input_history: Arc<AcpInputHistory>,
+    rejections: inbound::Rejections,
 }
 
 struct RelaySession {
@@ -243,8 +253,8 @@ impl AcpInputHistory {
 }
 
 pub(super) enum IncomingFrame {
+    Dialect(super::events::AcpDialectSignalKind),
     Sdk(String),
-    StandardReply(RequestId, String),
     Reverse(ReverseRequest),
 }
 
@@ -265,7 +275,7 @@ pub(super) struct RelayFrame {
 pub(super) struct StandardFrame {
     pub(super) idle_cancel: Option<IdleCancelFrame>,
     pub line: String,
-    pub prompt_id: Option<RequestId>,
+    pub request_id: Option<RequestId>,
     pub manual: Option<super::bound_approval::Delivery>,
 }
 
@@ -273,7 +283,7 @@ impl StandardFrame {
     fn plain(line: String) -> Self {
         Self {
             line,
-            prompt_id: None,
+            request_id: None,
             manual: None,
             idle_cancel: None,
         }
@@ -287,6 +297,7 @@ pub(super) enum OutgoingFrame {
 }
 
 struct WireRequest {
+    deadline: tokio::time::Instant,
     manual_generation: Option<u64>,
     revoked: tokio_util::sync::CancellationToken,
     frame: Option<(Value, u64, RelayWriteAdmission)>,
@@ -311,17 +322,6 @@ impl FrameHeader<'_> {
     }
 }
 
-#[derive(Deserialize)]
-struct UpdateHeader {
-    update: UpdateKind,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UpdateKind {
-    session_update: String,
-}
-
 pub struct RelayCall {
     pub reply: oneshot::Receiver<Result<Value, RelayError>>,
     pub binding_generation: watch::Receiver<Option<RelayError>>,
@@ -334,7 +334,8 @@ impl RelayConnection {
             candidate,
             offer_host_bytes: candidate && standalone,
             requests: OnceLock::new(),
-            aelix_peer: AtomicBool::new(false),
+            aelix_peer: OnceLock::new(),
+            bootstrap_prelude: Mutex::new(Vec::new()),
             host_bytes: AtomicBool::new(false),
             approvals: Arc::default(),
             session: Mutex::new(RelaySession {
@@ -347,19 +348,24 @@ impl RelayConnection {
                 byte_grants: None,
             }),
             wire: Mutex::new(HashMap::new()),
-            standard_pending: Mutex::new(HashSet::new()),
+            standard_pending: Mutex::new(HashMap::new()),
+            pending_changed: Default::default(),
+            local_incoming: OnceLock::new(),
             input_history: Arc::default(),
+            rejections: Default::default(),
         }
     }
 
     pub(crate) fn negotiate(&self, response: &InitializeResponse) {
-        self.aelix_peer.store(
+        self.identify_peer(
             response
                 .agent_info
                 .as_ref()
                 .is_some_and(|info| info.name == "aelix-acp"),
-            Ordering::Release,
         );
+        if !self.is_aelix_peer() && !self.candidate {
+            self.standard_pending.lock().unwrap().clear();
+        }
         if self.candidate
             && let Some(requests) = advertisement(response)
         {
@@ -386,7 +392,20 @@ impl RelayConnection {
     }
 
     pub(super) fn is_aelix_peer(&self) -> bool {
-        self.aelix_peer.load(Ordering::Acquire)
+        self.aelix_peer.get() == Some(&true)
+    }
+
+    fn identify_peer(&self, aelix: bool) {
+        let _ = self.aelix_peer.set(aelix);
+        self.pending_changed.notify_one();
+    }
+
+    fn peer_identified(&self) -> bool {
+        self.aelix_peer.get().is_some()
+    }
+
+    pub(super) fn aelix_admission(&self) -> bool {
+        self.candidate || self.is_aelix_peer()
     }
 
     pub(crate) fn prepare_open(&self, meta: &mut Option<Meta>, load: Option<&SessionId>) -> OpenAttempt {
@@ -548,6 +567,7 @@ impl RelayConnection {
         wire.insert(
             id,
             WireRequest {
+                deadline: admission.deadline,
                 manual_generation: manual.then_some(session.open_generation),
                 revoked: Default::default(),
                 frame: Some((params, session.open_generation, admission)),
@@ -555,6 +575,7 @@ impl RelayConnection {
                 reply,
             },
         );
+        self.pending_changed.notify_one();
         Ok(RelayCall {
             reply: receiver,
             binding_generation: session.binding_generation.subscribe(),
@@ -569,7 +590,11 @@ impl RelayConnection {
         let Ok(header) = serde_json::from_str::<FrameHeader>(&line) else {
             return Ok(OutgoingFrame::Standard(StandardFrame::plain(line)));
         };
-        let (Some(id), Some(method)) = (header.id.as_ref(), header.method_name()) else {
+        let Some(method) = header.method_name() else {
+            return Ok(OutgoingFrame::Standard(StandardFrame::plain(line)));
+        };
+        let Some(id) = header.id.as_ref() else {
+            self.observe_cancel(&method, header.params);
             return Ok(OutgoingFrame::Standard(StandardFrame::plain(line)));
         };
         if method.starts_with(METHOD_PREFIX) {
@@ -593,38 +618,55 @@ impl RelayConnection {
                 admission,
             }));
         }
-        self.standard_pending.lock().unwrap().insert(id.clone());
+        if !self.prepare_standard_write(id, &method, header.params, false) {
+            return Ok(OutgoingFrame::Drop);
+        }
         Ok(OutgoingFrame::Standard(StandardFrame {
             line,
             manual: None,
             idle_cancel: None,
-            prompt_id: (method == "session/prompt").then(|| id.clone()),
+            request_id: Some(id.clone()),
         }))
     }
 
-    pub(super) fn observe_legacy_request(&self, line: &str) {
-        if self.is_aelix_peer()
-            && let Ok(header) = serde_json::from_str::<FrameHeader>(line)
-            && let (Some(id), Some(_)) = (header.id, header.method)
+    #[cfg(test)]
+    pub(super) fn observe_test_request(&self, line: &str) {
+        self.identify_peer(true);
+        let header: FrameHeader = serde_json::from_str(line).unwrap();
+        self.register_test_request(header.id.clone().unwrap(), &header.method_name().unwrap());
+        assert!(self.observe_legacy_request(line));
+    }
+
+    pub(super) fn observe_legacy_request(&self, line: &str) -> bool {
+        if let Ok(header) = serde_json::from_str::<FrameHeader>(line)
+            && let Some(method) = header.method_name()
         {
-            self.standard_pending.lock().unwrap().insert(id);
-        }
-    }
-
-    pub(super) fn legacy_request_pending(&self, id: &RequestId) -> bool {
-        self.standard_pending.lock().unwrap().contains(id)
-    }
-
-    pub(super) fn complete_legacy_requests(&self, ids: HashSet<RequestId>) {
-        if !self.candidate && !ids.is_empty() {
-            let mut pending = self.standard_pending.lock().unwrap();
-            for id in ids {
-                pending.remove(&id);
+            if let Some(id) = header.id {
+                return self.prepare_standard_write(&id, &method, header.params, true);
+            } else {
+                self.observe_cancel(&method, header.params);
             }
         }
+        true
     }
 
-    pub(super) fn write_prompt_delimiter(
+    pub(super) fn first_standard_write(
+        &self,
+        id: &RequestId,
+        write: impl FnOnce() -> std::task::Poll<std::io::Result<usize>>,
+    ) -> Option<std::task::Poll<std::io::Result<usize>>> {
+        let pending = self.standard_pending.lock().unwrap();
+        if self.aelix_admission()
+            && pending
+                .get(id)
+                .is_none_or(|r| r.deadline <= tokio::time::Instant::now())
+        {
+            return None;
+        }
+        Some(write())
+    }
+
+    pub(super) fn write_standard_delimiter(
         &self,
         id: &RequestId,
         write: impl FnOnce() -> std::task::Poll<std::io::Result<usize>>,
@@ -633,13 +675,22 @@ impl RelayConnection {
         // the pipe. Order that physical write with our stdout admission,
         // including when the child responds on another thread immediately.
         let mut session = self.session.lock().unwrap();
+        let mut pending = self.standard_pending.lock().unwrap();
         let result = write();
-        if matches!(result, std::task::Poll::Ready(Ok(1)))
-            && let Some(prompt) = session.prompt.as_mut()
-            && &prompt.request_id == id
-        {
-            prompt.written = true;
-            prompt.receiving_on_wire = true;
+        if matches!(result, std::task::Poll::Ready(Ok(1))) {
+            // Finish framing a partial write, even if cancellation won during
+            // backpressure, without reopening a retired prompt's input window.
+            let live = pending.get_mut(id).is_some_and(|entry| {
+                entry.written = true;
+                entry.deadline > tokio::time::Instant::now()
+            });
+            if (live || !self.aelix_admission())
+                && let Some(prompt) = session.prompt.as_mut()
+                && &prompt.request_id == id
+            {
+                prompt.written = true;
+                prompt.receiving_on_wire = true;
+            }
         }
         result
     }
@@ -677,168 +728,21 @@ impl RelayConnection {
         self.input_history.clone()
     }
 
-    pub(super) fn classify_incoming(&self, line: String) -> Option<IncomingFrame> {
-        let input_on_wire = self
-            .session
-            .lock()
-            .unwrap()
-            .prompt
-            .as_ref()
-            .is_some_and(|prompt| prompt.receiving_on_wire);
-        let frame_bytes = line.len();
-        let Ok(header) = serde_json::from_str::<FrameHeader>(&line) else {
-            // An invalid/duplicate RPC ID can still replace a pending tool
-            // call if the method, session, binding and tool ID are unambiguous.
-            #[derive(Deserialize)]
-            struct Uncorrelated<'a> {
-                method: String,
-                #[serde(borrow)]
-                params: &'a RawValue,
-            }
-            if let Ok(frame) = serde_json::from_str::<Uncorrelated>(&line)
-                && frame.method == "session/request_permission"
-                && self.approvals.receive(None, frame.params, &line)
-            {
-                return None;
-            }
-            if let Some(id) = self.provider_reply_id_without_wire_id(&line) {
-                return self.finish_standard_reply(&id, line);
-            }
-            // ACP stdio uses one JSON object per line. Never pass a batch or
-            // malformed raw line into the SDK's tracing or parse-error data.
-            if line.trim().is_empty() {
-                return None;
-            }
-            return Some(IncomingFrame::Sdk("{}".into()));
-        };
-        let method = header.method_name();
-        if method.as_deref() == Some("$/cancel_request")
-            && let Some(params) = &header.params
-            && let Ok(cancel) = serde_json::from_str::<super::bound_approval::Withdrawal>(params.get())
-        {
-            self.approvals.withdraw(&cancel.request_id);
-        }
-        if method.as_deref() == Some("session/request_permission")
-            && let Some(params) = header.params
-            && self.approvals.receive(header.id.as_ref(), params, &line)
-        {
-            return None;
-        }
-        if let Some(name) = method.as_deref()
-            && name.starts_with("_aelix/host/")
-        {
-            return Self::reverse_request(&line, name, header.id?).map(IncomingFrame::Reverse);
-        }
-        if method.as_deref().is_some_and(|name| name.starts_with(METHOD_PREFIX)) {
-            // Request-only negotiation. Ignore notifications and give reverse
-            // requests the SDK's method-not-found path with an empty body.
-            return header.id.map(|id| {
-                IncomingFrame::Sdk(
-                    json!({"jsonrpc":"2.0","id":id,"method":"_aelix/session/unsupported","params":{}}).to_string(),
-                )
-            });
-        }
-        if header.method.is_some() {
-            if method.as_deref() == Some("session/update") {
-                // The SDK first parses into a JSON object and collapses
-                // duplicate keys. Require an unambiguous update header before
-                // forwarding so both stages classify user input consistently.
-                let params = header.params?;
-                let UpdateHeader { update } = serde_json::from_str(params.get()).ok()?;
-                if update.session_update == "user_message_chunk" && !input_on_wire {
-                    return None;
-                }
-            }
-            return Some(IncomingFrame::Sdk(line));
-        }
-        let Some(id) = header.id else {
-            if let Some(id) = self.provider_reply_id_without_wire_id(&line) {
-                return self.finish_standard_reply(&id, line);
-            }
-            return Some(IncomingFrame::Sdk(line));
-        };
-        if self
-            .session
-            .lock()
-            .unwrap()
-            .idle_stop
-            .as_mut()
-            .is_some_and(|stop| stop.cancel_reply(&id, &line))
-        {
-            return None;
-        }
-        let request = {
-            let mut wire = self.wire.lock().unwrap();
-            match wire.get(&id) {
-                Some(request) if !request.started.load(Ordering::Acquire) => return None,
-                Some(_) => wire.remove(&id).unwrap(),
-                // Only responses to standard requests actually written on this
-                // transport may reach SDK tracing. This also drops duplicates
-                // after the extension's correlation entry has been reclaimed.
-                None => {
-                    drop(wire);
-                    return self.finish_standard_reply(&id, line);
-                }
-            }
-        };
-        self.approvals.end_operation(&id);
-        let reply = if frame_bytes <= EXT_FRAME_LIMIT {
-            decode_reply(&line)
-        } else {
-            Err(RelayError::TransportUnknown)
-        };
-        if let Some(stop) = self.session.lock().unwrap().idle_stop.as_mut() {
-            stop.write_settled(&id, &reply);
-        }
-        let _ = request.reply.send(reply);
-        // Resolve the SDK's correlation slot without sending agent data into
-        // its tracing, error mapping, or serde diagnostics.
-        Some(IncomingFrame::Sdk(sdk_ack(&id)))
-    }
-
-    fn provider_reply_id_without_wire_id(&self, line: &str) -> Option<RequestId> {
-        if !self.is_aelix_peer() {
-            return None;
-        }
-        // When strict header parsing leaves no ID, only an Aelix provider
-        // reply can use the fallback, and its ID must be a standard request.
-        match serde_json::from_str::<Value>(line) {
-            Ok(reply) if reply.get("method").is_none() && reply.get("result").is_none() => {
-                super::acp_error_wire::normalized_provider_reply_id(&reply, Some(line))
-            }
-            Err(_) => super::acp_error_wire::undecodable_provider_reply_id(line),
-            Ok(_) => None,
-        }
-    }
-
-    fn finish_standard_reply(&self, id: &RequestId, line: String) -> Option<IncomingFrame> {
-        if !self.standard_pending.lock().unwrap().remove(id) {
-            return None;
-        }
-        let mut session = self.session.lock().unwrap();
-        if let Some(prompt) = session.prompt.as_mut()
-            && &prompt.request_id == id
-        {
-            // Keep written for updates that already entered the ordered SDK queue.
-            prompt.receiving_on_wire = false;
-        }
-        Some(IncomingFrame::StandardReply(id.clone(), line))
-    }
-
     #[cfg(test)]
     pub(crate) fn incoming(&self, line: String) -> Option<String> {
-        match self.classify_incoming(line)? {
-            IncomingFrame::Sdk(line) | IncomingFrame::StandardReply(_, line) => Some(line),
-            IncomingFrame::Reverse(_) => None,
+        match self
+            .admit_incoming(line, &super::acp_transcript::TranscriptCapture::default())
+            .into_iter()
+            .next()?
+        {
+            IncomingFrame::Sdk(line) => Some(line),
+            IncomingFrame::Reverse(_) | IncomingFrame::Dialect(_) => None,
         }
     }
 
     pub(crate) fn discard_request(&self, id: &RequestId) {
-        let lost = self.wire.lock().unwrap().remove(id).is_some();
-        if lost && let Some(stop) = self.session.lock().unwrap().idle_stop.as_mut() {
-            stop.write_settled(id, &Err(RelayError::TransportUnknown));
-        }
-        self.approvals.end_operation(id);
+        self.wire.lock().unwrap().remove(id);
+        self.extension_retired(id, &Err(RelayError::TransportUnknown));
     }
 
     pub(crate) fn disconnected(&self) {
@@ -849,6 +753,7 @@ impl RelayConnection {
         }
         self.wire.lock().unwrap().clear();
         self.standard_pending.lock().unwrap().clear();
+        self.bootstrap_prelude.lock().unwrap().clear();
     }
 
     pub(crate) fn begin_prompt<T>(&self, sid: &SessionId, turn_id: &str, send: impl FnOnce() -> (RequestId, T)) -> T {
@@ -905,24 +810,6 @@ impl RelayConnection {
 
 fn sdk_ack(id: &RequestId) -> String {
     json!({ "jsonrpc": "2.0", "id": id, "result": null }).to_string()
-}
-
-fn decode_reply(line: &str) -> Result<Value, RelayError> {
-    if !valid_json_bounds(line.as_bytes()) {
-        return Err(RelayError::TransportUnknown);
-    }
-    let frame: Value = serde_json::from_str(line).map_err(|_| RelayError::TransportUnknown)?;
-    if frame.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return Err(RelayError::TransportUnknown);
-    }
-    match (frame.get("result"), frame.get("error")) {
-        (Some(result), None) => Ok(result.clone()),
-        (None, Some(error)) => match error.get("code").and_then(Value::as_i64) {
-            Some(-33100) | None => Err(RelayError::TransportUnknown),
-            Some(code) => Err(RelayError::Agent(code)),
-        },
-        _ => Err(RelayError::TransportUnknown),
-    }
 }
 
 /// Bound nesting and check integer literals before serde converts very large

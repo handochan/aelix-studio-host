@@ -27,7 +27,7 @@ fn card(binding: &str) -> Value {
 }
 
 fn register(relay: &RelayConnection, frame: &Value) {
-    assert!(relay.classify_incoming(frame.to_string()).is_none());
+    assert!(relay.incoming(frame.to_string()).is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -73,7 +73,7 @@ async fn queued_manual_reply_never_crosses_pipe_after_withdrawal() {
                 register(&relay, &frame);
             }
             "withdraw" => {
-                relay.classify_incoming(
+                relay.incoming(
                     json!({"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"wire-card"}}).to_string(),
                 );
             }
@@ -160,6 +160,7 @@ async fn malformed_current_replacement_withdraws_queued_reply() {
         "malformed-id",
         "missing-id",
         "bad-version",
+        "hybrid",
     ] {
         let relay = connected();
         let mut meta = None;
@@ -177,6 +178,7 @@ async fn malformed_current_replacement_withdraws_queued_reply() {
                 replacement.as_object_mut().unwrap().remove("id");
             }
             "bad-version" => replacement["jsonrpc"] = json!("1.0"),
+            "hybrid" => replacement["result"] = json!({}),
             "tool-only" => {
                 replacement["id"] = json!("a-different-rpc");
                 replacement["params"]["options"] = json!(42);
@@ -196,7 +198,7 @@ async fn malformed_current_replacement_withdraws_queued_reply() {
         if damage == "duplicate-tool-call" {
             frame = frame.replace(r#""toolCall":{"#, r#""toolCall":null,"toolCall":{"#);
         }
-        assert!(relay.classify_incoming(frame).is_none());
+        assert!(relay.incoming(frame).is_none());
         assert!(
             relay.approvals.confirmations().is_empty(),
             "{damage} published a fresh card"
@@ -500,20 +502,20 @@ async fn idle_stop_waits_for_every_admitted_request_and_a_delimited_cancel_reply
     let (mut writer, mut peer) = tokio::io::duplex(1);
     let mut writing = std::pin::pin!(frame.idle_cancel.unwrap().write(&mut writer, &relay, &frame.line));
     assert!(futures_util::poll!(&mut writing).is_pending());
-    assert!(relay.classify_incoming(reply.clone()).is_none());
+    assert!(relay.incoming(reply.clone()).is_none());
     let mut bytes = vec![0; frame.line.len()];
     let (written, received) = tokio::join!(&mut writing, peer.read_exact(&mut bytes));
     written.unwrap();
     received.unwrap();
     assert_eq!(bytes, frame.line.as_bytes());
-    relay.classify_incoming(json!({"jsonrpc":"2.0","id":41,"result":{}}).to_string());
+    relay.incoming(json!({"jsonrpc":"2.0","id":41,"result":{}}).to_string());
     assert!(futures_util::poll!(&mut waiting).is_pending());
-    relay.classify_incoming(json!({"jsonrpc":"2.0","id":42,"error":{"code":-32602,"message":"refused"}}).to_string());
+    relay.incoming(json!({"jsonrpc":"2.0","id":42,"error":{"code":-32602,"message":"refused"}}).to_string());
     assert!(
         futures_util::poll!(&mut waiting).is_pending(),
         "a reply before LF was counted"
     );
-    assert!(relay.classify_incoming(reply).is_none());
+    assert!(relay.incoming(reply).is_none());
     waiting.await.unwrap();
 }
 
@@ -582,11 +584,11 @@ async fn unconfirmed_idle_stop_refuses_writes_and_prompts_until_replacement() {
         let relay = connected();
         let (stop, cancel_id) = stopped_with_started_write(&relay, 71).await;
         // The captured write settles normally. Only the cancel reply fails.
-        relay.classify_incoming(json!({"jsonrpc":"2.0","id":71,"result":{"withdrawn":true}}).to_string());
+        relay.incoming(json!({"jsonrpc":"2.0","id":71,"result":{"withdrawn":true}}).to_string());
         let mut frame = reply.clone();
         frame["jsonrpc"] = json!("2.0");
         frame["id"] = cancel_id;
-        assert!(relay.classify_incoming(frame.to_string()).is_none());
+        assert!(relay.incoming(frame.to_string()).is_none());
         assert_eq!(stop.wait().await, Err(reason), "{reply}");
         assert!(relay.refuses_prompts());
         assert_eq!(relay.prompt_stop_wait(&sid).unwrap().wait().await, Err(reason));
@@ -627,7 +629,7 @@ async fn idle_stop_fails_when_a_captured_write_is_lost() {
     relay.discard_request(&serde_json::from_value(json!(73)).unwrap());
     assert!(
         relay
-            .classify_incoming(json!({"jsonrpc":"2.0","id":cancel_id,"result":{}}).to_string())
+            .incoming(json!({"jsonrpc":"2.0","id":cancel_id,"result":{}}).to_string())
             .is_none()
     );
     assert_eq!(stop.wait().await, Err(RelayError::TransportUnknown));
@@ -645,6 +647,8 @@ async fn idle_stop_deadline_refuses_until_a_late_confirmation() {
     let sid = SessionId::new("saved");
     let relay = connected();
     let (stop, cancel_id) = stopped_with_started_write(&relay, 81).await;
+    // The captured write settles within its own deadline; only the cancel is late.
+    relay.incoming(json!({"jsonrpc":"2.0","id":81,"result":{"withdrawn":true}}).to_string());
     assert!(!relay.refuses_prompts(), "a pending Stop holds rather than refuses");
     tokio::time::advance(DEADLINE).await;
     assert!(relay.refuses_prompts());
@@ -665,13 +669,12 @@ async fn idle_stop_deadline_refuses_until_a_late_confirmation() {
         tokio::time::timeout(bound, repeated.wait()).await,
         Ok(Err(RelayError::DeadlineUnknown))
     );
-    // A late confirmation with the captured reply still settles the receipt.
+    // A late confirmation still settles the receipt.
     assert!(
         relay
-            .classify_incoming(json!({"jsonrpc":"2.0","id":cancel_id,"result":{}}).to_string())
+            .incoming(json!({"jsonrpc":"2.0","id":cancel_id,"result":{}}).to_string())
             .is_none()
     );
-    relay.classify_incoming(json!({"jsonrpc":"2.0","id":81,"result":{"withdrawn":true}}).to_string());
     assert!(!relay.refuses_prompts());
     assert!(relay.prompt_stop_wait(&sid).is_none());
     assert!(relay.manual_write_wait(&selection(&relay)).is_none());
@@ -679,6 +682,61 @@ async fn idle_stop_deadline_refuses_until_a_late_confirmation() {
     relay
         .dispatch(selection(&relay), admission(), |_| fresh.clone())
         .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_stop_fails_when_a_captured_write_expires() {
+    use crate::protocol::acp_relay::RelayError;
+
+    let relay = connected();
+    let (stop, cancel_id) = stopped_with_started_write(&relay, 83).await;
+    assert!(
+        relay
+            .incoming(json!({"jsonrpc":"2.0","id":cancel_id,"result":{}}).to_string())
+            .is_none()
+    );
+    // The relay retires the write at its own deadline: its outcome is unknown.
+    tokio::time::advance(TTL).await;
+    let expired: Value = serde_json::from_str(&relay.next_timeout().await).unwrap();
+    assert_eq!(expired["id"], 83);
+    let bound = std::time::Duration::from_secs(1);
+    assert_eq!(
+        tokio::time::timeout(bound, stop.wait()).await,
+        Ok(Err(RelayError::DeadlineUnknown))
+    );
+    assert!(relay.refuses_prompts());
+    // Its late reply correlates with nothing and changes nothing.
+    assert!(
+        relay
+            .incoming(json!({"jsonrpc":"2.0","id":83,"result":{"withdrawn":true}}).to_string())
+            .is_none()
+    );
+    assert!(relay.refuses_prompts());
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_stop_ignores_a_wrong_version_cancel_reply() {
+    let relay = connected();
+    let (stop, cancel_id) = stopped_with_started_write(&relay, 84).await;
+    relay.incoming(json!({"jsonrpc":"2.0","id":84,"result":{"withdrawn":true}}).to_string());
+    for reply in [
+        json!({"jsonrpc":"1.0","id":cancel_id,"result":{}}),
+        json!({"jsonrpc":"1.0","id":cancel_id,"error":{"code":-32603,"message":"refused"}}),
+    ] {
+        assert!(relay.incoming(reply.to_string()).is_none());
+    }
+    let bound = std::time::Duration::from_secs(1);
+    assert!(
+        tokio::time::timeout(bound, stop.clone().wait()).await.is_err(),
+        "a rejected envelope settles nothing"
+    );
+    assert!(!relay.refuses_prompts());
+    assert!(
+        relay
+            .incoming(json!({"jsonrpc":"2.0","id":cancel_id,"result":{}}).to_string())
+            .is_none()
+    );
+    assert_eq!(tokio::time::timeout(bound, stop.wait()).await, Ok(Ok(())));
 }
 
 #[tokio::test]

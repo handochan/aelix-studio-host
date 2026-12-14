@@ -97,6 +97,11 @@ enum AcpConnectionPhase {
     ShuttingDown,
 }
 
+/// This marker can enter the SDK only from the Host's local completion stream.
+fn local_request_timeout(error: &agent_client_protocol::Error) -> bool {
+    i32::from(error.code) == -32603 && error.data.as_ref().is_some_and(|d| d[acp_relay::LOCAL_TIMEOUT] == true)
+}
+
 /// Build the ACP `initialize` request with this host's implementation metadata.
 fn build_initialize_request() -> InitializeRequest {
     // Advertised client services:
@@ -240,6 +245,7 @@ impl AcpProtocol {
             Arc::clone(&terminal_registry),
             Arc::clone(&relay),
             private_peer_diagnostics,
+            init_budget.timeout,
             stdin_closed.clone().drop_guard(),
         ));
 
@@ -295,6 +301,16 @@ impl AcpProtocol {
     }
 
     fn map_sdk_error(&self, error: agent_client_protocol::Error, method: &str) -> AcpError {
+        if self.relay.aelix_admission() && local_request_timeout(&error) {
+            return if method == AGENT_METHOD_NAMES.session_prompt {
+                AcpError::PromptOutcomeUnknown
+            } else {
+                AcpError::RequestTimeout {
+                    method: method.to_owned(),
+                    timeout_secs: acp_relay::DEADLINE.as_secs(),
+                }
+            };
+        }
         let response = self.initialize_response.read().unwrap();
         let agent_name = response
             .as_ref()
@@ -455,11 +471,11 @@ impl AcpProtocol {
         let send = || {
             if let Some(hidden) = hidden {
                 hidden.register(|| {
-                    let sent = self.connection.send_request(req);
+                    let sent = self.relay.start_standard(method, || self.connection.send_request(req));
                     (sent.id().clone(), sent)
                 })
             } else {
-                self.connection.send_request(req)
+                self.relay.start_standard(method, || self.connection.send_request(req))
             }
         };
         let rsp = if let Some(turn_id) = turn_id.filter(|_| self.relay.candidate) {
@@ -495,6 +511,14 @@ impl AcpProtocol {
             };
             sent.block_task().await
         };
+        self.relay.log_settlement(method);
+        if let Err(error) = &rsp
+            && local_request_timeout(error)
+        {
+            // The Host deadline settled the prompt locally. Stop the turn at
+            // the peer as well; its late result is dropped at admission.
+            self.cancel(CancelNotification::new(sid.clone()));
+        }
         if !self.private_peer_diagnostics() {
             log_agent_response(method, &json_or_err(&rsp));
         }
@@ -623,6 +647,7 @@ impl AcpProtocol {
                 relay.discard_request(&id);
                 Err(RelayError::TransportUnknown)
             };
+            relay.log_settlement("extension");
             let _ = reply_tx.send(result);
         });
         Ok(call)
@@ -717,7 +742,11 @@ impl AcpProtocol {
     /// `no subscriber found` path instead, but the defect is in this shared
     /// protocol layer and is backend-agnostic). See ELECTRON-3MS follow-up.
     ///
-    /// Fix: run the SDK call on a detached task that *owns* the receiver, and
+    /// Identified Aelix requests have a Host ledger as well. On timeout its
+    /// entry is retired, the detached receiver gets a Host-built completion,
+    /// and subsequent peer replies are discarded before the SDK.
+    ///
+    /// Run the SDK call on a detached task that *owns* the receiver, and
     /// bound only the caller-side await. On timeout the task is detached (a
     /// dropped `JoinHandle` does not abort), so a late response is delivered to
     /// a live-but-ignored receiver and discarded; the task then completes and
@@ -727,7 +756,7 @@ impl AcpProtocol {
     async fn send_config_request<Req>(
         &self,
         req: Req,
-        method: &str,
+        method: &'static str,
         duration: std::time::Duration,
     ) -> Result<Req::Response, AcpError>
     where
@@ -741,14 +770,24 @@ impl AcpProtocol {
         let connection = self.connection.clone();
         let method_owned = method.to_owned();
         let private = self.private_peer_diagnostics();
+        let sent = self.relay.start_standard(method, || connection.send_request(req));
+        let id = sent.id().clone();
         let sdk_result = Self::await_config_rpc_detached(method, duration, async move {
-            let rsp = connection.send_request(req).block_task().await;
+            let rsp = sent.block_task().await;
             if !private {
                 log_agent_response(&method_owned, &json_or_err(&rsp));
             }
             rsp
         })
-        .await?;
+        .await;
+        if matches!(sdk_result, Err(AcpError::RequestTimeout { .. })) && self.relay.aelix_admission() {
+            // Wake the detached SDK receiver. The outbound cancellation also
+            // fences a request still queued at the transport when time expired.
+            self.relay.cancel_standard(&id);
+            let _ = self.connection.send_cancel_request(id);
+        }
+        self.relay.log_settlement(method);
+        let sdk_result = sdk_result?;
         sdk_result.map_err(|e| self.map_sdk_error(e, method))
     }
 
@@ -792,7 +831,12 @@ impl AcpProtocol {
         if !self.private_peer_diagnostics() {
             log_client_request(method, &json_str(&req));
         }
-        let rsp = self.connection.send_request(req).block_task().await;
+        let rsp = self
+            .relay
+            .start_standard(method, || self.connection.send_request(req))
+            .block_task()
+            .await;
+        self.relay.log_settlement(method);
         if !self.private_peer_diagnostics() {
             log_agent_response(method, &json_or_err(&rsp));
         }
@@ -805,7 +849,7 @@ impl AcpProtocol {
     async fn send_request_capturing_legacy_models<Req>(
         &self,
         req: Req,
-        method: &str,
+        method: &'static str,
         replay: Option<&CaptureGuard<'_, ReplayStage>>,
     ) -> Result<(Req::Response, Option<serde_json::Value>), AcpError>
     where
@@ -819,13 +863,17 @@ impl AcpProtocol {
         let untyped = UntypedMessage::new(method, &req).map_err(|e| self.map_sdk_error(e, method))?;
         let sent = if let Some(replay) = replay {
             replay.register(|| {
-                let sent = self.connection.send_request(untyped);
+                let sent = self
+                    .relay
+                    .start_standard(method, || self.connection.send_request(untyped));
                 (sent.id().clone(), sent)
             })
         } else {
-            self.connection.send_request(untyped)
+            self.relay
+                .start_standard(method, || self.connection.send_request(untyped))
         };
         let raw = sent.block_task().await;
+        self.relay.log_settlement(method);
         if !self.private_peer_diagnostics() {
             log_agent_response(method, &json_or_err(&raw));
         }
@@ -912,17 +960,12 @@ async fn run_sdk_background(
     terminal_registry: Arc<crate::terminal::TerminalRegistry>,
     relay: Arc<RelayConnection>,
     private_peer_diagnostics: bool,
+    init_timeout: std::time::Duration,
     mark_stdin_closed: DropGuard,
 ) {
-    // Tolerant transport: intercept incoming lines *before* the SDK parses them
-    // so CodeBuddy's non-standard dialect notifications (`session_end` /
-    // `compact-maxtoken`) are absorbed into an internal signal instead of
-    // surfacing a `-32602` deserialization error and being silently dropped.
-    // We use the vendored `Lines` transport — the crate's documented
-    // first-party interception point — whose newline framing is equivalent to
-    // `ByteStreams` (which internally splits stdout on `\n` and appends `\n` on
-    // writes). Model-selection refusal data is also validated against the raw
-    // line before the SDK can normalize it.
+    // Physical peer lines enter through RelayConnection::admit_incoming.
+    // The other input stream carries only locally authored completions and
+    // writer failures. The SDK transport traces only what these streams yield.
     let dialect_event_tx = event_tx.clone();
     let incoming_alive = Arc::clone(&alive);
     let eof_alive = Arc::clone(&alive);
@@ -930,7 +973,7 @@ async fn run_sdk_background(
     let failed_approvals = relay.approvals.clone();
     let wire_in = relay.clone();
     let candidate = relay.candidate;
-    let stdout = FramedRead::new(stdout, acp_relay::stdio_codec(candidate));
+    let stdout = FramedRead::new(stdout, acp_relay::PeerLines::new(relay.clone()));
     let (raw_incoming, drain_stdout) = if candidate {
         let stdout = Arc::new(tokio::sync::Mutex::new(stdout));
         let incoming = futures_util::stream::unfold(stdout.clone(), |stdout| async move {
@@ -943,13 +986,6 @@ async fn run_sdk_background(
     };
     let (reverse_tx, reverse_rx) = mpsc::channel(1);
     let incoming = raw_incoming
-        .map(move |line| {
-            if candidate {
-                line.and_then(acp_relay::check_stdio_line)
-            } else {
-                line
-            }
-        })
         .map_err(std::io::Error::other)
         .inspect(move |line| {
             if line.is_err() {
@@ -964,69 +1000,43 @@ async fn run_sdk_background(
             eof_alive.store(false, Ordering::Release);
             std::task::Poll::Ready(None)
         }))
-        .filter_map(move |line: std::io::Result<String>| {
-            let dialect_event_tx = dialect_event_tx.clone();
-            let wire = wire_in.clone();
-            let reverse = reverse_tx.clone();
-            let transcript = transcript.clone();
-            async move {
-                let mut standard_reply = None;
-                let line = match line {
-                    Ok(line) if transcript.observe(&line) => return None,
-                    Ok(line) if wire.candidate => match wire.classify_incoming(line)? {
-                        acp_relay::IncomingFrame::Sdk(line) => Ok(line),
-                        acp_relay::IncomingFrame::StandardReply(id, line) => {
-                            standard_reply = Some(id);
-                            Ok(line)
-                        }
-                        acp_relay::IncomingFrame::Reverse(request) => {
-                            if reverse.try_send(request).is_err() {
-                                return Some(Err(std::io::Error::other("ACP reverse request queue full")));
-                            }
-                            return None;
-                        }
-                    },
-                    other => other,
-                };
-                match line {
-                    Ok(line) => {
-                        let normalized = serde_json::from_str(&line).ok();
-                        if let Some(kind) = normalized.as_ref().and_then(acp_dialect::absorbed_kind) {
-                            log_acp_dialect_absorbed(kind, &line);
-                            // `broadcast::send` is synchronous and non-blocking; a
-                            // send error only means no active subscriber for this
-                            // turn (nothing to correlate against), which is fine.
-                            let _ = dialect_event_tx.send(AgentStreamEvent::AcpDialectSignal(
-                                stream_event::AcpDialectSignalData { kind },
-                            ));
-                            None
-                        } else {
-                            let pending = |id: &agent_client_protocol::schema::v1::RequestId| {
-                                standard_reply.as_ref() == Some(id)
-                                    || (!wire.candidate && wire.legacy_request_pending(id))
-                            };
-                            let (line, completed) = super::acp_error_wire::sanitize_public_errors(
-                                line,
-                                normalized,
-                                wire.is_aelix_peer().then_some(&pending),
-                            );
-                            wire.complete_legacy_requests(completed);
-                            Some(Ok(line))
-                        }
+        .flat_map(move |line: std::io::Result<String>| {
+            let frames = match line {
+                Ok(line) => wire_in.admit_incoming(line, &transcript),
+                Err(error) => return futures_util::stream::iter(vec![Err(error)]),
+            };
+            let accepted = frames
+                .into_iter()
+                .filter_map(|frame| match frame {
+                    acp_relay::IncomingFrame::Sdk(safe) => Some(Ok(safe)),
+                    acp_relay::IncomingFrame::Dialect(kind) => {
+                        let _ = dialect_event_tx.send(AgentStreamEvent::AcpDialectSignal(
+                            stream_event::AcpDialectSignalData { kind },
+                        ));
+                        None
                     }
-                    Err(err) => Some(Err(err)),
-                }
-            }
+                    acp_relay::IncomingFrame::Reverse(request) => reverse_tx
+                        .try_send(request)
+                        .err()
+                        .map(|_| Err(std::io::Error::other("ACP reverse request queue full"))),
+                })
+                .collect::<Vec<_>>();
+            futures_util::stream::iter(accepted)
         });
     let (local_tx, local_rx) = mpsc::unbounded_channel();
-    let incoming = futures_util::stream::unfold((Box::pin(incoming), local_rx), |(mut wire, mut local)| async move {
-        let item = tokio::select! {
-            biased;
-            Some(line) = local.recv() => Some(line),
-            item = wire.next() => item,
-        };
-        item.map(|item| (item, (wire, local)))
-    });
+    let _ = relay.local_incoming.set(local_tx.clone());
+    let incoming = futures_util::stream::unfold(
+        (Box::pin(incoming), local_rx, relay.clone()),
+        |(mut wire, mut local, relay)| async move {
+            let item = tokio::select! {
+                biased;
+                Some(line) = local.recv() => Some(line),
+                timeout = relay.next_timeout() => Some(Ok(timeout)),
+                item = wire.next() => item,
+            };
+            item.map(|item| (item, (wire, local, relay)))
+        },
+    );
     let mut writer_task = None;
     let outgoing: std::pin::Pin<Box<dyn Sink<String, Error = std::io::Error> + Send>> = if candidate {
         let (sink, task) =
@@ -1040,9 +1050,14 @@ async fn run_sdk_background(
             alive.store(false, Ordering::Release);
             std::io::Error::other(error)
         });
-        Box::pin(sink.with(move |line: String| {
-            legacy.observe_legacy_request(&line);
-            std::future::ready(Ok::<_, std::io::Error>(line))
+        Box::pin(futures_util::sink::unfold(sink, move |mut sink, line: String| {
+            let accepted = legacy.observe_legacy_request(&line);
+            async move {
+                if accepted {
+                    sink.send(line).await?;
+                }
+                Ok(sink)
+            }
         }))
     };
     let transport = Lines::new(outgoing, Box::pin(incoming));
@@ -1159,6 +1174,21 @@ async fn run_sdk_background(
             },
             on_receive_request!(),
         )
+        .on_receive_request(
+            // Admission replaces a peer request to a Host method whose params
+            // were refused with this stand-in; it carries no peer bytes.
+            async move |request: UntypedMessage, responder: Responder<serde_json::Value>, _cx| {
+                if request.method() != acp_relay::INVALID_PARAMS_STUB {
+                    return Ok(agent_client_protocol::Handled::No {
+                        message: (request, responder),
+                        retry: false,
+                    });
+                }
+                responder.respond_with_error(agent_client_protocol::Error::invalid_params())?;
+                Ok(agent_client_protocol::Handled::Yes)
+            },
+            on_receive_request!(),
+        )
         .connect_with(transport, async move |connection: ConnectionTo<Agent>| {
             // Step 1 — initialize handshake. main_fn is the canonical place
             // to call `block_task` (see SDK `connect_with` doc example).
@@ -1183,11 +1213,21 @@ async fn run_sdk_background(
                     log_client_request("initialize", &json_str(&req));
                 }
                 *phase_for_main.lock().unwrap() = AcpConnectionPhase::Initializing;
-                let raw = connection.send_request(req).block_task().await;
+                let raw = handshake_relay
+                    .start_before("initialize", tokio::time::Instant::now() + init_timeout, || {
+                        connection.send_request(req)
+                    })
+                    .block_task()
+                    .await;
                 if !private_peer_diagnostics {
                     log_agent_response("initialize", &json_or_err(&raw));
                 }
                 raw.map_err(|e| {
+                    if local_request_timeout(&e) {
+                        return AcpError::InitTimeout {
+                            timeout_secs: init_timeout.as_secs(),
+                        };
+                    }
                     let error = AcpError::from_sdk(e, "initialize");
                     if private_peer_diagnostics {
                         error.without_remote_detail("initialize")
@@ -1666,7 +1706,7 @@ fn log_agent_notify(method: &str, body: &str) {
 /// that visibility. Records only the signal kind and non-sensitive correlation
 /// context (`session_id`, the sessionUpdate/compactType marker); never the
 /// compaction summary, prompt, tokens, or other payload.
-fn log_acp_dialect_absorbed(kind: stream_event::AcpDialectSignalKind, line: &str) {
+pub(super) fn log_acp_dialect_absorbed(kind: stream_event::AcpDialectSignalKind, line: &str) {
     let (session_id, marker) = acp_dialect::absorbed_log_context(line);
     info!(
         direction = "agent_notify",
@@ -1801,6 +1841,64 @@ mod tests {
         assert!(log.contains(plain));
         let escaped = serde_json::to_string(escaped).unwrap();
         assert!(log.contains(&escaped[1..escaped.len() - 1]));
+    }
+
+    #[test]
+    fn projected_session_refusal_is_safe_in_sdk_trace() {
+        use agent_client_protocol::schema::v1::SessionId;
+        use serde_json::{Value, json};
+
+        let log = capture_logs(tracing::Level::TRACE, || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (send, receive) = mpsc::channel(1);
+                let outgoing = futures_util::sink::unfold(send, |send, line: String| async move {
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    let refusal = json!({"jsonrpc":"2.0","id":request["id"],"diagnostic":"/private/envelope",
+                        "error":{"code":-32004,"message":"/private/message",
+                            "data":{"kind":"profile_unavailable","profile":"quiet"}}});
+                    let relay = RelayConnection::new(false, false);
+                    relay.observe_test_request(&line);
+                    let Some(acp_relay::IncomingFrame::Sdk(line)) =
+                        relay.admit_aelix(&refusal.to_string(), &TranscriptCapture::default())
+                    else {
+                        panic!("expected sanitized response")
+                    };
+                    send.send(Ok(line)).await.unwrap();
+                    Ok::<_, std::io::Error>(send)
+                });
+                let incoming = futures_util::stream::unfold(receive, |mut receive| async {
+                    receive.recv().await.map(|line| (line, receive))
+                });
+                let lines = Lines::new(Box::pin(outgoing), Box::pin(incoming));
+                Client
+                    .builder()
+                    .connect_with(lines, async move |connection: ConnectionTo<Agent>| {
+                        let error = connection
+                            .send_request(LoadSessionRequest::new(SessionId::new("s"), "/workspace"))
+                            .block_task()
+                            .await
+                            .unwrap_err();
+                        assert_eq!(i32::from(error.code), -32004);
+                        assert_eq!(
+                            error.data,
+                            Some(json!({"kind":"profile_unavailable","profile":"quiet"}))
+                        );
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+            });
+        });
+        assert!(
+            log.lines()
+                .any(|line| line.contains("Received JSON-RPC message") && line.contains("profile_unavailable"))
+        );
+        assert!(!log.contains("/private/message"));
+        assert!(!log.contains("/private/envelope"));
     }
 
     #[test]

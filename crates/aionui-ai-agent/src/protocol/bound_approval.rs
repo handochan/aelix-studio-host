@@ -60,12 +60,6 @@ struct CardMeta {
     operation: String,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Withdrawal {
-    pub request_id: RequestId,
-}
-
 fn nonce(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
@@ -242,8 +236,14 @@ impl BoundApprovals {
     }
 
     /// Identify the current session and binding independently of the typed
-    /// card. A malformed replacement still withdraws its predecessor.
-    pub(super) fn receive(self: &Arc<Self>, rpc_id: Option<&RequestId>, params: &RawValue, frame: &str) -> bool {
+    /// card. A malformed replacement still withdraws its predecessor. Only a
+    /// request that passed inbound admission (`admitted`) can publish a card.
+    pub(super) fn receive(
+        self: &Arc<Self>,
+        rpc_id: Option<&RequestId>,
+        params: &RawValue,
+        admitted: Option<RequestPermissionRequest>,
+    ) -> bool {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Scope<'a> {
@@ -292,15 +292,8 @@ impl BoundApprovals {
                     .as_ref()
                     .is_none_or(|tool| tool.tool_call.tool_call_id != card.original_call)
         });
-        #[derive(Deserialize)]
-        struct Version<'a> {
-            jsonrpc: &'a str,
-        }
-        if frame.len() <= 64 * 1024
-            && let Some(rpc_id) = rpc_id
-            && serde_json::from_str::<Version>(frame).is_ok_and(|v| v.jsonrpc == "2.0")
+        if let (Some(rpc_id), Some(request)) = (rpc_id, admitted)
             && let Ok(tag) = serde_json::from_str::<CardMeta>(scope.meta.card.get())
-            && let Ok(request) = serde_json::from_str(params.get())
         {
             self.register(b, ctx, rpc_id.clone(), tag, request);
         }
@@ -441,7 +434,7 @@ impl BoundApprovals {
             .try_send(StandardFrame {
                 idle_cancel: None,
                 line,
-                prompt_id: None,
+                request_id: None,
                 manual: Some(Delivery {
                     id: id.into(),
                     withdrawn: card.withdrawn.clone(),

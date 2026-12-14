@@ -4350,8 +4350,16 @@ impl ConversationService {
         };
 
         let msg_id = row.msg_id.clone().unwrap_or_else(|| row.id.clone());
-        let content_value: serde_json::Value =
-            serde_json::from_str(&row.content).unwrap_or_else(|_| serde_json::Value::String(row.content.clone()));
+        let (event_type, content_value) = if err.is_acp_session_open_refusal() {
+            // Project the session-open refusal through the same live error body
+            // as StreamRelay, which does not exist during task creation.
+            ("error", serde_json::json!(err.stream_error()))
+        } else {
+            (
+                row.r#type.as_str(),
+                serde_json::from_str(&row.content).unwrap_or_else(|_| serde_json::Value::String(row.content.clone())),
+            )
+        };
         self.broadcaster.broadcast(WebSocketMessage::new(
             "message.stream",
             serde_json::json!({
@@ -4359,7 +4367,7 @@ impl ConversationService {
                 "conversation_id": row.conversation_id,
                 "msg_id": msg_id,
                 "turn_id": turn_id,
-                "type": row.r#type,
+                "type": event_type,
                 "data": content_value,
                 "position": row.position,
                 "status": row.status,
