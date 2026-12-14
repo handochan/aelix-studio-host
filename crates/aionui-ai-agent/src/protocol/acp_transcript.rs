@@ -404,6 +404,26 @@ impl TranscriptCapture {
         )
     }
 
+    /// Incomplete wire input invalidates a staged snapshot or receipt without
+    /// passing rejected peer bytes to transcript processing.
+    pub(in crate::protocol) fn unreadable_input(&self) {
+        let mut load = self.load.lock().unwrap();
+        let mut hidden = self.hidden.lock().unwrap();
+        Self::mark_incomplete(&mut load, &mut hidden);
+    }
+
+    fn mark_incomplete(
+        load: &mut Option<WireRequest<ReplayStage>>,
+        hidden: &mut Option<WireRequest<HiddenInputStage>>,
+    ) {
+        if let Some(pending) = load.as_mut().filter(|p| p.id.is_some() && !p.sealed) {
+            pending.stage.failed = true;
+        }
+        if let Some(pending) = hidden.as_mut().filter(|p| p.id.is_some() && !p.sealed) {
+            pending.stage.ambiguous = true;
+        }
+    }
+
     /// Observe in wire order before the SDK can dispatch a result.
     /// Historical display frames stay off the streaming UI path.
     pub(crate) fn observe(&self, line: &str) -> bool {
@@ -413,12 +433,7 @@ impl TranscriptCapture {
             return false;
         }
         let Ok(mut frame) = serde_json::from_str::<Value>(line) else {
-            if let Some(pending) = load.as_mut().filter(|p| p.id.is_some() && !p.sealed) {
-                pending.stage.failed = true;
-            }
-            if let Some(pending) = hidden.as_mut().filter(|p| p.id.is_some() && !p.sealed) {
-                pending.stage.ambiguous = true;
-            }
+            Self::mark_incomplete(&mut load, &mut hidden);
             return false;
         };
         if let Some(pending) = hidden.as_mut() {

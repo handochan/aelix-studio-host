@@ -221,6 +221,18 @@ impl AgentSendError {
         self.stream_error.code
     }
 
+    pub fn is_acp_session_open_refusal(&self) -> bool {
+        self.code() == Some(AgentErrorCode::UserAgentOperationRefused)
+            && self.stream_error.protocol_code == Some(-32004)
+            && self
+                .stream_error
+                .data
+                .as_ref()
+                .and_then(|data| data.get("kind"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(super::acp_session_refusal::is_kind)
+    }
+
     pub fn ownership(&self) -> Option<AgentErrorOwnership> {
         self.stream_error.ownership
     }

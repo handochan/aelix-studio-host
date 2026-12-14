@@ -1,7 +1,7 @@
 use super::*;
 
 #[derive(Clone, Default)]
-struct ByteTrace(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+pub(super) struct ByteTrace(pub(super) std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
 impl Write for ByteTrace {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -522,21 +522,11 @@ async fn byte_grant_rpc_refusals_preserve_safe_studio_recovery_context() {
     let host = start_relay_host(dir, fixture(dir).await).await;
     let sensitive = r#"private-h1-"/operator/private-extension.py""#;
 
-    for (mut input, expected) in [
-        (
-            json!({"kind":"restrictions_unenforceable","methods":[
-                "agents/use", sensitive, "tools/set_active", "permissions/set", "permissions/set"
-            ]}),
-            json!({"kind":"restrictions_unenforceable","methods":["agents/use","tools/set_active","permissions/set"]}),
-        ),
-        (
-            json!({"kind":"profile_unavailable","profile":sensitive}),
-            json!({"kind":"profile_unavailable","profile":"saved session profile"}),
-        ),
-        (
-            json!({"kind":"extension_owned_by_launch","source":sensitive}),
-            json!({"kind":"extension_owned_by_launch","source":"launch-managed extension"}),
-        ),
+    for mut input in [
+        json!({"kind":"restrictions_unenforceable","methods":[
+            "agents/use", sensitive, "tools/set_active", "permissions/set", "permissions/set"
+        ]}),
+        json!({"kind":"profile_unavailable","profile":sensitive}),
     ] {
         input["privateExtra"] = json!(sensitive);
         std::fs::write(dir.join("relay-calls.recovery-fixture"), input.to_string()).unwrap();
@@ -553,7 +543,7 @@ async fn byte_grant_rpc_refusals_preserve_safe_studio_recovery_context() {
         .await;
         assert_eq!(rejection["code"], "USER_AGENT_OPERATION_REFUSED");
         assert_eq!(rejection["details"]["protocol_code"], -32004);
-        assert_eq!(rejection["details"]["data"], expected);
+        assert!(rejection["details"].get("data").is_none());
         assert!(!rejection.to_string().contains("private-h1-"));
         assert!(!rejection.to_string().contains("private-extension.py"));
         host.tasks.kill_and_wait(&id, None).await;
@@ -706,8 +696,14 @@ async fn provider_causes_reach_studio_live_and_history_without_redispatch() {
             r#"{"kind":"turn_failed_after_dispatch","retryable":false,"cause":{"kind":"private-h1-standard-cause","kind":"provider_auth","retryable":false}}"#,
             r#"{"kind":false,"private":"private-h1-standard-data"}"#,
             r#"{"kind":"unrelated","kind":"turn_failed_after_dispatch","retryable":false,"cause":{"kind":"provider_auth","retryable":1e400}}"#,
+            // A token-wrapped kind is neither an unrelated nor a validated kind.
+            r#"{"kind":{"$serde_json::private::RawValue":"\"unrelated\""},"private":"private-h1-standard-data"}"#,
         ].map(|wire| (wire.into(), None, false)));
-        cases.push((provider_failure_data(Some("provider_auth")).to_string(), None, true));
+        cases.push((
+            provider_failure_data(Some("provider_auth")).to_string(),
+            Some("provider_network"),
+            true,
+        ));
         for (index, (wire, kind, wrapped)) in cases.into_iter().enumerate() {
             if wrapped {
                 std::fs::write(dir.join("relay-calls.provider-wrapped-reply"), "").unwrap();
@@ -800,12 +796,13 @@ async fn assert_raw_provider_reply_is_redacted(reply: &str) {
             std::fs::write(dir.join("relay-calls.host-bytes-enabled"), "").unwrap();
         }
         std::fs::write(dir.join("relay-calls.provider-raw-prompt-reply"), reply).unwrap();
+        std::fs::write(dir.join("relay-calls.provider-followup"), "").unwrap();
         let host = start_relay_host(dir, fixture(dir).await).await;
         let id = create(&host, dir, backend).await;
         if backend == "builtin-aelix" {
             ensure_and_discover(&host, &format!("{}/api/conversations/{id}", host.url)).await;
         }
-        assert_studio_turn_error(&host, &id, provider_failure_body(None)).await;
+        assert_studio_turn_error(&host, &id, provider_failure_body(Some("provider_network"))).await;
         let requests = std::fs::read_to_string(dir.join("relay-calls.prompt-requests")).unwrap();
         assert_eq!(requests.lines().count(), 1, "{backend}: {requests}");
         host.tasks.kill_and_wait(&id, None).await;
@@ -857,6 +854,21 @@ async fn provider_causes_survive_studio_http_error_mapping() {
 }
 
 async fn assert_studio_turn_error(host: &StudioHost, id: &str, expected: Value) {
+    let expected_tip = json!({"type": "error", "content": expected["message"], "error": expected});
+    assert_studio_error(host, id, expected, expected_tip).await;
+}
+
+pub(super) async fn assert_studio_error(host: &StudioHost, id: &str, expected: Value, expected_tip: Value) {
+    assert_studio_error_frame(host, id, "error", expected, expected_tip).await;
+}
+
+pub(super) async fn assert_studio_error_frame(
+    host: &StudioHost,
+    id: &str,
+    expected_type: &str,
+    expected: Value,
+    expected_tip: Value,
+) {
     let root = format!("{}/api/conversations/{id}", host.url);
     let mut upgrade = host.upgrade();
     upgrade
@@ -886,7 +898,11 @@ async fn assert_studio_turn_error(host: &StudioHost, id: &str, expected: Value) 
                     continue;
                 }
                 match event["name"].as_str() {
-                    Some("message.stream") if event["data"]["type"] == "error" => {
+                    Some("message.stream")
+                        if event["data"]["type"] == "error"
+                            || (event["data"]["type"] == "tips" && event["data"]["data"]["type"] == "error") =>
+                    {
+                        assert_eq!(event["data"]["type"], expected_type);
                         assert!(
                             error.replace(event["data"]["data"].clone()).is_none(),
                             "duplicate error frame"
@@ -923,8 +939,5 @@ async fn assert_studio_turn_error(host: &StudioHost, id: &str, expected: Value) 
     let tip = tips.next().expect("the completed error must be in history");
     assert!(tips.next().is_none(), "duplicate error tip");
     assert_eq!(live_error, expected);
-    assert_eq!(
-        tip["content"],
-        json!({"type": "error", "content": expected["message"], "error": expected}),
-    );
+    assert_eq!(tip["content"], expected_tip);
 }

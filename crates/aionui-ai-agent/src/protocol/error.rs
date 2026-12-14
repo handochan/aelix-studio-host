@@ -285,6 +285,31 @@ impl std::fmt::Display for AcpError {
 }
 
 impl AcpError {
+    /// The Host classification of this error: its kind and, where the kind
+    /// keeps or implies one, the JSON-RPC code (see [`Self::from_sdk`]). It
+    /// carries no message or data.
+    pub(crate) fn diagnostic_class(&self) -> (&'static str, Option<i32>) {
+        match self {
+            Self::SpawnFailed { .. } => ("spawn_failed", None),
+            Self::StartupCrash { .. } => ("startup_crash", None),
+            Self::Disconnected { .. } => ("disconnected", None),
+            Self::AuthRequired => ("auth_required", Some(-32000)),
+            Self::ProtocolParseError { .. } => ("protocol_parse_error", Some(-32700)),
+            Self::InvalidRequest { .. } => ("invalid_request", Some(-32600)),
+            Self::SessionNotFound { .. } => ("session_not_found", None),
+            Self::ResourceNotFound { .. } => ("resource_not_found", Some(-32002)),
+            Self::MethodNotFound { .. } => ("method_not_found", Some(-32601)),
+            Self::InvalidParams { .. } => ("invalid_params", Some(-32602)),
+            Self::AgentInternal { code, .. } => ("agent_internal", Some(*code)),
+            Self::OtherProtocolError { code, .. } => ("other_protocol_error", Some(*code)),
+            Self::ApplicationError { code, .. } => ("application_error", Some(*code)),
+            Self::NotConnected => ("not_connected", None),
+            Self::PromptOutcomeUnknown => ("prompt_outcome_unknown", None),
+            Self::InitTimeout { .. } => ("init_timeout", None),
+            Self::RequestTimeout { .. } => ("request_timeout", None),
+        }
+    }
+
     pub(crate) fn is_model_selection_required(&self) -> bool {
         matches!(
             self,
@@ -512,7 +537,7 @@ fn model_selection_count(data: &serde_json::Value) -> Option<u32> {
 
 /// Project a startup diagnostic from the ACP data object. Verified adapter
 /// example: aelix-acp@7a2ca0e/src/aelix_acp/session.py and src/aelix_acp/wire/errors.py.
-fn safe_startup_diagnostic(data: Option<&serde_json::Value>) -> Option<(&'static str, serde_json::Value)> {
+pub(super) fn safe_startup_diagnostic(data: Option<&serde_json::Value>) -> Option<(&'static str, serde_json::Value)> {
     use serde_json::{Value, json};
 
     let data = data?;
@@ -535,7 +560,7 @@ fn safe_startup_diagnostic(data: Option<&serde_json::Value>) -> Option<(&'static
 }
 
 /// Retain the allowlisted diagnostics consumed by Studio.
-fn safe_application_data(code: i32, data: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+pub(super) fn safe_application_data(code: i32, data: Option<&serde_json::Value>) -> Option<serde_json::Value> {
     use serde_json::{Value, json};
 
     let data = data?;
@@ -571,22 +596,29 @@ fn safe_application_data(code: i32, data: Option<&serde_json::Value>) -> Option<
             let action = data.get("action").and_then(Value::as_str)?;
             matches!(action, "install" | "update" | "remove").then(|| json!({"kind":kind,"action":action}))
         }
-        (-32004, "restrictions_unenforceable") => {
-            // The adapter checks this finite set before restoring a session.
-            let requested = data.get("methods").and_then(Value::as_array);
-            let methods: Vec<_> = ["agents/use", "tools/set_active", "permissions/set"]
-                .into_iter()
-                .filter(|method| requested.is_some_and(|items| items.iter().any(|item| item.as_str() == Some(*method))))
-                .collect();
-            Some(json!({"kind":kind,"methods":methods}))
-        }
-        // Studio uses a non-empty label to select each recovery message.
-        // Profile names and extension references (including basenames) are peer data.
-        (-32004, "profile_unavailable") => Some(json!({"kind":kind,"profile":"saved session profile"})),
+        // Studio uses a non-empty label to select the recovery message.
+        // Extension references, including basenames, are peer data.
         (-32004, "extension_owned_by_launch") => Some(json!({"kind":kind,"source":"launch-managed extension"})),
-        (-32004, "client_action_required" | "runtime_control_required") => Some(json!({"kind":kind})),
+        (-32004, "client_action_required") => Some(json!({"kind":kind})),
+        (-32004, _) => super::acp_session_refusal::from_public_value(data),
         _ => None,
     }
+}
+
+/// Preserve the standard stale-session/resource distinction when redacting
+/// Aelix diagnostics. Downstream classification needs a marker, not a peer
+/// path or the free-form message that carried the session identifier.
+pub(super) fn public_resource_diagnostic(code: i32, data: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+    use serde_json::Value;
+    let data = data.filter(|d| d.is_object())?;
+    if matches!(
+        ErrorCode::from(code),
+        ErrorCode::ResourceNotFound | ErrorCode::InvalidParams | ErrorCode::InternalError | ErrorCode::Other(_)
+    ) && extract_session_not_found(Some(data)).is_some()
+    {
+        return Some(serde_json::json!({"error":"Session not found: saved session"}));
+    }
+    (code == -32002 && data.get("uri").is_some_and(Value::is_string)).then(|| serde_json::json!({"uri":"resource"}))
 }
 
 fn is_session_load_method(context: &str) -> bool {
@@ -897,23 +929,20 @@ mod tests {
     }
 
     #[test]
-    fn byte_grant_restriction_recovery_emits_only_allowlisted_methods() {
+    fn restriction_recovery_requires_a_nonempty_unique_list_of_known_methods() {
         use serde_json::json;
 
-        let input = json!({"kind":"restrictions_unenforceable","methods":[
-            "permissions/set", "private-file", "agents/use", {}, null, "tools/set_active",
-            "agents/use", "tools/set_active/private", " Tools/set_active "
-        ]});
-        assert_eq!(
-            safe_application_data(-32004, Some(&input)).unwrap(),
-            json!({"kind":"restrictions_unenforceable","methods":["agents/use","tools/set_active","permissions/set"]})
-        );
-        for methods in [json!("agents/use"), json!(["private-file", null, {}])] {
+        let valid =
+            json!({"kind":"restrictions_unenforceable","methods":["agents/use","tools/set_active","permissions/set"]});
+        assert_eq!(safe_application_data(-32004, Some(&valid)), Some(valid));
+        for methods in [
+            json!("agents/use"),
+            json!(["private-file", null, {}]),
+            json!(["agents/use", "agents/use"]),
+            json!([]),
+        ] {
             let input = json!({"kind":"restrictions_unenforceable","methods":methods});
-            assert_eq!(
-                safe_application_data(-32004, Some(&input)).unwrap(),
-                json!({"kind":"restrictions_unenforceable","methods":[]})
-            );
+            assert_eq!(safe_application_data(-32004, Some(&input)), None);
         }
     }
 
