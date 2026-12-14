@@ -104,9 +104,10 @@ prelude until its correlated initialize result. An `aelix-acp` result, or a
 result the Host cannot read, discards the prelude and makes the connection an
 Aelix peer. A result for another agent releases the prelude and the reply
 unchanged to the existing decoder, so other agents keep their established
-handling. An initialize error names no peer, so by owner decision it is
-default-deny on every launch: it exposes a host-authored error with only the
-original numeric code, and startup still reports a failed handshake. The
+handling. An initialize error names no peer, so under the
+[implementation policy](https://github.com/handochan/aelix-studio-host/issues/86#issuecomment-7685163658)
+it is default-deny on every launch: it exposes a host-authored error with only
+the original numeric code, and startup still reports a failed handshake. The
 startup failure log keeps the error kind and that code.
 
 For an Aelix peer, the boundary checks a reply's envelope, including the error
