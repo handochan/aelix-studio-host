@@ -285,6 +285,31 @@ impl std::fmt::Display for AcpError {
 }
 
 impl AcpError {
+    /// The Host classification of this error: its kind and, where the kind
+    /// keeps or implies one, the JSON-RPC code (see [`Self::from_sdk`]). It
+    /// carries no message or data.
+    pub(crate) fn diagnostic_class(&self) -> (&'static str, Option<i32>) {
+        match self {
+            Self::SpawnFailed { .. } => ("spawn_failed", None),
+            Self::StartupCrash { .. } => ("startup_crash", None),
+            Self::Disconnected { .. } => ("disconnected", None),
+            Self::AuthRequired => ("auth_required", Some(-32000)),
+            Self::ProtocolParseError { .. } => ("protocol_parse_error", Some(-32700)),
+            Self::InvalidRequest { .. } => ("invalid_request", Some(-32600)),
+            Self::SessionNotFound { .. } => ("session_not_found", None),
+            Self::ResourceNotFound { .. } => ("resource_not_found", Some(-32002)),
+            Self::MethodNotFound { .. } => ("method_not_found", Some(-32601)),
+            Self::InvalidParams { .. } => ("invalid_params", Some(-32602)),
+            Self::AgentInternal { code, .. } => ("agent_internal", Some(*code)),
+            Self::OtherProtocolError { code, .. } => ("other_protocol_error", Some(*code)),
+            Self::ApplicationError { code, .. } => ("application_error", Some(*code)),
+            Self::NotConnected => ("not_connected", None),
+            Self::PromptOutcomeUnknown => ("prompt_outcome_unknown", None),
+            Self::InitTimeout { .. } => ("init_timeout", None),
+            Self::RequestTimeout { .. } => ("request_timeout", None),
+        }
+    }
+
     pub(crate) fn is_model_selection_required(&self) -> bool {
         matches!(
             self,

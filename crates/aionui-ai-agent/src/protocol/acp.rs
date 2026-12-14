@@ -487,6 +487,13 @@ impl AcpProtocol {
             send().block_task().await
         };
         self.relay.log_settlement(method);
+        if let Err(error) = &rsp
+            && local_request_timeout(error)
+        {
+            // The Host deadline settled the prompt locally. Stop the turn at
+            // the peer as well; its late result is dropped at admission.
+            self.cancel(CancelNotification::new(sid.clone()));
+        }
         if !self.private_peer_diagnostics() {
             log_agent_response(method, &json_or_err(&rsp));
         }
@@ -1110,6 +1117,21 @@ async fn run_sdk_background(
                     handle_terminal_release(request, responder, &registry).await;
                     Ok(())
                 }
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
+            // Admission replaces a peer request to a Host method whose params
+            // were refused with this stand-in; it carries no peer bytes.
+            async move |request: UntypedMessage, responder: Responder<serde_json::Value>, _cx| {
+                if request.method() != acp_relay::INVALID_PARAMS_STUB {
+                    return Ok(agent_client_protocol::Handled::No {
+                        message: (request, responder),
+                        retry: false,
+                    });
+                }
+                responder.respond_with_error(agent_client_protocol::Error::invalid_params())?;
+                Ok(agent_client_protocol::Handled::Yes)
             },
             on_receive_request!(),
         )

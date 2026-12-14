@@ -25,11 +25,7 @@ impl PeerLines {
 
     fn read(&mut self, buf: &mut BytesMut, eof: bool) -> Result<Option<String>, LinesCodecError> {
         let aelix = self.relay.aelix_admission() || !self.relay.peer_identified();
-        let codec = if aelix || self.relay.candidate {
-            &mut self.bounded
-        } else {
-            &mut self.legacy
-        };
+        let codec = if aelix { &mut self.bounded } else { &mut self.legacy };
         let item = if eof { codec.decode_eof(buf) } else { codec.decode(buf) };
         match item {
             Ok(Some(line)) if aelix && line.len() > STDIO_LINE_LIMIT => Ok(Some(String::new())),

@@ -100,28 +100,47 @@ The Host admits each stdout line of an Aelix peer at one boundary, before the
 SDK, transcript handling or dialect logging receives any of it. This holds
 whether or not SDK frame tracing is enabled on the connection. The builtin
 launch is an Aelix peer from spawn. A generic connection holds a bounded
-prelude until its correlated initialize result. A valid `aelix-acp` result
-discards the prelude and makes the connection an Aelix peer. A result for
-another agent releases the prelude and the reply unchanged to the existing
-decoder, so other agents keep their established handling. An initialize error
-names no peer. On either connection it exposes a host-authored error with the
-original numeric code, and startup still reports a failed handshake.
+prelude until its correlated initialize result. An `aelix-acp` result, or a
+result the Host cannot read, discards the prelude and makes the connection an
+Aelix peer. A result for another agent releases the prelude and the reply
+unchanged to the existing decoder, so other agents keep their established
+handling. An initialize error names no peer, so by owner decision it is
+default-deny on every launch: it exposes a host-authored error with only the
+original numeric code, and startup still reports a failed handshake. The
+startup failure log keeps the error kind and that code.
 
-For an Aelix peer, the boundary admits a standard reply only for a live
-outgoing request. It reconstructs the typed result or public error and
-retires the ID once. Ambiguous headers, invalid calls, unknown IDs and late
-replies are discarded. A rejected peer request with a readable ID receives one
-host-built method-not-found reply without peer data. A rejected session update
-marks a staged transcript replay incomplete. Legacy batch members are admitted
-in order. The protected resource relay keeps its own reply-size limit and
-opaque JSON result contract.
+For an Aelix peer, the boundary checks a reply's envelope, including the error
+object's code and message, before it looks up the pending request. A reply
+that fails this check, an unknown ID and a late reply are discarded. Every
+other reply settles its live request once and never waits for a deadline. The
+Host rebuilds a result from its schema type with the SDK's own decoding:
+unknown members are dropped, integral numbers fill floating-point fields, an
+unknown tool kind reads as `other`, configuration options of a new kind are
+skipped, members that the schema resets on a decoding error are omitted, and
+capabilities of features this build does not compile are ignored. A result
+that cannot be typed, such as an unknown stop reason, a missing required
+member, or duplicate or private member names, settles with a host-authored
+`-32700` that has no `data`. A protected resource result that cannot be read
+settles with an unknown outcome. Errors keep the public projection above.
+
+Notifications and peer requests are rebuilt from their typed params in the
+same way. A rejected peer request with a readable ID receives one host-built
+reply without peer data: invalid params for a method the Host handles and
+method-not-found otherwise. A rejected session update marks a staged
+transcript replay incomplete. Legacy batch members are admitted in order. The
+protected resource relay keeps its own reply-size limit and opaque JSON result
+contract. Each rejection or parse-error replacement logs one `warn` with a
+reason, the frame kind, a Host-known method or `other`, and any Host reply
+code. It names no peer bytes, member names or IDs, and each reason warns only
+on its 1st, 2nd, 4th, 8th and later powers-of-two occurrence per connection.
 
 The transport's 32 MiB line limit applies to both Aelix transports.
 Unanswered standard session opens expire after 120 seconds. Configuration
 calls retain their 10-second caller timeout, and a pending prompt has a
-one-hour outer deadline. A timed-out prompt has an unknown outcome. An
-explicit session Stop allows at most 120 seconds to drain the final reply.
-The Host retires request-ID cancellations immediately and drops later replies.
+one-hour outer deadline. A timed-out prompt has an unknown outcome, and the
+Host sends `session/cancel` for its session. An explicit session Stop allows
+at most 120 seconds to drain the final reply. The Host retires request-ID
+cancellations immediately and drops later replies.
 
 For the six structured startup kinds, use the following envelope at
 `message.stream` `data.data`, history `tips` `content.error`, and HTTP 502

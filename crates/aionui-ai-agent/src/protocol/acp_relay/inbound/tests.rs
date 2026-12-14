@@ -79,11 +79,10 @@ fn every_rejected_parse_outcome_leaves_the_request_for_its_one_reply() {
         // Duplicate member names in the envelope or the error.
         format!(r#"{{"jsonrpc":"2.0","id":"load","id":"load","error":{error}}}"#),
         format!(r#"{{"jsonrpc":"2.0","id":"load","error":{{"code":-32004,"message":"x","message":"{MARKER}"}}}}"#),
-        // Wrong member types, including a result that fails its method's schema.
+        // Wrong member types in the error object.
         json!({"jsonrpc":"2.0","id":"load","error":{"code":-32004,"message":[MARKER]}}).to_string(),
         json!({"jsonrpc":"2.0","id":"load","error":{"code":"-32004","message":MARKER}}).to_string(),
         json!({"jsonrpc":"2.0","id":"load","error":[-32004,MARKER]}).to_string(),
-        json!({"jsonrpc":"2.0","id":"load","result":{"modes":MARKER}}).to_string(),
         // Both method and error, both result and error, or response params.
         json!({"jsonrpc":"2.0","id":"load","method":null,"error":error}).to_string(),
         json!({"jsonrpc":2,"id":"load","method":"session/update","error":error,
@@ -114,6 +113,8 @@ fn every_rejected_parse_outcome_leaves_the_request_for_its_one_reply() {
                 "{candidate} {shown}"
             );
         }
+        // One code-only warning candidate per rejection.
+        assert_eq!(relay.rejections.total(), rejected.len() as u64, "{candidate}");
         let valid = json!({"jsonrpc":"2.0","id":"load","diagnostic":MARKER,"error":{"code":-32004,"message":MARKER,
             "detail":MARKER,"data":{"kind":"profile_unavailable","profile":"quiet"}}});
         let settled = sdk_lines(relay.admit_incoming(valid.to_string(), &capture));
@@ -236,6 +237,8 @@ fn a_legacy_batch_admits_each_member_once_and_a_protected_batch_is_dropped() {
 #[test]
 fn rejected_peer_requests_are_answered_by_a_host_stub() {
     let stub = |id: &str| json!({"jsonrpc":"2.0","id":id,"method":"_aelix/session/unsupported","params":{}});
+    // A Host method whose params were refused gets invalid-params instead.
+    let invalid = |id: &str| json!({"jsonrpc":"2.0","id":id,"method":INVALID_PARAMS_STUB,"params":{}});
     let permission = json!({"jsonrpc":"2.0","id":"peer-valid","method":"session/request_permission",
         "params":{"sessionId":"session","toolCall":{"toolCallId":"tool"},"options":[]}});
     for candidate in [true, false] {
@@ -247,7 +250,7 @@ fn rejected_peer_requests_are_answered_by_a_host_stub() {
         for (line, expected) in [
             (
                 json!({"jsonrpc":"2.0","id":"peer-1","method":"session/request_permission","params":{"sessionId":MARKER}}),
-                Some(stub("peer-1")),
+                Some(invalid("peer-1")),
             ),
             (
                 json!({"jsonrpc":"2.0","id":"peer-2","method":"fs/read_text_file","params":{"path":MARKER}}),
@@ -258,8 +261,8 @@ fn rejected_peer_requests_are_answered_by_a_host_stub() {
                 Some(stub("peer-3")),
             ),
             (
-                json!({"jsonrpc":"2.0","id":"peer-4","method":"session/request_permission","params":{},"detail":MARKER}),
-                Some(stub("peer-4")),
+                json!({"jsonrpc":"2.0","id":"peer-4","method":"terminal/create","params":{},"detail":MARKER}),
+                Some(invalid("peer-4")),
             ),
             (
                 json!({"jsonrpc":"2.0","id":"peer-5","method":"_aelix/session/probe","params":{"private":MARKER}}),
@@ -399,18 +402,208 @@ fn initialize_outcomes_select_the_peer_policy_before_any_held_line_is_released()
         assert!(relay.standard_pending.lock().unwrap().is_empty());
     }
 
-    // An aelix-acp claim identifies the legacy peer only once it validates.
-    let relay = pending_initialize(false);
-    let mut claim = json!({"jsonrpc":"2.0","id":1,"diagnostic":MARKER,"result":{
+    // An aelix-acp claim, typed or not, and a result that cannot be read both
+    // settle at once under Aelix admission and discard the held lines.
+    let claim = json!({"jsonrpc":"2.0","id":1,"diagnostic":MARKER,"result":{
         "protocolVersion":1,"agentInfo":{"name":"aelix-acp","version":"1"},"agentCapabilities":{}}});
-    assert!(relay.admit_incoming(prelude.into(), &capture).is_empty());
-    assert!(relay.admit_incoming(claim.to_string(), &capture).is_empty());
-    assert!(!relay.peer_identified());
-    claim.as_object_mut().unwrap().remove("diagnostic");
-    let output = values(&sdk_lines(relay.admit_incoming(claim.to_string(), &capture)));
-    assert!(matches!(&output[..], [reply] if reply["id"] == 1 && reply["result"]["agentInfo"]["name"] == "aelix-acp"));
-    assert!(!output[0].to_string().contains(prelude) && !output[0].to_string().contains(MARKER));
-    assert!(relay.is_aelix_peer());
+    let untyped_claim = json!({"jsonrpc":"2.0","id":1,"result":{
+        "protocolVersion":"one","agentInfo":{"name":"aelix-acp","version":"1"},"detail":MARKER}});
+    let unreadable =
+        format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"protocolVersion":"{MARKER}"}}}}"#);
+    let parse_error = json!({"jsonrpc":"2.0","id":1,"error":{"code":-32700,"message":"ACP request failed"}});
+    for (line, settled) in [
+        (claim.to_string(), None),
+        (untyped_claim.to_string(), Some(parse_error.clone())),
+        (unreadable, Some(parse_error)),
+    ] {
+        let relay = pending_initialize(false);
+        let capture = TranscriptCapture::default();
+        assert!(relay.admit_incoming(prelude.into(), &capture).is_empty());
+        let output = values(&sdk_lines(relay.admit_incoming(line.clone(), &capture)));
+        let shown = serde_json::to_string(&output).unwrap();
+        assert!(!shown.contains(prelude) && !shown.contains(MARKER), "{line}");
+        match settled {
+            None => assert!(
+                matches!(&output[..], [reply] if reply["id"] == 1 && reply["result"]["agentInfo"]["name"] == "aelix-acp")
+            ),
+            Some(error) => assert_eq!(output, [error], "{line}"),
+        }
+        assert!(relay.is_aelix_peer() && relay.standard_pending.lock().unwrap().is_empty());
+    }
+}
+
+/// A pending request's reply settles from its schema type with the SDK's
+/// own decoding, never by waiting for the Host deadline.
+fn settle(candidate: bool, method: &str, result: Value) -> Value {
+    let (relay, _) = pending_request(candidate, method);
+    let capture = TranscriptCapture::default();
+    let line = json!({"jsonrpc":"2.0","id":"load","result":result}).to_string();
+    let output = values(&sdk_lines(relay.admit_incoming(line, &capture)));
+    assert!(
+        relay.standard_pending.lock().unwrap().is_empty(),
+        "{candidate} {method}"
+    );
+    let [reply] = &output[..] else {
+        panic!("{candidate} {method}: {output:?}");
+    };
+    assert!(!reply.to_string().contains(MARKER), "{candidate} {method}");
+    reply.clone()
+}
+
+#[test]
+fn unknown_members_are_dropped_and_the_reply_settles() {
+    for candidate in [true, false] {
+        let reply = settle(
+            candidate,
+            "session/prompt",
+            json!({"stopReason":"end_turn","futureMember":MARKER}),
+        );
+        assert_eq!(reply["result"], json!({"stopReason":"end_turn"}));
+        let reply = settle(
+            candidate,
+            "session/new",
+            json!({"sessionId":"session","futureMember":{"text":MARKER}}),
+        );
+        assert_eq!(reply["result"], json!({"sessionId":"session"}));
+    }
+}
+
+#[test]
+fn integral_numbers_fill_float_fields() {
+    let update = json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session","update":{
+        "sessionUpdate":"usage_update","used":1,"size":2,"cost":{"amount":0,"currency":"USD"}}}});
+    let chunk = json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session","update":{
+        "sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi","annotations":{"priority":1}}}}});
+    for candidate in [true, false] {
+        let (relay, _) = pending_load(candidate);
+        let capture = TranscriptCapture::default();
+        let output = values(&sdk_lines(relay.admit_incoming(update.to_string(), &capture)));
+        assert!(matches!(&output[..], [frame] if frame["params"]["update"]["cost"]["amount"] == 0.0));
+        let output = values(&sdk_lines(relay.admit_incoming(chunk.to_string(), &capture)));
+        assert!(
+            matches!(&output[..], [frame] if frame["params"]["update"]["content"]["annotations"]["priority"] == 1.0)
+        );
+    }
+}
+
+#[test]
+fn unknown_tool_kinds_decode_as_other() {
+    let call = json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session","update":{
+        "sessionUpdate":"tool_call","toolCallId":"tool","title":"Read","kind":"future_kind"}}});
+    for candidate in [true, false] {
+        let (relay, _) = pending_load(candidate);
+        let capture = TranscriptCapture::default();
+        let output = sdk_lines(relay.admit_incoming(call.to_string(), &capture));
+        let [frame] = &values(&output)[..] else {
+            panic!("{candidate}: {output:?}");
+        };
+        assert_eq!(frame["params"]["update"]["toolCallId"], "tool");
+        assert!(!output[0].contains("future_kind"));
+    }
+}
+
+#[test]
+fn config_options_of_a_new_kind_are_skipped() {
+    for candidate in [true, false] {
+        let reply = settle(
+            candidate,
+            "session/new",
+            json!({"sessionId":"session","configOptions":[{"id":"next","name":MARKER,"type":"future_kind"}]}),
+        );
+        assert_eq!(reply["result"]["sessionId"], "session");
+        assert!(reply["result"]["configOptions"].as_array().is_none_or(Vec::is_empty));
+    }
+}
+
+#[test]
+fn capabilities_this_build_compiles_out_are_ignored() {
+    for candidate in [true, false] {
+        let relay = pending_initialize(candidate);
+        let capture = TranscriptCapture::default();
+        let init = json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,
+            "agentInfo":{"name":"aelix-acp","version":"1"},
+            "agentCapabilities":{"providers":{},"mcpCapabilities":{"http":true,"acp":true}}}});
+        let output = values(&sdk_lines(relay.admit_incoming(init.to_string(), &capture)));
+        let [reply] = &output[..] else {
+            panic!("{candidate}: {output:?}");
+        };
+        let capabilities = &reply["result"]["agentCapabilities"];
+        assert_eq!(capabilities["mcpCapabilities"]["http"], true);
+        assert!(capabilities.get("providers").is_none() && capabilities["mcpCapabilities"].get("acp").is_none());
+        assert!(relay.is_aelix_peer() || candidate);
+    }
+}
+
+#[test]
+fn members_that_default_on_error_settle_without_their_value() {
+    for candidate in [true, false] {
+        for modes in [json!(false), json!(MARKER)] {
+            let reply = settle(candidate, "session/load", json!({"modes":modes}));
+            assert_eq!(reply["result"], json!({}), "{candidate}");
+        }
+    }
+}
+
+#[test]
+fn untypeable_results_settle_at_once_with_a_host_parse_error() {
+    let parse_error = json!({"jsonrpc":"2.0","id":"load","error":{"code":-32700,"message":"ACP request failed"}});
+    for candidate in [true, false] {
+        for (method, result) in [
+            ("session/prompt", json!({"stopReason":"later","detail":MARKER})),
+            ("session/prompt", json!({"detail":MARKER})),
+            ("session/prompt", json!({"stopReason":[MARKER]})),
+            ("session/prompt", json!([MARKER])),
+            ("session/new", json!({"sessionId":false,"detail":MARKER})),
+            ("session/load", json!(MARKER)),
+            ("session/set_model", json!(MARKER)),
+        ] {
+            assert_eq!(settle(candidate, method, result), parse_error, "{candidate} {method}");
+        }
+        // Duplicate or private member names inside the result.
+        for result in [
+            format!(r#"{{"stopReason":"end_turn","stopReason":"{MARKER}"}}"#),
+            json!({"stopReason":"end_turn","extra":{"$serde_json::private::RawValue":MARKER}}).to_string(),
+        ] {
+            let (relay, _) = pending_request(candidate, "session/prompt");
+            let capture = TranscriptCapture::default();
+            let line = format!(r#"{{"jsonrpc":"2.0","id":"load","result":{result}}}"#);
+            assert_eq!(
+                values(&sdk_lines(relay.admit_incoming(line, &capture))),
+                std::slice::from_ref(&parse_error)
+            );
+            assert!(relay.standard_pending.lock().unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn unreadable_extension_results_settle_with_an_unknown_outcome() {
+    for (result, readable) in [
+        (r#"{"value":1}"#.to_owned(), true),
+        (format!(r#"{{"value":1,"value":"{MARKER}"}}"#), false),
+    ] {
+        let relay = RelayConnection::new(true, true);
+        relay.identify_peer(true);
+        let id = RequestId::Str("ext".into());
+        let (reply, mut outcome) = tokio::sync::oneshot::channel();
+        relay.wire.lock().unwrap().insert(
+            id.clone(),
+            super::super::WireRequest {
+                deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+                frame: None,
+                started: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                reply,
+            },
+        );
+        let capture = TranscriptCapture::default();
+        let line = format!(r#"{{"jsonrpc":"2.0","id":"ext","result":{result}}}"#);
+        assert_eq!(sdk_lines(relay.admit_incoming(line, &capture)), [sdk_ack(&id)]);
+        match outcome.try_recv().unwrap() {
+            Ok(value) => assert!(readable && value == json!({"value":1})),
+            Err(error) => assert!(!readable && matches!(error, RelayError::TransportUnknown)),
+        }
+        assert!(relay.wire.lock().unwrap().is_empty());
+    }
 }
 
 #[test]

@@ -76,12 +76,6 @@ impl RelayConnection {
         }
         let mut pending = self.standard_pending.lock().unwrap();
         if !self.aelix_admission() && method != "initialize" {
-            if self.candidate {
-                pending.insert(
-                    id.clone(),
-                    PendingStandard::new(method, PendingStandard::deadline_for(method)),
-                );
-            }
             return true;
         }
         let Some(request) = pending.get_mut(id) else {

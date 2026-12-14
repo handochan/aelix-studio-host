@@ -1,8 +1,11 @@
 //! The only admission path for Aelix stdout. A rejected member produces no
 //! peer-derived SDK input and does not acknowledge, cancel, or remove a
-//! pending request. A rejected peer request is answered by a Host stub.
+//! pending request. A correlated reply with a valid envelope settles its
+//! request once, with a Host parse error if its body cannot be typed. A
+//! rejected peer request is answered by a Host stub.
 mod codec;
 mod json;
+mod rejection;
 
 use super::{
     EXT_FRAME_LIMIT, IncomingFrame, RelayConnection, RelayError, STDIO_LINE_LIMIT, sdk_ack, valid_json_bounds,
@@ -10,45 +13,48 @@ use super::{
 use crate::protocol::{acp_error_wire, acp_transcript::TranscriptCapture, byte_grants};
 use agent_client_protocol::schema::v1::*;
 pub(crate) use codec::PeerLines;
+use rejection::Rejection;
+pub(super) use rejection::Rejections;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 const TRANSCRIPT_SETTLED: &str = "_aelix/transcript/settled";
+/// Host-built stand-in for a peer request to a Host method whose params
+/// failed admission. A Host SDK handler answers it with `-32602` and no data.
+pub(crate) const INVALID_PARAMS_STUB: &str = "_aelix/session/invalid_params";
+/// The SDK answers this unregistered stand-in with method-not-found.
+const UNSUPPORTED_STUB: &str = "_aelix/session/unsupported";
+const PEER_REQUESTS: [&str; 6] = [
+    "session/request_permission",
+    "terminal/create",
+    "terminal/output",
+    "terminal/kill",
+    "terminal/release",
+    "terminal/wait_for_exit",
+];
+const PEER_NOTIFICATIONS: [&str; 3] = ["session/update", "$/cancel_request", TRANSCRIPT_SETTLED];
 
+/// A Host-known method name for diagnostics; anything else is "other".
+fn known_method(method: Option<&str>) -> &'static str {
+    PEER_REQUESTS
+        .iter()
+        .chain(&PEER_NOTIFICATIONS)
+        .find(|known| Some(**known) == method)
+        .copied()
+        .unwrap_or("other")
+}
+
+/// Project a value through its schema type with the SDK's own decoding:
+/// unknown members are dropped, integral numbers fill `f64` fields, and the
+/// schema's `serde(other)`, `VecSkipError` and `DefaultOnError` readings
+/// apply. Members of features this build compiles out are dropped. Only
+/// modeled members cross.
 fn typed<T: DeserializeOwned + Serialize>(value: Value) -> Option<Value> {
     if !value.is_object() {
         return None;
     }
-    let projected = serde_json::to_value(T::deserialize(&value).ok()?).ok()?;
-    supplied_fields_valid(&value, &projected).then_some(projected)
-}
-
-// Some SDK optional fields default on decoding errors. Such a default must
-// not turn an invalid result into an acknowledgement of a pending request.
-fn supplied_fields_valid(input: &Value, projected: &Value) -> bool {
-    match (input, projected) {
-        (Value::Object(given), Value::Object(typed)) => given.iter().all(|(key, value)| {
-            typed.get(key).map_or_else(
-                || {
-                    // Explicit defaults omitted by agent-client-protocol-schema
-                    // 1.5.0 (v1/tool_call.rs and v1/agent.rs).
-                    value.is_null()
-                        || value.as_array().is_some_and(Vec::is_empty)
-                        || (matches!(key.as_str(), "env" | "headers")
-                            && value.as_object().is_some_and(|m| m.is_empty()))
-                        || (key == "optional" && value == false)
-                        || (key == "secret" && value == true)
-                        || (given.get("sessionUpdate").is_some_and(|v| v == "tool_call")
-                            && ((key == "kind" && value == "other") || (key == "status" && value == "pending")))
-                },
-                |out| supplied_fields_valid(value, out),
-            )
-        }),
-        (Value::Array(given), Value::Array(typed)) => {
-            given.len() == typed.len() && given.iter().zip(typed).all(|(a, b)| supplied_fields_valid(a, b))
-        }
-        _ => input == projected,
-    }
+    serde_json::to_value(T::deserialize(value).ok()?).ok()
 }
 
 fn success(method: &str, mut value: Value) -> Option<Value> {
@@ -56,10 +62,14 @@ fn success(method: &str, mut value: Value) -> Option<Value> {
     match method {
         "initialize" => typed::<InitializeResponse>(value),
         "session/new" | "session/load" => {
-            let models = match value.as_object_mut()?.remove("models") {
-                None | Some(Value::Null) => None,
-                Some(models) => Some(serde_json::to_value(LegacySessionModelState::from_state_value(&models)?).ok()?),
-            };
+            // Undecodable legacy models are ignored, as the session flow
+            // already does for its own reads.
+            let models = value
+                .as_object_mut()?
+                .remove("models")
+                .as_ref()
+                .and_then(LegacySessionModelState::from_state_value)
+                .and_then(|models| serde_json::to_value(models).ok());
             let mut result = if method == "session/new" {
                 typed::<NewSessionResponse>(value)?
             } else {
@@ -75,7 +85,9 @@ fn success(method: &str, mut value: Value) -> Option<Value> {
         "session/prompt" => typed::<PromptResponse>(value),
         "session/set_mode" => typed::<SetSessionModeResponse>(value),
         "session/set_config_option" => typed::<SetSessionConfigOptionResponse>(value),
-        "session/set_model" if value.is_null() || value.as_object().is_some_and(|o| o.is_empty()) => Some(value),
+        // No member of this unstable result is read.
+        "session/set_model" if value.is_null() => Some(value),
+        "session/set_model" if value.is_object() => Some(json!({})),
         "session/close" => typed::<CloseSessionResponse>(value),
         "session/list" => typed::<ListSessionsResponse>(value),
         "authenticate" => typed::<AuthenticateResponse>(value),
@@ -103,7 +115,8 @@ fn call_params(method: &str, request: bool, value: Value) -> Option<Value> {
 }
 
 enum Handshake<'a> {
-    /// A correlated initialize result; `true` only for a valid aelix-acp result.
+    /// A correlated initialize result; `true` for an aelix-acp claim and for
+    /// a result that cannot be read, since it cannot name another agent.
     Identity(bool),
     /// A correlated initialize error. It names no peer, so its text is
     /// handled as an Aelix peer's would be.
@@ -122,18 +135,25 @@ enum Call {
     },
 }
 
-/// The SDK answers this Host-built request with a method-not-found error, so
-/// the peer's request settles without any peer-provided method or params.
-fn unsupported_request(id: RequestId) -> Option<IncomingFrame> {
-    let frame = json!({"jsonrpc":"2.0","id":id,"method":"_aelix/session/unsupported","params":{}});
-    (frame["id"].to_string().len() <= byte_grants::MAX_ID_BYTES).then(|| IncomingFrame::Sdk(frame.to_string()))
+/// The SDK answers this Host-built request with invalid-params for a Host
+/// method and method-not-found otherwise, so the peer's request settles
+/// without any peer-provided method or params.
+fn host_stub(id: RequestId, method: Option<&str>) -> Option<(IncomingFrame, i32)> {
+    let (stub, code) = if method.is_some_and(|m| PEER_REQUESTS.contains(&m)) {
+        (INVALID_PARAMS_STUB, -32602)
+    } else {
+        (UNSUPPORTED_STUB, -32601)
+    };
+    let frame = json!({"jsonrpc":"2.0","id":id,"method":stub,"params":{}});
+    (frame["id"].to_string().len() <= byte_grants::MAX_ID_BYTES).then(|| (IncomingFrame::Sdk(frame.to_string()), code))
 }
 
 impl RelayConnection {
     /// Select compatibility only after a correlated initialize result. Until
     /// then the generic launcher has no identity: hold its unsolicited lines
-    /// out of every consumer. A valid aelix-acp result discards them; a result
-    /// for another agent replays them for the existing decoder.
+    /// out of every consumer. An aelix-acp claim or an unreadable result
+    /// discards them; a result for another agent replays them for the
+    /// existing decoder.
     pub(in crate::protocol) fn admit_incoming(
         &self,
         line: String,
@@ -154,13 +174,15 @@ impl RelayConnection {
                 }
                 Some(Handshake::Error(member)) => return self.admit_member(member, transcript).into_iter().collect(),
                 None => {
-                    if !self.candidate && !line.is_empty() {
-                        let mut prelude = self.bootstrap_prelude.lock().unwrap();
-                        if prelude.len() < 128
-                            && prelude.iter().map(String::len).sum::<usize>() + line.len() <= STDIO_LINE_LIMIT
-                        {
-                            prelude.push(line);
-                        }
+                    let mut prelude = self.bootstrap_prelude.lock().unwrap();
+                    if !self.candidate
+                        && !line.is_empty()
+                        && prelude.len() < 128
+                        && prelude.iter().map(String::len).sum::<usize>() + line.len() <= STDIO_LINE_LIMIT
+                    {
+                        prelude.push(line);
+                    } else {
+                        self.rejections.note(Rejection::Unidentified, "line", "other", None);
                     }
                     return Vec::new();
                 }
@@ -219,16 +241,12 @@ impl RelayConnection {
             // reports any connect failure as a failed handshake; the text only
             // ever reached diagnostics (manager/acp/agent.rs).
             (None, Some(_)) => Some(Handshake::Error(line)),
-            (Some(result), None) => {
-                let result = json::value(result)?;
-                let aelix = result.pointer("/agentInfo/name").and_then(Value::as_str) == Some("aelix-acp");
-                // An aelix-acp claim must be a valid result to identify the
-                // peer; any other result is decoded by the SDK as before.
-                if (aelix || self.candidate) && (fields.len() != 3 || success("initialize", result).is_none()) {
-                    return None;
-                }
-                Some(Handshake::Identity(aelix))
-            }
+            // An aelix-acp claim, or a result that cannot be read, settles
+            // under Aelix admission: typed, or a Host parse error. Any other
+            // result is decoded by the SDK as before.
+            (Some(result), None) => Some(Handshake::Identity(json::value(result).is_none_or(|result| {
+                result.pointer("/agentInfo/name").and_then(Value::as_str) == Some("aelix-acp")
+            }))),
             _ => None,
         }
     }
@@ -236,6 +254,7 @@ impl RelayConnection {
     pub(in crate::protocol) fn admit_aelix(&self, line: &str, transcript: &TranscriptCapture) -> Option<IncomingFrame> {
         if line.len() > STDIO_LINE_LIMIT {
             transcript.unreadable_input();
+            self.rejections.note(Rejection::Unreadable, "line", "other", None);
             return None;
         }
         if line.trim_start().starts_with('[') {
@@ -243,10 +262,12 @@ impl RelayConnection {
                 // ACP stdio carries one message per line. A batch could hide
                 // replay frames, so a staged transcript cannot complete.
                 transcript.unreadable_input();
+                self.rejections.note(Rejection::Batch, "line", "other", None);
                 return None;
             }
             let Some(entries) = json::batch(line) else {
                 transcript.unreadable_input();
+                self.rejections.note(Rejection::Unreadable, "line", "other", None);
                 return None;
             };
             let mut accepted = Vec::new();
@@ -263,6 +284,7 @@ impl RelayConnection {
     fn admit_member(&self, raw: &str, transcript: &TranscriptCapture) -> Option<IncomingFrame> {
         let Some(fields) = json::fields(raw) else {
             transcript.unreadable_input();
+            self.rejections.note(Rejection::Unreadable, "line", "other", None);
             return None;
         };
         let version = fields
@@ -277,6 +299,11 @@ impl RelayConnection {
 
         if let Some(method) = fields.get("method") {
             let method = serde_json::from_str::<String>(method).ok();
+            let frame = if matches!(id, Some(Some(_))) {
+                "request"
+            } else {
+                "notification"
+            };
             return match self.admit_call(raw, &fields, version.as_deref(), method.as_deref(), id, transcript) {
                 Call::Admitted(frame) => Some(frame),
                 Call::Consumed => None,
@@ -286,57 +313,106 @@ impl RelayConnection {
                     if matches!(method.as_deref(), None | Some("session/update" | TRANSCRIPT_SETTLED)) {
                         transcript.unreadable_input();
                     }
-                    reply.and_then(unsupported_request)
+                    let stub = reply.and_then(|id| host_stub(id, method.as_deref()));
+                    let code = stub.as_ref().map(|(_, code)| *code);
+                    self.rejections
+                        .note(Rejection::Call, frame, known_method(method.as_deref()), code);
+                    stub.map(|(stub, _)| stub)
                 }
             };
         }
-
-        if fields.contains_key("params") {
-            return None;
+        match self.admit_reply(raw, &fields, version.as_deref(), id, transcript) {
+            Ok(frame) => Some(frame),
+            Err(reason) => {
+                self.rejections.note(reason, "response", "other", None);
+                None
+            }
         }
-        let id = id??;
+    }
+
+    /// Settle a live request from a reply. The envelope, including the error
+    /// object's code and message, is checked before any pending lookup, and
+    /// a failed check leaves the request live. Unknown envelope members are
+    /// dropped, as the SDK did. A correlated body that cannot be typed
+    /// settles at once with a Host parse error rather than at its deadline.
+    fn admit_reply(
+        &self,
+        raw: &str,
+        fields: &BTreeMap<String, &str>,
+        version: Option<&str>,
+        id: Option<Option<RequestId>>,
+        transcript: &TranscriptCapture,
+    ) -> Result<IncomingFrame, Rejection> {
+        let (false, Some(Some(id))) = (fields.contains_key("params"), id) else {
+            return Err(Rejection::Envelope);
+        };
+        let version_ok = version == Some("2.0");
         match (fields.get("error"), fields.get("result")) {
             (Some(error), None) => {
-                if !error.trim_start().starts_with('{') {
-                    return None;
-                }
-                let error = json::fields(error)?;
-                let code: i32 = serde_json::from_str(error.get("code")?).ok()?;
-                let message: String = serde_json::from_str(error.get("message")?).ok()?;
-                let version_ok = version.as_deref() == Some("2.0");
+                let error = error
+                    .trim_start()
+                    .starts_with('{')
+                    .then(|| json::fields(error))
+                    .flatten()
+                    .ok_or(Rejection::Envelope)?;
+                let code: i32 = error
+                    .get("code")
+                    .and_then(|code| serde_json::from_str(code).ok())
+                    .ok_or(Rejection::Envelope)?;
+                let message: String = error
+                    .get("message")
+                    .and_then(|message| serde_json::from_str(message).ok())
+                    .ok_or(Rejection::Envelope)?;
                 if version_ok && self.extension_pending(&id) {
                     let outcome = if raw.len() > EXT_FRAME_LIMIT || code == -33100 {
                         RelayError::TransportUnknown
                     } else {
                         RelayError::Agent(i64::from(code))
                     };
-                    return self.finish_extension(&id, Err(outcome));
+                    return self.finish_extension(&id, Err(outcome)).ok_or(Rejection::Uncorrelated);
                 }
                 let data = error.get("data").and_then(|v| json::value(v));
                 self.standard_error(id, version_ok, code, &message, data.as_ref(), transcript)
             }
-            (None, Some(raw_result)) if version.as_deref() == Some("2.0") && fields.len() == 3 => {
+            (None, Some(raw_result)) if version_ok => {
                 if self.extension_pending(&id) {
-                    if !valid_json_bounds(raw.as_bytes()) {
-                        return None;
+                    // An unreadable or over-budget H1 result has an unknown
+                    // public outcome.
+                    let result = valid_json_bounds(raw.as_bytes())
+                        .then(|| json::value(raw_result))
+                        .flatten();
+                    let readable = result.is_some();
+                    let outcome = result
+                        .filter(|_| raw.len() <= EXT_FRAME_LIMIT)
+                        .ok_or(RelayError::TransportUnknown);
+                    let frame = self.finish_extension(&id, outcome).ok_or(Rejection::Uncorrelated)?;
+                    if !readable {
+                        self.rejections
+                            .note(Rejection::Untypeable, "response", "extension", None);
                     }
-                    let result = json::value(raw_result)?;
-                    // A valid but over-budget H1 result has an unknown public
-                    // outcome. Malformed replies above leave the request live.
-                    return self.finish_extension(
-                        &id,
-                        if raw.len() <= EXT_FRAME_LIMIT {
-                            Ok(result)
-                        } else {
-                            Err(RelayError::TransportUnknown)
-                        },
-                    );
+                    return Ok(frame);
                 }
-                let method = self.pending_method(&id)?;
-                let result = success(&method, json::value(raw_result)?)?;
-                self.publish_standard(&id, json!({"jsonrpc":"2.0","id":id,"result":result}), transcript)
+                let method = self.pending_method(&id).ok_or(Rejection::Uncorrelated)?;
+                let result = json::value(raw_result).and_then(|result| success(&method, result));
+                let typed = result.is_some();
+                let reply = match result {
+                    Some(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
+                    None => {
+                        let error =
+                            acp_error_wire::public_error(-32700, "", None, false, self.negotiated_byte_source());
+                        json!({"jsonrpc":"2.0","id":id,"error":error})
+                    }
+                };
+                let frame = self
+                    .publish_standard(&id, reply, transcript)
+                    .ok_or(Rejection::Uncorrelated)?;
+                if !typed {
+                    self.rejections
+                        .note(Rejection::Untypeable, "response", &method, Some(-32700));
+                }
+                Ok(frame)
             }
-            _ => None,
+            _ => Err(Rejection::Envelope),
         }
     }
 
@@ -344,7 +420,7 @@ impl RelayConnection {
     fn admit_call(
         &self,
         raw: &str,
-        fields: &std::collections::BTreeMap<String, &str>,
+        fields: &BTreeMap<String, &str>,
         version: Option<&str>,
         method: Option<&str>,
         id: Option<Option<RequestId>>,
@@ -429,15 +505,16 @@ impl RelayConnection {
         message: &str,
         data: Option<&Value>,
         transcript: &TranscriptCapture,
-    ) -> Option<IncomingFrame> {
-        let method = self.pending_method(&id)?;
+    ) -> Result<IncomingFrame, Rejection> {
+        let method = self.pending_method(&id).ok_or(Rejection::Uncorrelated)?;
         let opening = matches!(method.as_str(), "session/load" | "session/new" | "session/fork");
         if !(version_ok || opening && code == -32004) {
-            return None;
+            return Err(Rejection::Envelope);
         }
         let data = if version_ok { data } else { None };
         let error = acp_error_wire::public_error(code, message, data, opening, self.negotiated_byte_source());
         self.publish_standard(&id, json!({"jsonrpc":"2.0","id":id,"error":error}), transcript)
+            .ok_or(Rejection::Uncorrelated)
     }
 
     fn publish_standard(&self, id: &RequestId, value: Value, transcript: &TranscriptCapture) -> Option<IncomingFrame> {

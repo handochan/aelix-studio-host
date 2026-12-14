@@ -1,6 +1,7 @@
 //! Host-side ACP session relay. Feature payloads stay opaque at this boundary.
 mod inbound;
 mod pending;
+pub(super) use inbound::INVALID_PARAMS_STUB;
 pub(crate) use inbound::PeerLines;
 pub(super) use pending::LOCAL_TIMEOUT;
 
@@ -117,6 +118,7 @@ pub(crate) struct RelayConnection {
     pending_changed: tokio::sync::Notify,
     pub(super) local_incoming: OnceLock<tokio::sync::mpsc::UnboundedSender<std::io::Result<String>>>,
     input_history: Arc<AcpInputHistory>,
+    rejections: inbound::Rejections,
 }
 
 struct RelaySession {
@@ -317,6 +319,7 @@ impl RelayConnection {
             pending_changed: Default::default(),
             local_incoming: OnceLock::new(),
             input_history: Arc::default(),
+            rejections: Default::default(),
         }
     }
 

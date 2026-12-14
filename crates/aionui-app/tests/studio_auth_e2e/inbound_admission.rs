@@ -55,6 +55,12 @@ async fn exercise(agent: &str, sequence: impl FnOnce(Value) -> String, oversized
         !log.contains("private-h1-standard"),
         "canary crossed the diagnostic boundary"
     );
+    // Every sequence here has rejected frames, which leave a code-only warning.
+    assert!(
+        log.lines()
+            .any(|line| line.contains("WARN") && line.contains("Rejected Aelix inbound frame")),
+        "a rejection must be visible at warn"
+    );
     assert_eq!(
         log.lines()
             .filter(|line| line.contains("ACP request settled")
@@ -115,9 +121,8 @@ fn every_outcome(agent: &str, good: Value) -> String {
         // Duplicate member names in the envelope and in the error.
         format!(r#"{{"jsonrpc":"2.0","id":"{ID}","id":"{ID}","error":{error}}}"#),
         format!(r#"{{"jsonrpc":"2.0","id":"{ID}","error":{{"code":-32004,"message":"x","message":"{MARKER}"}}}}"#),
-        // Wrong types in an error, a result and a notification.
+        // Wrong types in an error object and a notification.
         json!({"jsonrpc":"2.0","id":ID,"error":{"code":-32004,"message":[MARKER]}}).to_string(),
-        json!({"jsonrpc":"2.0","id":ID,"result":{"modes":MARKER}}).to_string(),
         json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":false,"update":MARKER}}).to_string(),
         // Both method and error; both result and error with undecodable data.
         json!({"jsonrpc":"2.0","id":ID,"method":null,"error":error}).to_string(),
@@ -194,7 +199,14 @@ async fn rejected_peer_requests_get_one_host_reply_without_peer_text() {
         ids.sort_unstable();
         assert_eq!(ids, ["peer-request-permission", "peer-request-unknown"], "{agent}");
         for reply in &replies {
-            assert_eq!(reply["error"]["code"], -32601, "{agent} {reply}");
+            // Invalid params for a Host method; method-not-found otherwise.
+            let invalid = reply["id"] == "peer-request-permission";
+            assert_eq!(
+                reply["error"]["code"],
+                if invalid { -32602 } else { -32601 },
+                "{agent} {reply}"
+            );
+            assert!(!invalid || reply["error"].get("data").is_none(), "{agent} {reply}");
             assert!(reply.get("result").is_none());
             assert!(!reply.to_string().contains("private-h1-standard"), "{agent} {reply}");
         }
@@ -302,7 +314,67 @@ async fn initialize_failures_settle_at_once_without_peer_text() {
         !log.contains("private-h1-standard"),
         "initialize text reached a diagnostic"
     );
-    assert!(log.contains("Failed to establish ACP protocol connection"));
+    // The startup log keeps the Host classification of the code-only error.
+    let failures: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("Failed to establish ACP protocol connection"))
+        .collect();
+    assert!(
+        failures.len() >= 3
+            && failures
+                .iter()
+                .all(|line| line.contains("agent_internal") && line.contains("code=-32603")),
+        "{failures:?}"
+    );
+}
+
+/// A correlated open result settles at once: typed with the schema's own
+/// decoding, or with a Host parse error when it cannot be typed.
+#[tokio::test]
+async fn open_results_settle_at_once_typed_or_with_a_host_parse_error() {
+    let tolerated = json!({"modes":MARKER,"futureMember":MARKER,
+        "configOptions":[{"id":"next","name":MARKER,"type":"future_kind"}]});
+    for agent in ["custom-aelix", "builtin-aelix"] {
+        for (result, status) in [
+            (tolerated.clone(), StatusCode::OK),
+            (json!([MARKER]), StatusCode::BAD_GATEWAY),
+        ] {
+            let trace = byte_grants::ByteTrace::default();
+            let capture = trace.clone();
+            let _subscriber = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::TRACE)
+                    .with_writer(move || capture.clone())
+                    .finish(),
+            );
+            let directory = tempfile::tempdir().unwrap();
+            let dir = directory.path();
+            std::fs::write(dir.join("relay-calls.host-bytes-enabled"), "").unwrap();
+            let host = start_relay_host(dir, fixture(dir).await).await;
+            let id = create(&host, dir, agent).await;
+            let ensure = || {
+                host.client
+                    .post(format!("{}/api/conversations/{id}/runtime/ensure", host.url))
+                    .header(PRIVATE_HEADER, FIXTURE_TOKEN)
+            };
+            read(ensure().send().await.unwrap(), StatusCode::OK).await;
+            host.tasks.kill_and_wait(&id, None).await;
+            let reply = json!({"jsonrpc":"2.0","id":ID,"result":result});
+            std::fs::write(dir.join("relay-calls.load-refusal"), reply.to_string()).unwrap();
+            // Well inside the 120-second open deadline.
+            let response = tokio::time::timeout(Duration::from_secs(10), async {
+                read(ensure().send().await.unwrap(), status).await
+            })
+            .await
+            .expect("the open settles from its one reply");
+            assert!(!response.to_string().contains(MARKER), "{agent} {response}");
+            host.tasks.kill_and_wait(&id, None).await;
+            let log = String::from_utf8(trace.0.lock().unwrap().clone()).unwrap();
+            assert!(!log.contains(MARKER), "{agent}: peer text reached a log");
+            assert_eq!(log.contains("untypeable_body"), status != StatusCode::OK, "{agent}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -326,7 +398,6 @@ async fn rejected_responses_leave_the_protected_request_available_for_its_reply(
             let error = json!({"code":-32004,"message":MARKER});
             [
                 json!({"jsonrpc":"2.0","id":ID,"method":null,"error":error}).to_string(),
-                json!({"jsonrpc":"2.0","id":ID,"result":{"modes":false}}).to_string(),
                 json!({"jsonrpc":"2.0","id":ID,"result":{},"error":error}).to_string(),
                 format!(r#"{{"jsonrpc":"2.0","id":"{ID}","id":"{ID}","error":{error}}}"#),
                 json!({"jsonrpc":"2.0","id":ID,"error":{"code":-32004,"message":[MARKER]}}).to_string(),
