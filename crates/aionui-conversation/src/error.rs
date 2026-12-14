@@ -181,6 +181,9 @@ impl From<AgentError> for ConversationError {
             AgentError::BadRequest(reason) => Self::BadRequest { reason },
             AgentError::Unauthorized(reason) => Self::Unauthorized { reason },
             AgentError::Forbidden(reason) => Self::Forbidden { reason },
+            AgentError::ProvisionalReapUnconfirmed => Self::Busy {
+                reason: error.to_string(),
+            },
             AgentError::Conflict(reason) => Self::Busy { reason },
             AgentError::RateLimited => Self::RateLimited,
             AgentError::Internal(reason) => Self::Internal { reason },

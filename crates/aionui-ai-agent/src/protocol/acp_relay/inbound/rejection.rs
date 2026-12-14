@@ -78,4 +78,9 @@ impl Rejections {
     pub(super) fn total(&self) -> u64 {
         self.counts.iter().map(|count| count.load(Ordering::Relaxed)).sum()
     }
+
+    #[cfg(test)]
+    pub(super) fn count(&self, reason: Rejection) -> u64 {
+        self.counts[reason as usize].load(Ordering::Relaxed)
+    }
 }

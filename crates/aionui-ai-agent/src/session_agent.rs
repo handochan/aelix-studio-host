@@ -1336,69 +1336,27 @@ impl IAgentTask for SessionAgentTask {
     }
 
     async fn send_message(&self, data: SendMessageData) -> Result<(), AgentSendError> {
-        self.runtime.touch();
-        let content = self.build_prompt_blocks(&data).await?;
-        // DEV (`--dump-prompts`): borrow the final blocks BEFORE they move into
-        // Command::Send. No-op / best-effort — never affects the dispatch.
-        self.dump_session_cli_final_input(&content, Some(data.msg_id.as_str()));
+        self.submit_message(data, None).await.map(|_| ())
+    }
 
-        let cmd = Command::Send {
-            content,
-            metadata: CommandMeta {
-                command_id: self.next_command_id(),
-                cwd: None,
-                extra_args: Vec::new(),
-                client_msg_id: Some(data.msg_id),
-            },
-        };
-        // Emit the turn-start lifecycle frame BEFORE dispatch, exactly like the ACP
-        // path (agent_session_flow.rs emits Start{session_id} right before prompt()).
-        // The backend's own turn-start signal (claude/codex PromptAccepted) arrives
-        // AFTER the first text delta, so it cannot drive an at-the-front Start — the
-        // send call is the correct, ordering-stable anchor. session_id is None on the
-        // very first turn (backend not yet bound) and filled on every subsequent turn.
-        let _ = self.runtime.tx.send(AgentStreamEvent::Start(StartEventData {
-            session_id: self.runtime.session_id(),
-        }));
-        self.runtime.set_status(ConversationStatus::Running);
-        match self.backend.dispatch(cmd).await {
-            Ok(_receipt) => Ok(()),
-            // Dead resume anchor surfaced at DISPATCH time (codex rejected the
-            // thread/resume → bound-thread poison, ELECTRON-3Q0): the stored anchor
-            // can never resume again — clear it NOW so the auto-replay (and any
-            // later send) rebuilds Fresh. The stream-side self-heal
-            // (`is_dead_resume_anchor`) cannot cover this path: a dispatch error
-            // never becomes a `TurnResult` on the event pump.
-            Err(BackendError::SessionNotFound(detail)) => {
-                if let Some(repo) = self.session_repo.as_ref() {
-                    match repo
-                        .clear_session_id_for_user(&self.user_id, &self.conversation_id)
-                        .await
-                    {
-                        Ok(_) => tracing::info!(
-                            conversation_id = %self.conversation_id,
-                            "send: cleared dead resume anchor (backend session not found) — next attempt opens Fresh"
-                        ),
-                        Err(err) => tracing::warn!(
-                            conversation_id = %self.conversation_id,
-                            error = %err,
-                            "send: clear_session_id failed"
-                        ),
-                    }
-                }
-                // The "Session not found" prefix classifies as
-                // `UserAgentSessionNotFound` (retryable) so `TurnRecoveryPolicy`
-                // auto-replays once — with the anchor cleared above, the replay
-                // opens Fresh and recovers transparently.
-                Err(AgentSendError::from_agent_error(AgentError::not_found(format!(
-                    "Session not found: {detail}"
-                ))))
-            }
-            Err(e) => Err(AgentSendError::from_agent_error(AgentError::bad_gateway(e.to_string()))),
-        }
+    async fn send_with_dispatch(
+        &self,
+        data: SendMessageData,
+        gate: &crate::types::TurnDispatch,
+    ) -> Result<bool, AgentSendError> {
+        self.submit_message(data, Some(gate)).await
     }
 
     async fn cancel(&self) -> Result<(), AgentError> {
+        self.runtime.touch();
+        self.backend
+            .cancel_claimed_turn()
+            .await
+            .map(|_| ())
+            .map_err(|e| AgentError::internal(e.to_string()))
+    }
+
+    async fn cancel_for_restart(&self) -> Result<(), AgentError> {
         self.runtime.touch();
         self.backend
             .dispatch(Command::Cancel {
@@ -1450,6 +1408,84 @@ impl IAgentTask for SessionAgentTask {
 }
 
 impl SessionAgentTask {
+    async fn submit_message(
+        &self,
+        data: SendMessageData,
+        gate: Option<&crate::types::TurnDispatch>,
+    ) -> Result<bool, AgentSendError> {
+        if gate.is_some_and(crate::types::TurnDispatch::is_stopped) {
+            return Ok(false);
+        }
+
+        self.runtime.touch();
+        let content = self.build_prompt_blocks(&data).await?;
+        // DEV (`--dump-prompts`): borrow the final blocks BEFORE they move into
+        // Command::Send. No-op / best-effort — never affects the dispatch.
+        self.dump_session_cli_final_input(&content, Some(data.msg_id.as_str()));
+
+        let cmd = Command::Send {
+            content,
+            metadata: CommandMeta {
+                command_id: self.next_command_id(),
+                cwd: None,
+                extra_args: Vec::new(),
+                client_msg_id: Some(data.msg_id),
+            },
+        };
+        let publish_start = || {
+            let _ = self.runtime.tx.send(AgentStreamEvent::Start(StartEventData {
+                session_id: self.runtime.session_id(),
+            }));
+            self.runtime.set_status(ConversationStatus::Running);
+        };
+        let receipt = match gate {
+            Some(gate) => {
+                self.backend
+                    .dispatch_with_admission(cmd, &|| gate.handoff(publish_start).is_some())
+                    .await
+            }
+            None => {
+                publish_start();
+                self.backend.dispatch(cmd).await
+            }
+        };
+        match receipt {
+            Ok(receipt) => Ok(receipt.accepted),
+            // Dead resume anchor surfaced at DISPATCH time (codex rejected the
+            // thread/resume → bound-thread poison, ELECTRON-3Q0): the stored anchor
+            // can never resume again — clear it NOW so the auto-replay (and any
+            // later send) rebuilds Fresh. The stream-side self-heal
+            // (`is_dead_resume_anchor`) cannot cover this path: a dispatch error
+            // never becomes a `TurnResult` on the event pump.
+            Err(BackendError::SessionNotFound(detail)) => {
+                if let Some(repo) = self.session_repo.as_ref() {
+                    match repo
+                        .clear_session_id_for_user(&self.user_id, &self.conversation_id)
+                        .await
+                    {
+                        Ok(_) => tracing::info!(
+                            conversation_id = %self.conversation_id,
+                            "send: cleared dead resume anchor (backend session not found) — next attempt opens Fresh"
+                        ),
+                        Err(err) => tracing::warn!(
+                            conversation_id = %self.conversation_id,
+                            error = %err,
+                            "send: clear_session_id failed"
+                        ),
+                    }
+                }
+                // The "Session not found" prefix classifies as
+                // `UserAgentSessionNotFound` (retryable) so `TurnRecoveryPolicy`
+                // auto-replays once — with the anchor cleared above, the replay
+                // opens Fresh and recovers transparently.
+                Err(AgentSendError::from_agent_error(AgentError::not_found(format!(
+                    "Session not found: {detail}"
+                ))))
+            }
+            Err(e) => Err(AgentSendError::from_agent_error(AgentError::bad_gateway(e.to_string()))),
+        }
+    }
+
     /// Awaitable force-kill (aligns with `AcpAgentManager::kill_and_wait`): the
     /// awaitable teardown entry the `UserCancel` watchdog uses. For a
     /// `UserCancelTimeout` kill it emits the clean `Finish` synchronously FIRST
@@ -6899,6 +6935,83 @@ mod pump_tests {
                 ..Capabilities::default()
             }
         }
+    }
+
+    #[tokio::test]
+    async fn stop_marks_turn_while_session_backend_receipt_is_pending() {
+        use crate::agent_task::IAgentTask;
+        use crate::types::TurnDispatch;
+        struct HeldReceipt {
+            entered: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+            sends: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl SessionBackend for HeldReceipt {
+            async fn dispatch(&self, cmd: Command) -> Result<CommandReceipt, BackendError> {
+                self.dispatch_with_admission(cmd, &|| true).await
+            }
+            async fn dispatch_with_admission(
+                &self,
+                cmd: Command,
+                admit: &(dyn Fn() -> bool + Sync),
+            ) -> Result<CommandReceipt, BackendError> {
+                if !admit() {
+                    return Ok(CommandReceipt::suppressed(1));
+                }
+                assert!(matches!(cmd, Command::Send { .. }));
+                self.sends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(CommandReceipt {
+                    accepted: true,
+                    admission: Admission::Started,
+                    turn_gen: 1,
+                })
+            }
+            fn events(&self) -> BoxStream<'static, SessionEnvelope> {
+                Box::pin(futures_util::stream::pending())
+            }
+            fn capabilities(&self) -> Capabilities {
+                Capabilities::default()
+            }
+        }
+        let peer = Arc::new(HeldReceipt {
+            entered: Default::default(),
+            release: Default::default(),
+            sends: 0.into(),
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv".into(),
+            "user".into(),
+            "/w".into(),
+            peer.clone(),
+            None,
+        );
+        let gate = Arc::new(TurnDispatch::default());
+        let message = SendMessageData {
+            content: "hello".into(),
+            msg_id: "m".into(),
+            turn_id: Some("t".into()),
+            hidden_input_id: None,
+            files: vec![],
+            attachments: vec![],
+            inject_skills: vec![],
+        };
+        let send = tokio::spawn({
+            let task = task.clone();
+            let gate = gate.clone();
+            let msg = message.clone();
+            async move { task.send_with_dispatch(msg, &gate).await }
+        });
+        peer.entered.notified().await;
+        gate.stop();
+        assert!(!task.send_with_dispatch(message, &gate).await.unwrap());
+        assert!(!send.is_finished());
+        peer.release.notify_one();
+        assert!(send.await.unwrap().unwrap());
+        assert_eq!(peer.sends.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     // Image-capable backend: an image attachment leaves the [[AION_FILES]]

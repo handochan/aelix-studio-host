@@ -212,12 +212,15 @@ impl RelayConnection {
                     "data":{(LOCAL_TIMEOUT):true}}})
                 .to_string();
             }
-            let mut wire = self.wire.lock().unwrap();
-            let id = wire.iter().find(|(_, r)| r.deadline <= now).map(|(id, _)| id.clone());
-            if let Some(id) = id
-                && let Some(request) = wire.remove(&id)
-            {
-                let _ = request.reply.send(Err(RelayError::DeadlineUnknown));
+            let expired = {
+                let mut wire = self.wire.lock().unwrap();
+                let id = wire.iter().find(|(_, r)| r.deadline <= now).map(|(id, _)| id.clone());
+                id.and_then(|id| wire.remove(&id).map(|request| (id, request)))
+            };
+            if let Some((id, request)) = expired {
+                let outcome = Err(RelayError::DeadlineUnknown);
+                self.extension_retired(&id, &outcome);
+                let _ = request.reply.send(outcome);
                 return sdk_ack(&id);
             }
         }

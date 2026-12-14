@@ -63,6 +63,14 @@ impl PermissionRouter {
 
                 let call_id = perm_req.request.tool_call.tool_call_id.to_string();
 
+                // Bound cards can only enter through the raw, request-ID-aware
+                // Studio transport. Refuse a tagged card on any fallback path.
+                if crate::protocol::bound_approval::marked(&perm_req.request)
+                    || crate::protocol::bound_approval::is_manual_card_id(&call_id)
+                {
+                    let _ = perm_req.response_tx.send(PermissionDecision::Cancelled);
+                    continue;
+                }
                 // Auto-approve team MCP tools without user interaction.
                 if let Some(option_id) = auto_approve_option_id(&perm_req.request) {
                     info!(

@@ -30,6 +30,7 @@ pub(super) fn sink_with_reverse(
     reverse: mpsc::Receiver<ReverseRequest>,
 ) -> (impl Sink<String, Error = io::Error> + Send, tokio::task::JoinHandle<()>) {
     let (standard_tx, standard_rx) = mpsc::channel(8);
+    relay.approvals.attach_writer(standard_tx.downgrade());
     // The application reserves a pending SDK slot before this queue.
     let (relay_tx, relay_rx) = mpsc::unbounded_channel();
     let wire = relay.clone();
@@ -210,6 +211,12 @@ async fn write_standard(
     relay: &RelayConnection,
     frame: StandardFrame,
 ) -> io::Result<()> {
+    if let Some(cancel) = frame.idle_cancel {
+        return cancel.write(writer, relay, &frame.line).await;
+    }
+    if let Some(delivery) = frame.manual {
+        return delivery.write(writer, &relay.approvals, &frame.line).await;
+    }
     let mut line = check_stdio_line(frame.line).map_err(io::Error::other)?;
     if let Some(id) = frame.request_id {
         let first = std::future::poll_fn(|cx| {
@@ -265,6 +272,9 @@ async fn write_relay(
                 continue;
             }
             _ = tokio::time::sleep_until(deadline) => Err(RelayError::DeadlineUnknown),
+            // An idle Stop withdrew this write before its first byte. Nothing
+            // was sent, and the binding is unchanged.
+            _ = frame.revoked.cancelled() => Err(RelayError::Unavailable),
             result = admission.acquire() => result,
         };
         let lock = match lock {
@@ -313,6 +323,8 @@ async fn write_relay(
             None => {
                 let reason = if admission.browser.as_ref().is_some_and(|guard| !guard.valid()) {
                     RelayError::AuthorizationRevoked
+                } else if frame.revoked.is_cancelled() {
+                    RelayError::Unavailable
                 } else {
                     RelayError::StaleBinding
                 };
@@ -410,7 +422,7 @@ mod tests {
         .unwrap();
         relay.negotiate(&response);
         let mut meta = None;
-        let attempt = relay.prepare_open(&mut meta);
+        let attempt = relay.prepare_open(&mut meta, None);
         relay.opened(SessionId::new("fixture"), attempt, meta.as_ref());
         relay
     }
@@ -703,7 +715,7 @@ mod tests {
                     Some(RelayError::AuthorizationRevoked)
                 }
                 "rebind" => {
-                    let attempt = relay.prepare_open(&mut meta);
+                    let attempt = relay.prepare_open(&mut meta, None);
                     relay.opened(SessionId::new("replacement"), attempt, meta.as_ref());
                     Some(RelayError::StaleBinding)
                 }

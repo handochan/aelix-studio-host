@@ -39,6 +39,16 @@ impl StudioHost {
     }
 
     async fn start_with_db_and_launch(dir: &Path, db: aionui_db::Database, seed: bool, launch: Option<&str>) -> Self {
+        Self::start_with_credential(dir, db, seed, launch, FIXTURE_TOKEN).await
+    }
+
+    async fn start_with_credential(
+        dir: &Path,
+        db: aionui_db::Database,
+        seed: bool,
+        launch: Option<&str>,
+        credential: &str,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let config = AppConfig {
@@ -48,7 +58,7 @@ impl StudioHost {
             work_dir: dir.into(),
             ..Default::default()
         };
-        let auth = StudioAuth::new(port, FIXTURE_TOKEN.as_bytes().try_into().unwrap());
+        let auth = StudioAuth::new(port, credential.as_bytes().try_into().unwrap());
         let services = AppServices::from_config_with_studio_auth(db, &config, &auth, launch)
             .await
             .unwrap();

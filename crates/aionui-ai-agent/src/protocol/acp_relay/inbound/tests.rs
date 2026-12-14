@@ -590,6 +590,8 @@ fn unreadable_extension_results_settle_with_an_unknown_outcome() {
             id.clone(),
             super::super::WireRequest {
                 deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+                manual_generation: None,
+                revoked: Default::default(),
                 frame: None,
                 started: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 reply,
@@ -604,6 +606,37 @@ fn unreadable_extension_results_settle_with_an_unknown_outcome() {
         }
         assert!(relay.wire.lock().unwrap().is_empty());
     }
+}
+
+#[test]
+fn a_wrong_version_error_for_a_live_extension_is_an_invalid_envelope() {
+    let relay = RelayConnection::new(true, true);
+    relay.identify_peer(true);
+    let id = RequestId::Str("ext".into());
+    let (reply, mut outcome) = tokio::sync::oneshot::channel();
+    relay.wire.lock().unwrap().insert(
+        id.clone(),
+        super::super::WireRequest {
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+            manual_generation: None,
+            revoked: Default::default(),
+            frame: None,
+            started: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            reply,
+        },
+    );
+    let capture = TranscriptCapture::default();
+    let wrong = r#"{"jsonrpc":"1.0","id":"ext","error":{"code":-32603,"message":"refused"}}"#;
+    assert!(relay.admit_incoming(wrong.to_owned(), &capture).is_empty());
+    assert_eq!(relay.rejections.count(Rejection::Envelope), 1);
+    assert_eq!(relay.rejections.count(Rejection::Uncorrelated), 0);
+    assert!(outcome.try_recv().is_err(), "the request stays live");
+    let line = r#"{"jsonrpc":"2.0","id":"ext","error":{"code":-32603,"message":"refused"}}"#;
+    assert_eq!(
+        sdk_lines(relay.admit_incoming(line.to_owned(), &capture)),
+        [sdk_ack(&id)]
+    );
+    assert!(matches!(outcome.try_recv(), Ok(Err(RelayError::Agent(-32603)))));
 }
 
 #[test]

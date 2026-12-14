@@ -864,6 +864,10 @@ async fn write_frame_to(
     frame: Value,
 ) -> Result<(), BackendError> {
     let mut guard = stdin.lock().await;
+    write_locked_frame(&mut guard, frame).await
+}
+
+async fn write_locked_frame(guard: &mut Option<aionui_process::BoxedStdin>, frame: Value) -> Result<(), BackendError> {
     let w = guard
         .as_mut()
         .ok_or_else(|| BackendError::Transport("acp stdin unavailable".into()))?;
@@ -2239,8 +2243,17 @@ fn parse_acp_tool_content(update: &Value) -> Vec<crate::event::ToolResultContent
 #[async_trait::async_trait]
 impl SessionBackend for AcpSessionBackend {
     async fn dispatch(&self, command: Command) -> Result<CommandReceipt, BackendError> {
+        self.dispatch_with_admission(command, &|| true).await
+    }
+
+    async fn dispatch_with_admission(
+        &self,
+        command: Command,
+        admit: &(dyn Fn() -> bool + Sync),
+    ) -> Result<CommandReceipt, BackendError> {
         match command {
             Command::Send { content, metadata } => {
+                let _preparing = self.suspend.prepare_send();
                 // §C6 Layer-2: reject any block kind ACP does not advertise
                 // (prompt_blocks: text + image + resource) BEFORE wire-write —
                 // never silently drop it ("adapter authoritatively rejects → CommandNotSupported,
@@ -2261,8 +2274,12 @@ impl SessionBackend for AcpSessionBackend {
                     .await?;
                 // F-4: mark the turn in flight so the idle timer won't suspend the
                 // ACP CLI mid-turn (the reader clears it at the prompt-response terminal).
-                self.turn_in_flight.store(true, Ordering::SeqCst);
                 let sid = self.bound_session().await?;
+                let mut writer = self.stdin.lock().await;
+                if !admit() {
+                    return Ok(CommandReceipt::suppressed(self.turn_gen.load(Ordering::SeqCst)));
+                }
+                self.turn_in_flight.store(true, Ordering::SeqCst);
                 let cur_gen = self.turn_gen.fetch_add(1, Ordering::SeqCst) + 1;
                 let id = self.next_rpc_id();
                 // Record the pending prompt so the reader synthesizes the terminal
@@ -2278,10 +2295,13 @@ impl SessionBackend for AcpSessionBackend {
                 if let Some(preamble) = self.pending_preamble.lock().await.take() {
                     prompt.insert(0, json!({ "type": "text", "text": preamble }));
                 }
-                self.write_frame(json!({
-                    "jsonrpc": "2.0", "id": id, "method": "session/prompt",
-                    "params": { "sessionId": sid, "prompt": prompt }
-                }))
+                write_locked_frame(
+                    &mut writer,
+                    json!({
+                        "jsonrpc": "2.0", "id": id, "method": "session/prompt",
+                        "params": { "sessionId": sid, "prompt": prompt }
+                    }),
+                )
                 .await?;
                 // PromptAccepted is Synthesized: the prompt is on the wire, so the
                 // conversation's pending queue can drain now (the terminal arrives
@@ -3672,7 +3692,7 @@ mod tests {
         assert!(
             backend
                 .suspend
-                .suspend_if_idle(aionui_common::now_ms() + 10_000, false)
+                .suspend_if_idle(aionui_common::now_ms() + 10_000, || false)
                 .await
         );
         assert!(!backend.suspend.is_active().await, "now Dormant");

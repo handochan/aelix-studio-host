@@ -322,7 +322,7 @@ impl RelayConnection {
             };
         }
         match self.admit_reply(raw, &fields, version.as_deref(), id, transcript) {
-            Ok(frame) => Some(frame),
+            Ok(frame) => frame,
             Err(reason) => {
                 self.rejections.note(reason, "response", "other", None);
                 None
@@ -335,6 +335,8 @@ impl RelayConnection {
     /// a failed check leaves the request live. Unknown envelope members are
     /// dropped, as the SDK did. A correlated body that cannot be typed
     /// settles at once with a Host parse error rather than at its deadline.
+    /// The reply to a protected idle Stop's cancel settles that Stop and
+    /// reaches no consumer (`Ok(None)`).
     fn admit_reply(
         &self,
         raw: &str,
@@ -342,7 +344,7 @@ impl RelayConnection {
         version: Option<&str>,
         id: Option<Option<RequestId>>,
         transcript: &TranscriptCapture,
-    ) -> Result<IncomingFrame, Rejection> {
+    ) -> Result<Option<IncomingFrame>, Rejection> {
         let (false, Some(Some(id))) = (fields.contains_key("params"), id) else {
             return Err(Rejection::Envelope);
         };
@@ -363,16 +365,31 @@ impl RelayConnection {
                     .get("message")
                     .and_then(|message| serde_json::from_str(message).ok())
                     .ok_or(Rejection::Envelope)?;
-                if version_ok && self.extension_pending(&id) {
-                    let outcome = if raw.len() > EXT_FRAME_LIMIT || code == -33100 {
+                let extension = self.extension_pending(&id);
+                if !version_ok && (extension || self.is_idle_cancel(&id)) {
+                    // The ID names a live Host request, so the reply failed
+                    // its envelope check. The request stays live.
+                    return Err(Rejection::Envelope);
+                }
+                let outcome = || {
+                    Err(if raw.len() > EXT_FRAME_LIMIT || code == -33100 {
                         RelayError::TransportUnknown
                     } else {
                         RelayError::Agent(i64::from(code))
-                    };
-                    return self.finish_extension(&id, Err(outcome)).ok_or(Rejection::Uncorrelated);
+                    })
+                };
+                if extension {
+                    return self
+                        .finish_extension(&id, outcome())
+                        .map(Some)
+                        .ok_or(Rejection::Uncorrelated);
+                }
+                if let Some(counted) = self.idle_cancel_reply(&id, outcome) {
+                    return counted.then_some(None).ok_or(Rejection::Uncorrelated);
                 }
                 let data = error.get("data").and_then(|v| json::value(v));
                 self.standard_error(id, version_ok, code, &message, data.as_ref(), transcript)
+                    .map(Some)
             }
             (None, Some(raw_result)) if version_ok => {
                 if self.extension_pending(&id) {
@@ -390,7 +407,19 @@ impl RelayConnection {
                         self.rejections
                             .note(Rejection::Untypeable, "response", "extension", None);
                     }
-                    return Ok(frame);
+                    return Ok(Some(frame));
+                }
+                // Only an empty result confirms the cancel; any other,
+                // unreadable or over-budget one leaves it unconfirmed.
+                let cancel = || {
+                    valid_json_bounds(raw.as_bytes())
+                        .then(|| json::value(raw_result))
+                        .flatten()
+                        .filter(|_| raw.len() <= EXT_FRAME_LIMIT)
+                        .ok_or(RelayError::TransportUnknown)
+                };
+                if let Some(counted) = self.idle_cancel_reply(&id, cancel) {
+                    return counted.then_some(None).ok_or(Rejection::Uncorrelated);
                 }
                 let method = self.pending_method(&id).ok_or(Rejection::Uncorrelated)?;
                 let result = json::value(raw_result).and_then(|result| success(&method, result));
@@ -410,7 +439,7 @@ impl RelayConnection {
                     self.rejections
                         .note(Rejection::Untypeable, "response", &method, Some(-32700));
                 }
-                Ok(frame)
+                Ok(Some(frame))
             }
             _ => Err(Rejection::Envelope),
         }
@@ -426,6 +455,11 @@ impl RelayConnection {
         id: Option<Option<RequestId>>,
         transcript: &TranscriptCapture,
     ) -> Call {
+        if method == Some("session/request_permission")
+            && let Some(call) = self.admit_manual_card(raw, fields, version, id.as_ref().and_then(Option::as_ref))
+        {
+            return call;
+        }
         // Only an unambiguous request envelope can be answered. A hybrid or
         // wrong-version frame may share an ID with a pending Host request.
         let (Some(method), Some("2.0"), false, false) = (
@@ -474,6 +508,12 @@ impl RelayConnection {
         let Some(params) = call_params(method, id.is_some(), params) else {
             return rejected();
         };
+        if method == "$/cancel_request"
+            && let Ok(request) = serde_json::from_value::<RequestId>(params["requestId"].clone())
+        {
+            // The peer withdrew its request; a manual card for it goes too.
+            self.approvals.withdraw(&request);
+        }
         let mut call = json!({"jsonrpc":"2.0", "method":method, "params":params});
         if let Some(id) = id {
             call["id"] = json!(id);
@@ -495,6 +535,34 @@ impl RelayConnection {
             return Call::Consumed;
         }
         Call::Admitted(IncomingFrame::Sdk(line))
+    }
+
+    /// A manual-approval card never reaches the SDK or the transcript. A
+    /// malformed request still withdraws the card it replaces, and only a
+    /// request with a valid envelope and typed params can publish one.
+    /// `None` when the params carry no manual-approval marker.
+    fn admit_manual_card(
+        &self,
+        raw: &str,
+        fields: &BTreeMap<String, &str>,
+        version: Option<&str>,
+        rpc_id: Option<&RequestId>,
+    ) -> Option<Call> {
+        let params: &serde_json::value::RawValue = serde_json::from_str(fields.get("params")?).ok()?;
+        let admitted = (version == Some("2.0") && rpc_id.is_some() && fields.len() == 4 && raw.len() <= 64 * 1024)
+            .then(|| json::value(params.get()))
+            .flatten()
+            .and_then(|params| call_params("session/request_permission", true, params))
+            .and_then(|params| serde_json::from_value::<RequestPermissionRequest>(params).ok());
+        let valid = admitted.is_some();
+        if !self.approvals.receive(rpc_id, params, admitted) {
+            return None;
+        }
+        Some(if valid {
+            Call::Consumed
+        } else {
+            Call::Rejected { reply: None }
+        })
     }
 
     fn standard_error(
@@ -545,6 +613,7 @@ impl RelayConnection {
             }
             wire.remove(id)?
         };
+        self.extension_retired(id, &result);
         let _ = request.reply.send(result);
         Some(IncomingFrame::Sdk(sdk_ack(id)))
     }

@@ -89,8 +89,27 @@ pub trait IAgentTask: Send + Sync {
     /// channel returned by [`Self::subscribe`].
     async fn send_message(&self, data: SendMessageData) -> Result<(), AgentSendError>;
 
+    /// Return false when Stop wins before submission. Backends with async
+    /// preparation override this to fence the actual backend handoff.
+    async fn send_with_dispatch(
+        &self,
+        data: SendMessageData,
+        gate: &crate::types::TurnDispatch,
+    ) -> Result<bool, AgentSendError> {
+        let Some(send) = gate.handoff(|| self.send_message(data)) else {
+            return Ok(false);
+        };
+        send.await.map(|()| true)
+    }
+
     /// Stop the current streaming response without killing the agent.
     async fn cancel(&self) -> Result<(), AgentError>;
+
+    /// Request cancellation before explicit teardown. Most backends have a
+    /// single Cancel path. Session adapters can distinguish a user Stop.
+    async fn cancel_for_restart(&self) -> Result<(), AgentError> {
+        self.cancel().await
+    }
 
     /// Terminate the agent process.
     ///
@@ -269,6 +288,12 @@ impl AgentInstance {
     /// for the current turn to end. See `IAgentTask::supports_midturn_delivery`.
     pub fn supports_midturn_delivery(&self) -> bool {
         self.as_task().supports_midturn_delivery()
+    }
+
+    /// Whether a new prompt would be refused before it reaches the agent. Only
+    /// the protected ACP relay refuses after an unconfirmed idle Stop.
+    pub fn refuses_prompts(&self) -> bool {
+        matches!(self, Self::Acp(m) if m.refuses_prompts())
     }
 
     /// Send a user message to the agent.

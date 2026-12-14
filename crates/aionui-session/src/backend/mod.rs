@@ -86,6 +86,29 @@ pub trait SessionBackend: Send + Sync {
     /// returns `BackendError::CommandNotSupported`.
     async fn dispatch(&self, command: Command) -> Result<CommandReceipt, BackendError>;
 
+    /// A first Send from a claimed host turn. Call `admit` once, after preflight
+    /// and under ownership of the writer or process slot used by Cancel. A false
+    /// result suppresses the command. A backend without this ordering cannot
+    /// accept a guarded Send.
+    async fn dispatch_with_admission(
+        &self,
+        _command: Command,
+        _admit: &(dyn Fn() -> bool + Sync),
+    ) -> Result<CommandReceipt, BackendError> {
+        Err(BackendError::CommandNotSupported {
+            command: "guarded_send",
+        })
+    }
+
+    /// Cancel a claimed host turn. Adapters with asynchronous target binding
+    /// must report an unresolved admitted Send to this caller.
+    async fn cancel_claimed_turn(&self) -> Result<CommandReceipt, BackendError> {
+        self.dispatch(Command::Cancel {
+            target: CancelTarget::Turn,
+        })
+        .await
+    }
+
     /// The upward event stream, wrapped in `SessionEnvelope{session_id, turn_gen,
     /// event}`. A process crash flows OUT as `Detached{exit}` (no `wait_for_exit`
     /// on the trait). The orchestrator unwraps `.event` before `step()`.

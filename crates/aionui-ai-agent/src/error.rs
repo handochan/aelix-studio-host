@@ -20,6 +20,8 @@ pub enum AgentError {
     Forbidden(String),
     #[error("Not found: {0}")]
     NotFound(String),
+    #[error("Cannot reopen this session: exit of its previous provisional ACP process was not confirmed")]
+    ProvisionalReapUnconfirmed,
     #[error("Conflict: {0}")]
     Conflict(String),
     #[error("Bad gateway: {0}")]
@@ -92,6 +94,7 @@ impl AgentError {
             | Self::WorkspacePathRuntimeUnavailable(message)
             | Self::Internal(message)
             | Self::AcpInitialization { message, .. } => message.clone(),
+            Self::ProvisionalReapUnconfirmed => self.to_string(),
             Self::RateLimited => "Rate limited".to_owned(),
             Self::Acp(err) => err.to_string(),
         }

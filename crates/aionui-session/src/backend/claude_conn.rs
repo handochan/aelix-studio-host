@@ -3063,9 +3063,18 @@ impl SessionBackend for ClaudeSessionBackend {
     }
 
     async fn dispatch(&self, command: Command) -> Result<CommandReceipt, BackendError> {
+        self.dispatch_with_admission(command, &|| true).await
+    }
+
+    async fn dispatch_with_admission(
+        &self,
+        command: Command,
+        admit: &(dyn Fn() -> bool + Sync),
+    ) -> Result<CommandReceipt, BackendError> {
         use std::sync::atomic::Ordering;
         match command {
             Command::Send { content, metadata } => {
+                let _preparing = self.suspend.prepare_send();
                 // OBSERVABILITY: dispatch entered (turn driver reached the backend).
                 // The chain solo-send→facade→dispatch→deliver_prompt→stdin was a black
                 // hole; these three markers (entered / about-to-write / delivered) pin
@@ -3087,26 +3096,6 @@ impl SessionBackend for ClaudeSessionBackend {
                         command: crate::capability::block_kind_name(bad),
                     });
                 }
-                // Spec 2026-08-04: while the first-turn title latch is armed,
-                // record the first prompt's text as the generation description
-                // (bounded; prompt content is never logged).
-                if self.title_gen.pending.load(Ordering::SeqCst) {
-                    let mut description = self.title_gen.description.lock().unwrap_or_else(|e| e.into_inner());
-                    if description.is_none() {
-                        let text = content
-                            .iter()
-                            .filter_map(|b| match b {
-                                super::types::ContentBlock::Text(t) => Some(t.as_str()),
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        let bounded: String = text.chars().take(1000).collect();
-                        if !bounded.is_empty() {
-                            *description = Some(bounded);
-                        }
-                    }
-                }
                 // F-4: ensure the process is awake before any wire write. When
                 // idle_ttl=None (default) the slot is always Active → this is a
                 // single uncontended lock + atomic store (no wake, no spawn), so
@@ -3121,10 +3110,6 @@ impl SessionBackend for ClaudeSessionBackend {
                 // the prompt and truncate it). Drains over the same stdin lock, in
                 // order. Done while still "idle" (turn_in_flight not yet set).
                 self.drain_pending_controls().await?;
-                // F-4: mark the turn in flight so the idle timer won't suspend the
-                // process mid-turn (the reader clears it at the terminal). Set after
-                // a successful wake, before the wire write.
-                self.turn_in_flight.store(true, Ordering::SeqCst);
                 {
                     // first-send-race-500 #2: is this the FIRST send on a process
                     // that has never accepted one? `turn_gen` is bumped only AFTER a
@@ -3155,6 +3140,30 @@ impl SessionBackend for ClaudeSessionBackend {
                     };
                     let mut guard = self.stdin.lock().await;
                     let stdin = guard.as_mut().ok_or_else(|| wrap("stdin unavailable".into()))?;
+                    if !admit() {
+                        return Ok(CommandReceipt::suppressed(self.turn_gen.load(Ordering::SeqCst)));
+                    }
+                    // Spec 2026-08-04: while the first-turn title latch is armed,
+                    // record the first prompt's text as the generation description
+                    // (bounded; prompt content is never logged).
+                    if self.title_gen.pending.load(Ordering::SeqCst) {
+                        let mut description = self.title_gen.description.lock().unwrap_or_else(|e| e.into_inner());
+                        if description.is_none() {
+                            let text = content
+                                .iter()
+                                .filter_map(|b| match b {
+                                    super::types::ContentBlock::Text(t) => Some(t.as_str()),
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            let bounded: String = text.chars().take(1000).collect();
+                            if !bounded.is_empty() {
+                                *description = Some(bounded);
+                            }
+                        }
+                    }
+                    self.turn_in_flight.store(true, Ordering::SeqCst);
                     tracing::info!(
                         conversation_id = %self.session_id,
                         first_send = starting,
@@ -4249,6 +4258,51 @@ mod tests {
         assert!(saw_message_delta, "fixture assistant text surfaced as MessageDelta");
         assert!(saw_turn_result, "fixture result surfaced as TurnResult");
         assert!(saw_detached, "EOF surfaced as Detached");
+    }
+
+    #[tokio::test]
+    async fn guarded_claude_send_rechecks_admission_after_waiting_for_stdin() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let io = FakeAgentIo::never_exits(vec![]).with_gated_tail(vec![]);
+        let written = io.captured_stdin();
+        let backend = ClaudeSessionBackend::build_with_io_suspending(
+            "conv",
+            Box::new(io),
+            Arc::new(crate::testing::FakeSpawner::new()),
+            10,
+        )
+        .await;
+        let writer = backend.stdin.lock().await;
+        let open = AtomicBool::new(true);
+        let admit = || open.load(Ordering::SeqCst);
+        let mut send = std::pin::pin!(backend.dispatch_with_admission(
+            Command::Send {
+                content: vec![ContentBlock::Text("withheld".into())],
+                metadata: Default::default()
+            },
+            &admit
+        ));
+        assert!(futures_util::poll!(&mut send).is_pending());
+        let expired = aionui_common::now_ms() + 100;
+        assert!(
+            !backend
+                .suspend
+                .suspend_if_idle(expired, || backend.turn_in_flight.load(Ordering::SeqCst))
+                .await,
+            "idle suspension overtook Send preflight"
+        );
+        open.store(false, Ordering::SeqCst);
+        drop(writer);
+        assert!(!send.await.unwrap().accepted);
+        assert!(!backend.turn_in_flight.load(Ordering::SeqCst));
+        tokio::task::yield_now().await;
+        assert!(written.lock().await.is_empty());
+        assert!(
+            backend
+                .suspend
+                .suspend_if_idle(expired, || backend.turn_in_flight.load(Ordering::SeqCst))
+                .await
+        );
     }
 
     /// first-send-race-500 #2: a first `deliver_prompt` that fails because the
@@ -6525,7 +6579,7 @@ mod tests {
         // Force a suspend (idle past ttl) without waiting on the 1s timer cadence.
         let suspended = backend
             .suspend
-            .suspend_if_idle(aionui_common::now_ms() + 10_000, false)
+            .suspend_if_idle(aionui_common::now_ms() + 10_000, || false)
             .await;
         assert!(suspended, "idle past ttl → suspended");
         assert!(!backend.suspend.is_active().await, "now Dormant");
@@ -6753,7 +6807,7 @@ mod tests {
         // Idle WAY past the ttl, but turn_active=true → MUST NOT suspend.
         let suspended = backend
             .suspend
-            .suspend_if_idle(aionui_common::now_ms() + 10_000, true)
+            .suspend_if_idle(aionui_common::now_ms() + 10_000, || true)
             .await;
         assert!(!suspended, "a live turn is never suspended even when idle past ttl");
         assert!(
@@ -7743,7 +7797,7 @@ mod tests {
 
         let suspended = backend
             .suspend
-            .suspend_if_idle(aionui_common::now_ms() + 10_000, false)
+            .suspend_if_idle(aionui_common::now_ms() + 10_000, || false)
             .await;
         assert!(suspended, "idle past ttl → suspended");
         let _ = backend

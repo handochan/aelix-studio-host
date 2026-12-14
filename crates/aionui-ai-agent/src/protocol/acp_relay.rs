@@ -22,6 +22,13 @@ use crate::protocol::events::AgentStreamEvent;
 
 use super::byte_grants::{self, ByteGrantBinding, ReadRequest};
 
+#[path = "acp_relay_idle_stop.rs"]
+mod idle_stop;
+pub use idle_stop::ManualStopWait;
+use idle_stop::{IdleCancelFrame, IdleStop};
+
+pub use super::bound_approval::is_manual_card_id;
+
 pub const DEADLINE: Duration = Duration::from_secs(120);
 pub(crate) const META_KEY: &str = "aelix/sessionRelay";
 const METHOD_PREFIX: &str = "_aelix/session/";
@@ -112,6 +119,7 @@ pub(crate) struct RelayConnection {
     aelix_peer: OnceLock<bool>,
     bootstrap_prelude: Mutex<Vec<String>>,
     host_bytes: AtomicBool,
+    pub(crate) approvals: Arc<super::bound_approval::BoundApprovals>,
     session: Mutex<RelaySession>,
     wire: Mutex<HashMap<RequestId, WireRequest>>,
     standard_pending: Mutex<HashMap<RequestId, pending::PendingStandard>>,
@@ -122,6 +130,7 @@ pub(crate) struct RelayConnection {
 }
 
 struct RelaySession {
+    idle_stop: Option<IdleStop>,
     open: bool,
     open_generation: u64,
     binding: Option<(SessionId, String)>,
@@ -133,10 +142,22 @@ struct RelaySession {
 pub(crate) struct OpenAttempt {
     generation: u64,
     binding_id: Option<String>,
+    approvals: Arc<super::bound_approval::BoundApprovals>,
+}
+
+impl Drop for OpenAttempt {
+    fn drop(&mut self) {
+        if let Some(id) = &self.binding_id {
+            self.approvals.abandon_open(id);
+        }
+    }
 }
 
 impl RelaySession {
     fn close(&mut self, reason: RelayError) {
+        if let Some(stop) = self.idle_stop.take() {
+            stop.fail(reason);
+        }
         if self.binding.take().is_some() {
             self.binding_generation.send_replace(Some(reason));
             tracing::info!("ACP session extension binding closed");
@@ -244,6 +265,7 @@ pub(super) struct ReverseRequest {
 }
 
 pub(super) struct RelayFrame {
+    pub revoked: tokio_util::sync::CancellationToken,
     pub id: RequestId,
     pub line: String,
     pub generation: u64,
@@ -251,13 +273,20 @@ pub(super) struct RelayFrame {
 }
 
 pub(super) struct StandardFrame {
+    pub(super) idle_cancel: Option<IdleCancelFrame>,
     pub line: String,
     pub request_id: Option<RequestId>,
+    pub manual: Option<super::bound_approval::Delivery>,
 }
 
 impl StandardFrame {
     fn plain(line: String) -> Self {
-        Self { line, request_id: None }
+        Self {
+            line,
+            request_id: None,
+            manual: None,
+            idle_cancel: None,
+        }
     }
 }
 
@@ -269,6 +298,8 @@ pub(super) enum OutgoingFrame {
 
 struct WireRequest {
     deadline: tokio::time::Instant,
+    manual_generation: Option<u64>,
+    revoked: tokio_util::sync::CancellationToken,
     frame: Option<(Value, u64, RelayWriteAdmission)>,
     started: Arc<AtomicBool>,
     reply: oneshot::Sender<Result<Value, RelayError>>,
@@ -306,7 +337,9 @@ impl RelayConnection {
             aelix_peer: OnceLock::new(),
             bootstrap_prelude: Mutex::new(Vec::new()),
             host_bytes: AtomicBool::new(false),
+            approvals: Arc::default(),
             session: Mutex::new(RelaySession {
+                idle_stop: None,
                 open: false,
                 open_generation: 0,
                 binding: None,
@@ -336,6 +369,13 @@ impl RelayConnection {
         if self.candidate
             && let Some(requests) = advertisement(response)
         {
+            self.approvals.negotiate(
+                response
+                    .agent_capabilities
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.get(super::bound_approval::META)),
+            );
             let _ = self.requests.set(requests);
             self.host_bytes.store(
                 self.offer_host_bytes
@@ -368,18 +408,21 @@ impl RelayConnection {
         self.candidate || self.is_aelix_peer()
     }
 
-    pub(crate) fn prepare_open(&self, meta: &mut Option<Meta>) -> OpenAttempt {
+    pub(crate) fn prepare_open(&self, meta: &mut Option<Meta>, load: Option<&SessionId>) -> OpenAttempt {
         let mut session = self.session.lock().unwrap();
+        self.approvals.retire();
         session.close(RelayError::BindingUnknown);
         let id = self.requests.get().map(|_| {
             let id = uuid::Uuid::new_v4().to_string();
             meta.get_or_insert_with(Meta::new)
                 .insert(META_KEY.into(), json!({ "bindingId": id }));
+            self.approvals.opening(&id, load);
             id
         });
         OpenAttempt {
             generation: session.open_generation,
             binding_id: id,
+            approvals: self.approvals.clone(),
         }
     }
 
@@ -393,10 +436,11 @@ impl RelayConnection {
             return;
         }
         session.open = true;
-        if let Some(id) = attempt.binding_id {
+        if let Some(id) = &attempt.binding_id {
             if echo == Some(id.as_str()) {
                 session.binding_generation = watch::channel(None).0;
-                session.binding = Some((session_id, id));
+                self.approvals.opened(id, &session_id);
+                session.binding = Some((session_id, id.clone()));
                 if self.host_bytes.load(Ordering::Acquire) {
                     session.byte_grants = Some(Arc::default());
                 }
@@ -407,8 +451,15 @@ impl RelayConnection {
         }
     }
 
+    pub(crate) fn stop_approvals(&self) {
+        let _session = self.session.lock().unwrap();
+        self.approvals.stop();
+    }
+
     pub(crate) fn invalidate(&self) {
-        self.session.lock().unwrap().close(RelayError::BindingUnknown);
+        let mut session = self.session.lock().unwrap();
+        self.approvals.retire();
+        session.close(RelayError::BindingUnknown);
     }
 
     pub(crate) fn discovery(&self) -> Result<AcpExtensionDiscovery, RelayError> {
@@ -499,16 +550,26 @@ impl RelayConnection {
         {
             return Err(RelayError::MethodDenied);
         }
-        let params = json!({ "sessionId": session_id, "bindingId": binding_id, "payload": request.payload });
+        // The HTTP caller waits outside all locks and retries its authorized
+        // admission. Direct callers must also fail closed at the SDK handoff.
+        if session.write_wait(&request.method).is_some() {
+            return Err(RelayError::Unavailable);
+        }
+        let mut params = json!({ "sessionId": session_id, "bindingId": binding_id, "payload": request.payload });
         let (reply, receiver) = oneshot::channel();
         let started = Arc::new(AtomicBool::new(false));
         let mut wire = self.wire.lock().unwrap();
         // The transport sink takes the same lock before it writes the SDK frame.
         let id = send(&request.method);
+        let manual = self
+            .approvals
+            .begin_operation(&id, &request.method, &mut params, admission.deadline);
         wire.insert(
             id,
             WireRequest {
                 deadline: admission.deadline,
+                manual_generation: manual.then_some(session.open_generation),
+                revoked: Default::default(),
                 frame: Some((params, session.open_generation, admission)),
                 started: started.clone(),
                 reply,
@@ -537,12 +598,12 @@ impl RelayConnection {
             return Ok(OutgoingFrame::Standard(StandardFrame::plain(line)));
         };
         if method.starts_with(METHOD_PREFIX) {
-            let Some((params, generation, admission)) = self
+            let Some(((params, generation, admission), revoked)) = self
                 .wire
                 .lock()
                 .unwrap()
                 .get_mut(id)
-                .and_then(|request| request.frame.take())
+                .and_then(|request| request.frame.take().map(|frame| (frame, request.revoked.clone())))
             else {
                 return Ok(OutgoingFrame::Drop);
             };
@@ -550,6 +611,7 @@ impl RelayConnection {
                 serde_json::to_string(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
                     .map_err(std::io::Error::other)?;
             return Ok(OutgoingFrame::Relay(RelayFrame {
+                revoked,
                 id: id.clone(),
                 line,
                 generation,
@@ -561,6 +623,8 @@ impl RelayConnection {
         }
         Ok(OutgoingFrame::Standard(StandardFrame {
             line,
+            manual: None,
+            idle_cancel: None,
             request_id: Some(id.clone()),
         }))
     }
@@ -643,6 +707,9 @@ impl RelayConnection {
         }
         let mut wire = self.wire.lock().unwrap();
         let request = wire.get_mut(id)?;
+        if request.revoked.is_cancelled() {
+            return None;
+        }
         let result = write();
         if matches!(result, std::task::Poll::Ready(Ok(bytes)) if bytes > 0) {
             request.started.store(true, Ordering::Release);
@@ -652,6 +719,7 @@ impl RelayConnection {
 
     pub(super) fn reject_unsent(&self, id: &RequestId, error: RelayError) -> Option<String> {
         let request = self.wire.lock().unwrap().remove(id)?;
+        self.approvals.end_operation(id);
         let _ = request.reply.send(Err(error));
         Some(sdk_ack(id))
     }
@@ -674,10 +742,15 @@ impl RelayConnection {
 
     pub(crate) fn discard_request(&self, id: &RequestId) {
         self.wire.lock().unwrap().remove(id);
+        self.extension_retired(id, &Err(RelayError::TransportUnknown));
     }
 
     pub(crate) fn disconnected(&self) {
-        self.session.lock().unwrap().close(RelayError::TransportUnknown);
+        {
+            let mut session = self.session.lock().unwrap();
+            self.approvals.retire();
+            session.close(RelayError::TransportUnknown);
+        }
         self.wire.lock().unwrap().clear();
         self.standard_pending.lock().unwrap().clear();
         self.bootstrap_prelude.lock().unwrap().clear();
@@ -815,7 +888,7 @@ mod tests {
             let relay = RelayConnection::new(true, standalone);
             relay.negotiate(&response);
             let mut meta = None;
-            let attempt = relay.prepare_open(&mut meta);
+            let attempt = relay.prepare_open(&mut meta, None);
             relay.opened(SessionId::new("s"), attempt, meta.as_ref());
             let discovery = relay.discovery().unwrap();
             assert_eq!(discovery.requests, ["_aelix/session/probe"]);

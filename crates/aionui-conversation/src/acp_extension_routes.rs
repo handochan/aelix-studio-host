@@ -177,7 +177,7 @@ fn coded(status: StatusCode, code: &'static str, message: &'static str) -> Respo
     ApiError::coded(status, code, message, None).into_response()
 }
 
-fn extension_error(error: ExtensionError) -> Response {
+pub(crate) fn extension_error(error: ExtensionError) -> Response {
     match error {
         ExtensionError::Authentication => auth_required(),
         ExtensionError::InvalidByteGrant => coded(
