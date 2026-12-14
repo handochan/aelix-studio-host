@@ -7,6 +7,9 @@
 //!   called, and returns `Err` (it cannot synthesize an `Arc<ManagedProcess>`
 //!   without a real OS process — see the seam note). T14 uses the call-count to
 //!   kill the "start_turn bypasses the injected spawner" mutation hermetically.
+//! - `WithheldExit` spawns a real Unix child through the real `spawn` and parks
+//!   its exit monitor, so a kill cannot confirm the exit until it is released.
+//!   `OneChildSpawner` hands such a child to one marked spawn.
 //! - `ScriptedConnection` implements `BackendConnection` by building a
 //!   `ClaudeSessionBackend` over a `FakeAgentIo` (NDJSON bytes pre-loaded) for
 //!   every `open_session` call. Records the last `SessionSpec` for resume assertions.
@@ -370,6 +373,98 @@ impl Spawner for FakeSpawner {
         // Cannot synthesize an Arc<ManagedProcess> without a real process.
         Err(ProcessError::internal(
             "FakeSpawner: records the call, does not spawn a real process",
+        ))
+    }
+}
+
+// ─── WithheldExit / OneChildSpawner ──────────────────────────────────────────
+
+/// A real Unix child whose exit receipt stays withheld until [`Self::release`].
+/// Its exit monitor runs on a separate runtime that remains parked, so
+/// `ManagedProcess::kill` signals the child but reports an unconfirmed exit.
+#[cfg(unix)]
+pub struct WithheldExit {
+    process: Arc<ManagedProcess>,
+    resume: std::sync::mpsc::Sender<()>,
+    monitor: std::thread::JoinHandle<bool>,
+}
+
+#[cfg(unix)]
+impl WithheldExit {
+    pub async fn spawn() -> Self {
+        let (process_tx, process_rx) = tokio::sync::oneshot::channel();
+        let (resume, held) = std::sync::mpsc::channel::<()>();
+        let monitor = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("exit monitor runtime");
+            let spec = CommandSpec {
+                command: "/bin/sleep".into(),
+                args: vec!["60".into()],
+                cwd: None,
+                env: vec![],
+            };
+            let process = Arc::new(
+                runtime
+                    .block_on(ManagedProcess::spawn(spec, &[]))
+                    .expect("spawn the withheld child"),
+            );
+            assert!(process_tx.send(Arc::clone(&process)).is_ok());
+            // Bounded, so an abandoned test cannot park this thread for long.
+            let _ = held.recv_timeout(std::time::Duration::from_secs(15));
+            runtime.block_on(process.wait_for_exit()).is_some()
+        });
+        let process = process_rx.await.expect("withheld child spawned");
+        Self {
+            process,
+            resume,
+            monitor,
+        }
+    }
+
+    pub fn process(&self) -> Arc<ManagedProcess> {
+        Arc::clone(&self.process)
+    }
+
+    /// Resume the exit monitor and report whether it observed the exit.
+    pub fn release(self) -> bool {
+        let _ = self.resume.send(());
+        self.monitor.join().expect("exit monitor thread")
+    }
+}
+
+/// Hands one prepared child to the spawn whose arguments contain `marker` and
+/// refuses every other spawn, such as a backend's version and model probes.
+pub struct OneChildSpawner {
+    marker: String,
+    child: std::sync::Mutex<Option<Arc<ManagedProcess>>>,
+}
+
+impl OneChildSpawner {
+    pub fn new(marker: impl Into<String>, child: Arc<ManagedProcess>) -> Self {
+        Self {
+            marker: marker.into(),
+            child: std::sync::Mutex::new(Some(child)),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Spawner for OneChildSpawner {
+    async fn spawn(
+        &self,
+        spec: CommandSpec,
+        _extra_env: &[(String, String)],
+        _opaque_owner_tag: &str,
+    ) -> Result<Arc<ManagedProcess>, ProcessError> {
+        if spec.args.iter().any(|arg| arg.contains(self.marker.as_str()))
+            && let Some(child) = self.child.lock().unwrap().take()
+        {
+            return Ok(child);
+        }
+        Err(ProcessError::internal(
+            "OneChildSpawner: no prepared child for this spawn",
         ))
     }
 }

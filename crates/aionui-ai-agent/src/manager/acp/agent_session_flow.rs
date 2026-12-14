@@ -35,7 +35,7 @@ fn aelix_fork_head_capability(meta: Option<&serde_json::Map<String, Value>>) -> 
 pub(super) enum PromptOutcome {
     Completed { session_id: String },
     Cancelled { session_id: String },
-    TerminalError { session_id: String, error: ErrorEventData },
+    TerminalError { error: ErrorEventData },
     InfoTip { session_id: String, tips: TipsEventData },
     WarningTip { session_id: String, tips: TipsEventData },
 }
@@ -538,6 +538,7 @@ impl AcpAgentManager {
         data: &SendMessageData,
         session_id: Option<&str>,
         consumed_prelude: Option<SessionNewPrelude>,
+        gate: &crate::types::TurnDispatch,
     ) -> Result<PromptOutcome, AcpSendFailure> {
         let sid = session_id
             .ok_or_else(|| AgentError::internal("Cannot prompt: no session ID available"))
@@ -594,8 +595,29 @@ impl AcpAgentManager {
                 request,
                 data.turn_id.as_deref(),
                 hidden.as_ref().map(|(_, _, capture)| capture),
+                gate,
             )
             .await;
+        let Some(result) = result.transpose() else {
+            // No SDK request was made. Preserve one-shot rules for the next
+            // independent prompt just as for a confirmed pre-dispatch refusal.
+            if let Some(prelude) = consumed_prelude {
+                let mut session = self.session.write().await;
+                if session.session_id() == Some(sid) {
+                    let change = match prelude {
+                        SessionNewPrelude::Deferred => AelixPreludeChange::Restore,
+                        SessionNewPrelude::Fresh => AelixPreludeChange::Defer,
+                    };
+                    self.persist_acp_prelude(sid, change)
+                        .await
+                        .map_err(AcpSendFailure::PreludePersistence)?;
+                    session.mark_deferred_aelix_prelude();
+                }
+            }
+            return Ok(PromptOutcome::Cancelled {
+                session_id: sid.to_owned(),
+            });
+        };
         // Save a verified user entry even when the turn fails or is
         // cancelled. On an interrupted input loop, a lone matching receipt
         // could instead belong to an injected input (native harness/core.py).
@@ -669,10 +691,7 @@ impl AcpAgentManager {
         let observations = drain_turn_observations(&mut probe_rx);
         let empty_turn = observations.empty;
         if empty_turn && let Some(error) = self.empty_turn_terminal_error().await {
-            return Ok(PromptOutcome::TerminalError {
-                session_id: sid.to_owned(),
-                error,
-            });
+            return Ok(PromptOutcome::TerminalError { error });
         }
 
         // On an empty end-of-turn, surface the agent's advertised login method
@@ -864,9 +883,10 @@ struct TurnObservations {
 }
 
 fn prompt_was_rejected(error: &AcpError, rx: &mut tokio::sync::broadcast::Receiver<AgentStreamEvent>) -> bool {
-    // Only the pre-SDK connection check returns NotConnected. A loss after
-    // handoff is PromptOutcomeUnknown and cannot restore the prelude.
-    if matches!(error, AcpError::NotConnected) {
+    // Only the pre-SDK connection check returns NotConnected, and only the
+    // pre-SDK Stop fence returns CancellationUnconfirmed. A loss after handoff
+    // is PromptOutcomeUnknown and cannot restore the prelude.
+    if matches!(error, AcpError::NotConnected | AcpError::CancellationUnconfirmed) {
         return true;
     }
     // Require an explicit request rejection and disqualify it if the peer
@@ -1734,6 +1754,10 @@ mod tests {
     fn prelude_restoration_distinguishes_pre_sdk_failure_from_unknown_delivery() {
         let (_tx, mut rx) = broadcast::channel::<AgentStreamEvent>(8);
         assert!(super::prompt_was_rejected(&super::AcpError::NotConnected, &mut rx));
+        assert!(super::prompt_was_rejected(
+            &super::AcpError::CancellationUnconfirmed,
+            &mut rx
+        ));
         assert!(!super::prompt_was_rejected(&super::AcpError::AuthRequired, &mut rx));
         assert!(!super::prompt_was_rejected(
             &super::AcpError::PromptOutcomeUnknown,

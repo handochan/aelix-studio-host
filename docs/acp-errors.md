@@ -42,6 +42,170 @@ Standard ACP reserves `-32000` for authentication (verified:
 apply only after initialization identifies `agentInfo.name` as `aelix-acp`.
 Other agents keep the existing authentication and generic protocol error behavior.
 
+## Session-open refusals for Studio #7
+
+The inventory below comes from ACP main `319284971d5d0320bfd5a4cb79faa99e8221736c`.
+Session open reaches the same startup checks through `session/load` and
+`session/new`. Saved profile and tool restoration requires a saved session.
+[Session dispatch](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/server.py#L687-L754) ·
+[Startup checks](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/session.py#L468-L524) ·
+[D16 v1 fixture](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/tests/fixtures/studio-7-d16-v1.json)
+
+| ACP `-32004` kind | Exact ACP data beyond `kind` | Host before #86 with `aelix/hostBytes` | Studio-facing data |
+| --- | --- | --- | --- |
+| `profile_unavailable` | `profile`, saved profile name string | Fixed label `saved session profile` | `{"kind":"profile_unavailable","profile":"quiet"}` |
+| `profile_reselection_required` | `reason`, one of the seven strings below, and `recovery`, object with `action:"restore-original-and-reopen"` and `original` (ProfileRef or null) | Omitted | Example below |
+| `restrictions_unenforceable` | `methods`, array of unique strings from `agents/use`, `tools/set_active`, `permissions/set` | Filtered the array and could keep a partial or empty list | `{"kind":"restrictions_unenforceable","methods":["agents/use","tools/set_active"]}` |
+| `runtime_control_required` | `required`, integer `1` | Kind only | `{"kind":"runtime_control_required","required":1}` |
+| `managed_extension_conflict` | No other fields | Omitted | `{"kind":"managed_extension_conflict"}` |
+| `managed_extension_not_applied` | `extensionId`, 1–256 ASCII characters matching `[A-Za-z0-9][A-Za-z0-9_.:-]*`, and `reason:"unexpectedly_loaded"` | Omitted | `{"kind":"managed_extension_not_applied","reason":"unexpectedly_loaded"}` |
+| No kind | No data for generic startup refusals, including a missing MCP capability or an unconfirmed selector restore | Omitted | Omit `data` |
+
+The seven reselection reasons are `declined`, `cancelled`, `unanswered`,
+`changed-again`, `invalid-record`, `guard-unavailable` and `outcome-unknown`.
+The original is required and is nullable for `invalid-record`. ProfileRef has
+exactly `name`, `scope` (`bundled|user|project`) and `revision` (`sha256:`
+followed by 64 lowercase hexadecimal characters). Both the original ref name
+and `profile_unavailable.profile` use D16 name validation, including a limit of
+256 Unicode scalars, trimmed whitespace, and rejection of reserved names,
+path delimiters, non-displayable characters and credential markers. The host requires
+one to three distinct restriction methods. Standard new/load only reaches
+`unexpectedly_loaded` for this managed extension refusal.
+The host omits `extensionId` and all peer messages.
+[Reselection error construction](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/runtime/profile_reselection.py#L94-L117) ·
+[Restore reasons](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/runtime/studio_resources.py#L673-L706) ·
+[D16 profile name validation](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/runtime/profile_refs.py#L141-L150) ·
+[Unavailable profile construction](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/session.py#L495-L504) ·
+[Managed extension checks](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/runtime/managed_extensions.py#L205-L214)
+
+The host correlates startup refusals with a pending session-open request to an
+initialized Aelix peer and projects the raw reply before the SDK receives it.
+Invalid data, unknown kinds, duplicate members, extra fields and members named
+with serde_json's private `$serde_json::private::` prefix omit `data` while
+retaining the error code. The same startup projection reaches legacy and
+protected connections. A generic open refusal uses a live `tips` frame.
+Unrelated error codes retain their numeric classification. The existing
+`model_selection_required` diagnostic applies to model input, while
+`extension_owned_by_launch`, `studio_extension_management_required` and
+`client_action_required` apply to extension management or slash actions.
+[Prompt model precondition](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/wire/errors.py#L67-L80) ·
+[Extension management refusals](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/runtime/extensions.py#L53-L86)
+
+A version-invalid Aelix reply with an unambiguous `-32004` error object and a
+pending session-open request ID completes the request with a host-authored
+`-32004` and omits `data`. The peer bytes never reach the SDK, and the request
+settles even when the peer sends no replacement reply.
+
+The Host admits each stdout line of an Aelix peer at one boundary, before the
+SDK, transcript handling or dialect logging receives any of it. No Host
+connection emits the SDK's own diagnostics, whatever the log filter; the
+Host's events inside the SDK connection keep their usual routing. The builtin
+launch is an Aelix peer from spawn. A generic connection holds a bounded
+prelude until its correlated initialize result. An `aelix-acp` result, or a
+result the Host cannot read, discards the prelude and makes the connection an
+Aelix peer. A result for another agent releases the prelude and the reply
+unchanged to the existing decoder, so other agents keep their established
+handling. An initialize error names no peer, so under the
+[implementation policy](https://github.com/handochan/aelix-studio-host/issues/86#issuecomment-7685163658)
+it is default-deny on every launch: it exposes a host-authored error with only
+the original numeric code, and startup still reports a failed handshake. The
+startup failure log keeps the error kind and that code.
+
+For an Aelix peer, the boundary checks a reply's envelope, including the error
+object's code and message, before it looks up the pending request. A reply
+that fails this check, an unknown ID and a late reply are discarded. Every
+other reply settles its live request once and never waits for a deadline. The
+Host rebuilds a result from its schema type with the SDK's own decoding:
+unknown members are dropped, integral numbers fill floating-point fields, an
+unknown tool kind reads as `other`, configuration options of a new kind are
+skipped, members that the schema resets on a decoding error are omitted, and
+capabilities of features this build does not compile are ignored. A result
+that cannot be typed, such as an unknown stop reason, a missing required
+member, or duplicate or private member names, settles with a host-authored
+`-32700` that has no `data`. A protected resource result that cannot be read
+settles with an unknown outcome. Errors keep the public projection above.
+
+Notifications and peer requests are rebuilt from their typed params in the
+same way. A rejected peer request with a readable ID receives one host-built
+reply without peer data: invalid params for a method the Host handles and
+method-not-found otherwise. A rejected session update marks a staged
+transcript replay incomplete. Legacy batch members are admitted in order. The
+protected resource relay keeps its own reply-size limit and opaque JSON result
+contract. Each rejection or parse-error replacement logs one `warn` with a
+reason, the frame kind, a Host-known method or `other`, and any Host reply
+code. It names no peer bytes, member names or IDs, and each reason warns only
+on its 1st, 2nd, 4th, 8th and later powers-of-two occurrence per connection.
+
+The transport's 32 MiB line limit applies to both Aelix transports.
+Unanswered standard session opens expire after 120 seconds. Configuration
+calls retain their 10-second caller timeout, and a pending prompt has a
+one-hour outer deadline. A timed-out prompt has an unknown outcome, and the
+Host sends `session/cancel` for its session. An explicit session Stop allows
+at most 120 seconds to drain the final reply. The Host retires request-ID
+cancellations immediately and drops later replies.
+
+For the six structured startup kinds, use the following envelope at
+`message.stream` `data.data`, history `tips` `content.error`, and HTTP 502
+`details`. The examples in the table replace the entire `data` member.
+
+```json
+{
+  "message": "The Agent cannot perform this operation",
+  "protocol_code": -32004,
+  "data": {
+    "kind": "profile_reselection_required",
+    "reason": "unanswered",
+    "recovery": {
+      "action": "restore-original-and-reopen",
+      "original": {
+        "name": "quiet",
+        "scope": "user",
+        "revision": "sha256:1db1f5963ef9139b31457b3d0d9ca7cf56ccda47688c029724745b86195f0c2a"
+      }
+    }
+  },
+  "code": "USER_AGENT_OPERATION_REFUSED",
+  "ownership": "user_agent",
+  "detail": "ACP request failed",
+  "retryable": false,
+  "feedback_recommended": false
+}
+```
+
+Studio unit G passes `{code: body.protocol_code, data: body.data}` to the load-recovery
+parser after selecting the live error body, history `content.error`, or HTTP
+`details`. The top-level string `code` selects the Host locale entry.
+[Studio load-recovery parser](https://github.com/handochan/aelix-studio/blob/1a03b6b113cdbf5e2e50f12b728ef1c3389270a3/packages/desktop/src/renderer/services/runtime/NativeResources/parse.ts#L577-L597)
+
+Other session-open application diagnostics retain their existing mappings.
+ACP `-33001` carries `kind:"session_locked"`, string `sessionId`,
+`lockedBy:"native"|"acp"`, `holder:"cli"|"studio"|null` and
+`retryable:false`. The protected body omits `sessionId`. ACP `-33004`
+carries `kind:"socket_path_too_long"`, integer `limitBytes` (104 or 108),
+and `retryable:false`. Its HTTP mapping is shown below. ACP `-32000`
+can signal a busy session or session limit without data. Standard errors
+and other startup diagnostics such as `-32007` with
+`{kind:"timeout",command:<string>}` and `-32602` with
+`{kind:"unsupported_saved_mode",mode:<string capped at 64 scalars>,supported:["default","yolo"]}`
+fall outside the profile recovery contract.
+[ACP error definitions](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/wire/errors.py) ·
+[Saved mode validation](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/session.py#L290-L299)
+
+### Profile, tool and selection relay
+
+The protected `/api/conversations/{id}/acp-extensions` endpoint already
+passes profile and selection refusals such as `profile-changed` and
+`consent-required` as HTTP 200 `data.result` with `accepted:false`.
+ACP omits `error.data` on resource relay RPC errors. The host already exposes
+`-33102` (scope or binding refusal), `-32601`, `-32602`, `-32603` and
+other definite RPC failures, including a code-only `-32004`, as HTTP 422
+`EXT_AGENT_ERROR` with `details:{"rpcCode":-33102}` (use the actual code).
+ACP `-33100` reaches HTTP 502 `EXT_OUTCOME_UNKNOWN` with
+`details:{"retryable":false}`.
+[ACP resource write errors](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/runtime/session_relay.py#L109-L114) ·
+[ACP resource error envelope](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/server.py#L998-L1005) ·
+[Studio relay consumer](https://github.com/handochan/aelix-studio/blob/1a03b6b113cdbf5e2e50f12b728ef1c3389270a3/packages/desktop/src/renderer/services/runtime/NativeResources/recovery.ts#L58-L62)
+
 ## HTTP startup diagnostics
 
 | Endpoint | HTTP status | Top-level `code` for ACP `-33004` |

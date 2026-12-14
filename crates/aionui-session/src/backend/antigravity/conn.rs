@@ -650,7 +650,32 @@ impl AntigravitySessionBackend {
         None
     }
 
-    async fn start_turn(&self, content: Vec<ContentBlock>) -> Result<u64, BackendError> {
+    async fn stop_current(&self) -> Result<(), BackendError> {
+        let slot = self.current.lock().await;
+        self.queued.lock().await.clear();
+        let killed = match slot.as_ref() {
+            Some(proc) => proc.kill(std::time::Duration::from_secs(2)).await,
+            None => Ok(()),
+        };
+        self.deny_all_pending().await;
+        // The reader owns final anchor binding and queue promotion. A new Send
+        // after Stop waits in the queue until that exact reader has drained.
+        killed.map_err(|err| BackendError::Transport(format!("stop Antigravity child: {err}")))
+    }
+
+    fn stopped(&self) -> CommandReceipt {
+        CommandReceipt {
+            accepted: true,
+            admission: Admission::Started,
+            turn_gen: self.turn_gen.load(Ordering::SeqCst),
+        }
+    }
+
+    async fn start_turn(
+        &self,
+        current: &mut Option<Arc<aionui_process::ManagedProcess>>,
+        content: Vec<ContentBlock>,
+    ) -> Result<u64, BackendError> {
         let turn_gen = self.turn_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let input = ArgvInput {
             prompt: Self::prompt_text(&content),
@@ -694,7 +719,7 @@ impl AntigravitySessionBackend {
             .spawn(spec, &[], &self.session_id)
             .await
             .map_err(|e| BackendError::Transport(format!("spawn agy: {e}")))?;
-        *self.current.lock().await = Some(Arc::clone(&proc));
+        *current = Some(Arc::clone(&proc));
         // Freeze whether THIS turn can hear about a later mode switch. A hooked turn
         // calls back per tool use, so the host gate applies a switch at once; a full-auto
         // turn never calls back and only the next spawn can pick one up.
@@ -831,10 +856,10 @@ impl AntigravitySessionBackend {
             // The turn owns no process any more; leaving a dead handle here
             // would make a later Cancel try to kill an exited pid.
             let mut slot = current.lock().await;
-            if slot.as_ref().is_some_and(|p| Arc::ptr_eq(p, &proc)) {
-                *slot = None;
+            if !slot.as_ref().is_some_and(|p| Arc::ptr_eq(p, &proc)) {
+                return;
             }
-            drop(slot);
+            *slot = None;
 
             // The turn is over, so anything the user typed while it ran can run
             // now — as its own turn, resuming the same agy conversation.
@@ -845,7 +870,7 @@ impl AntigravitySessionBackend {
             backend.settle_turn_end().await;
             let next = backend.queued.lock().await.pop_front();
             if let Some(content) = next
-                && let Err(e) = backend.start_turn(content).await
+                && let Err(e) = backend.start_turn(&mut slot, content).await
             {
                 tracing::error!(error = %e, "antigravity: queued message could not be started");
             }
@@ -856,8 +881,23 @@ impl AntigravitySessionBackend {
 #[async_trait::async_trait]
 impl SessionBackend for AntigravitySessionBackend {
     async fn dispatch(&self, command: Command) -> Result<CommandReceipt, BackendError> {
+        self.dispatch_with_admission(command, &|| true).await
+    }
+
+    async fn dispatch_with_admission(
+        &self,
+        command: Command,
+        admit: &(dyn Fn() -> bool + Sync),
+    ) -> Result<CommandReceipt, BackendError> {
         match command {
             Command::Send { content, .. } => {
+                // Keep target selection, queueing and child publication ordered
+                // with Cancel and reader-driven promotion. Only this session's
+                // process slot is held across spawn.
+                let mut slot = self.current.lock().await;
+                if !admit() {
+                    return Ok(CommandReceipt::suppressed(self.turn_gen.load(Ordering::SeqCst)));
+                }
                 if self.in_flight.load(Ordering::SeqCst) {
                     self.queued.lock().await.push_back(content);
                     return Ok(CommandReceipt {
@@ -866,7 +906,7 @@ impl SessionBackend for AntigravitySessionBackend {
                         turn_gen: self.turn_gen.load(Ordering::SeqCst),
                     });
                 }
-                let turn_gen = self.start_turn(content).await?;
+                let turn_gen = self.start_turn(&mut slot, content).await?;
                 // agy has no prompt-ack frame of its own.
                 self.emit(
                     turn_gen,
@@ -910,15 +950,13 @@ impl SessionBackend for AntigravitySessionBackend {
                 if matches!(target, CancelTarget::Tool { .. }) {
                     return Err(BackendError::CommandNotSupported { command: "cancel_tool" });
                 }
-                self.terminate().await;
-                // The user asked to stop — running what they queued afterwards
-                // would be the opposite of what they meant.
-                self.queued.lock().await.clear();
-                Ok(CommandReceipt {
-                    accepted: true,
-                    admission: Admission::Started,
-                    turn_gen: self.turn_gen.load(Ordering::SeqCst),
-                })
+                // Restart's pre-teardown Cancel and the session facade keep the
+                // established receipt: teardown follows, and permissions are
+                // already withdrawn. A claimed host Stop reports the failure.
+                if let Err(error) = self.stop_current().await {
+                    tracing::warn!(session_id = %self.session_id, %error, "Antigravity Cancel could not confirm child exit");
+                }
+                Ok(self.stopped())
             }
             Command::Acknowledge { .. } => Ok(CommandReceipt {
                 accepted: true,
@@ -1049,11 +1087,15 @@ impl SessionBackend for AntigravitySessionBackend {
     }
 
     async fn terminate(&self) {
-        if let Some(proc) = self.current.lock().await.take() {
-            let _ = proc.kill(std::time::Duration::from_secs(2)).await;
+        if let Err(error) = self.stop_current().await {
+            tracing::error!(session_id = %self.session_id, %error, "Antigravity child termination failed");
         }
-        // The process that would have consumed these answers is gone.
-        self.deny_all_pending().await;
+    }
+
+    /// A user's Stop must not acknowledge a child whose exit is unconfirmed.
+    async fn cancel_claimed_turn(&self) -> Result<CommandReceipt, BackendError> {
+        self.stop_current().await?;
+        Ok(self.stopped())
     }
 
     async fn request_external_permission(&self, tool_name: String, input: serde_json::Value) -> PermissionDecision {
@@ -1130,6 +1172,10 @@ impl SessionBackend for AntigravitySessionBackend {
 }
 
 #[cfg(test)]
+#[path = "stop_tests.rs"]
+mod stop_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::backend::types::CommandMeta;
@@ -1150,7 +1196,7 @@ mod tests {
             .expect("open_session must not fail — agy spawns nothing until the first turn")
     }
 
-    fn send(text: &str) -> Command {
+    pub(super) fn send(text: &str) -> Command {
         Command::Send {
             content: vec![ContentBlock::Text(text.to_owned())],
             metadata: CommandMeta::default(),
@@ -1249,7 +1295,7 @@ mod tests {
 
     /// Concrete handle so the permission tests can reach the inherent methods
     /// without going through `Arc<dyn SessionBackend>`.
-    async fn backend_for_permissions() -> Arc<AntigravitySessionBackend> {
+    pub(super) async fn backend_for_permissions() -> Arc<AntigravitySessionBackend> {
         let (event_tx, _) = broadcast::channel(16);
         Arc::new(AntigravitySessionBackend {
             session_id: "conv-1".into(),

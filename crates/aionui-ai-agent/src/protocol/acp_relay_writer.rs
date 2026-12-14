@@ -30,6 +30,7 @@ pub(super) fn sink_with_reverse(
     reverse: mpsc::Receiver<ReverseRequest>,
 ) -> (impl Sink<String, Error = io::Error> + Send, tokio::task::JoinHandle<()>) {
     let (standard_tx, standard_rx) = mpsc::channel(8);
+    relay.approvals.attach_writer(standard_tx.downgrade());
     // The application reserves a pending SDK slot before this queue.
     let (relay_tx, relay_rx) = mpsc::unbounded_channel();
     let wire = relay.clone();
@@ -210,11 +211,29 @@ async fn write_standard(
     relay: &RelayConnection,
     frame: StandardFrame,
 ) -> io::Result<()> {
+    if let Some(cancel) = frame.idle_cancel {
+        return cancel.write(writer, relay, &frame.line).await;
+    }
+    if let Some(delivery) = frame.manual {
+        return delivery.write(writer, &relay.approvals, &frame.line).await;
+    }
     let mut line = check_stdio_line(frame.line).map_err(io::Error::other)?;
-    if let Some(id) = frame.prompt_id {
-        writer.write_all(line.as_bytes()).await?;
+    if let Some(id) = frame.request_id {
+        let first = std::future::poll_fn(|cx| {
+            match relay.first_standard_write(&id, || Pin::new(&mut *writer).poll_write(cx, line.as_bytes())) {
+                None => Poll::Ready(None),
+                Some(poll) => poll.map(Some),
+            }
+        })
+        .await;
+        let Some(first) = first else { return Ok(()) };
+        let first = first?;
+        if first == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        writer.write_all(&line.as_bytes()[first..]).await?;
         let written = std::future::poll_fn(|cx| {
-            relay.write_prompt_delimiter(&id, || Pin::new(&mut *writer).poll_write(cx, b"\n"))
+            relay.write_standard_delimiter(&id, || Pin::new(&mut *writer).poll_write(cx, b"\n"))
         })
         .await?;
         if written != 1 {
@@ -253,6 +272,9 @@ async fn write_relay(
                 continue;
             }
             _ = tokio::time::sleep_until(deadline) => Err(RelayError::DeadlineUnknown),
+            // An idle Stop withdrew this write before its first byte. Nothing
+            // was sent, and the binding is unchanged.
+            _ = frame.revoked.cancelled() => Err(RelayError::Unavailable),
             result = admission.acquire() => result,
         };
         let lock = match lock {
@@ -301,6 +323,8 @@ async fn write_relay(
             None => {
                 let reason = if admission.browser.as_ref().is_some_and(|guard| !guard.valid()) {
                     RelayError::AuthorizationRevoked
+                } else if frame.revoked.is_cancelled() {
+                    RelayError::Unavailable
                 } else {
                     RelayError::StaleBinding
                 };
@@ -398,7 +422,7 @@ mod tests {
         .unwrap();
         relay.negotiate(&response);
         let mut meta = None;
-        let attempt = relay.prepare_open(&mut meta);
+        let attempt = relay.prepare_open(&mut meta, None);
         relay.opened(SessionId::new("fixture"), attempt, meta.as_ref());
         relay
     }
@@ -585,13 +609,10 @@ mod tests {
         let (_stdout_sender, mut stdout) = tokio::io::duplex(64);
         let (local, mut completion) = mpsc::unbounded_channel();
         let alive = Arc::new(AtomicBool::new(true));
+        let relay = opened_relay("_aelix/session/probe");
+        relay.register_test_request(RequestId::Number(9), "session/prompt");
         let line = json!({"jsonrpc":"2.0","id":9,"method":"session/prompt","params":{}}).to_string();
-        let (sink, driver) = sink(
-            DeferredWriteError { accepted: false },
-            opened_relay("_aelix/session/probe"),
-            local,
-            alive.clone(),
-        );
+        let (sink, driver) = sink(DeferredWriteError { accepted: false }, relay, local, alive.clone());
         let mut sink = Box::pin(sink);
         sink.send(line.clone()).await.unwrap();
         let error = tokio::time::timeout(Duration::from_secs(1), completion.recv())
@@ -694,7 +715,7 @@ mod tests {
                     Some(RelayError::AuthorizationRevoked)
                 }
                 "rebind" => {
-                    let attempt = relay.prepare_open(&mut meta);
+                    let attempt = relay.prepare_open(&mut meta, None);
                     relay.opened(SessionId::new("replacement"), attempt, meta.as_ref());
                     Some(RelayError::StaleBinding)
                 }
@@ -751,6 +772,7 @@ mod tests {
         let prompt = json!({"jsonrpc":"2.0","id":72,"method":"session/prompt",
             "params":{"sessionId":"fixture","prompt":[]}})
         .to_string();
+        relay.register_test_request(RequestId::Number(72), "session/prompt");
         sink.send(prompt.clone()).await.unwrap();
 
         // Also cover an escaped method spelling. The SDK would decode it
@@ -820,6 +842,7 @@ mod tests {
         let (local, _receiver) = mpsc::unbounded_channel();
         let (sink, driver) = sink(writer, relay.clone(), local, Arc::new(AtomicBool::new(true)));
         let mut sink = Box::pin(sink);
+        relay.register_test_request(RequestId::Number(72), "session/prompt");
         sink.send(prompt.clone()).await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), parked.notified())
             .await
@@ -833,7 +856,16 @@ mod tests {
         .to_string();
         assert!(relay.incoming(update.clone()).is_none());
         let agent_update = update.replace("user_message_chunk", "agent_message_chunk");
-        assert_eq!(relay.incoming(agent_update.clone()), Some(agent_update));
+        let accepted_update = |frame: &str| {
+            let line = relay
+                .incoming(frame.to_owned())
+                .expect("expected an admitted notification");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+                serde_json::from_str::<serde_json::Value>(frame).unwrap()
+            );
+        };
+        accepted_update(&agent_update);
 
         let ambiguous_updates = [
             update.replace(
@@ -869,7 +901,7 @@ mod tests {
         for ambiguous in ambiguous_updates {
             assert!(relay.incoming(ambiguous).is_none());
         }
-        assert_eq!(relay.incoming(update.clone()).as_deref(), Some(update.as_str()));
+        accepted_update(&update);
         let wire: serde_json::Value = serde_json::from_str(&update).unwrap();
         let notification = serde_json::from_value(wire["params"].clone()).unwrap();
         assert!(relay.consumed_input(&notification).is_some());

@@ -20,6 +20,7 @@ pub mod manager;
 /// shape the `SessionBackend` stack carries in `SessionConfig.init.mcp_servers`.
 pub mod mcp_resolve;
 pub mod media;
+mod opening_reap;
 pub(crate) mod persistence;
 pub mod protocol;
 pub mod registry;

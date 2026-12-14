@@ -284,6 +284,7 @@ async fn spawn_and_connect_acp_once(
         Some(std::path::PathBuf::from(&params.workspace.path)),
         crate::protocol::acp_init_budget::init_budget(&params.command_spec),
         relay_candidate,
+        params.approval_context.clone(),
         params.team_permission_mode.is_none(),
         studio_launch,
     );
@@ -305,7 +306,7 @@ async fn spawn_and_connect_acp_once(
         }
         res = &mut connect_fut => match res {
             Ok(protocol) => protocol,
-            Err(_) => {
+            Err(e) => {
                 // The handshake future can WIN the race against `wait_for_exit`
                 // even when the child is what died: a crashing agent closes the
                 // pipe first, so connect fails with `incoming_transport_closed`
@@ -316,8 +317,13 @@ async fn spawn_and_connect_acp_once(
                 //
                 // Keep stderr for classification and report only its presence.
                 let stderr = process.peek_stderr_tail(STARTUP_STDERR_PEEK_LINES).await;
+                // An Aelix initialize error keeps only its code, so the Host
+                // classification is the cause this line must retain.
+                let (error_kind, code) = e.diagnostic_class();
                 error!(
                     conversation_id = %params.conversation_id,
+                    error_kind,
+                    code,
                     stderr_present = !stderr.is_empty(),
                     "Failed to establish ACP protocol connection"
                 );
@@ -1199,8 +1205,7 @@ impl AcpAgentManager {
                 config_id = %config_id,
                 set_path = set_path.log_label(),
                 method,
-                confirmed_session_id = %session_id,
-                active_session_id = ?session.session_id(),
+                active_session_present = session.session_id().is_some(),
                 "acp_config_option_session_changed"
             );
             return Err(AgentError::conflict(
@@ -1380,7 +1385,11 @@ impl AcpAgentManager {
     /// forwarded to the CLI. Each hook in the pipeline reads one-shot flags
     /// on `AcpSession` (e.g. `pending_session_new_prelude`,
     /// flags) and prepends the appropriate block when set.
-    async fn ensure_session_and_send(&self, data: &SendMessageData) -> Result<PromptOutcome, AcpSendFailure> {
+    async fn ensure_session_and_send(
+        &self,
+        data: &SendMessageData,
+        gate: &crate::types::TurnDispatch,
+    ) -> Result<PromptOutcome, AcpSendFailure> {
         let sid = self.ensure_session_opened().await.map_err(AcpSendFailure::from)?;
         self.runtime.reset_for_new_turn(ConversationStatus::Running);
         let raw_user_input = data.content.clone();
@@ -1428,7 +1437,8 @@ impl AcpAgentManager {
             content,
             ..data.clone()
         };
-        self.prompt_existing_session(&data, Some(&sid), consumed_prelude).await
+        self.prompt_existing_session(&data, Some(&sid), consumed_prelude, gate)
+            .await
     }
 
     fn dump_acp_final_input(&self, session_id: &str, data: &SendMessageData, final_content: &str) {
@@ -1541,22 +1551,22 @@ impl AcpAgentManager {
     }
 }
 
+/// The peer assigns ACP session IDs; correlate through the Host conversation ID.
 fn log_idle_acp_shutdown_started(conversation_id: &str, backend: &str, session_id: Option<&str>, pid: u32) {
     info!(
         conversation_id = %conversation_id,
         backend = %backend,
-        session_id = %session_id.unwrap_or("none"),
+        session_present = session_id.is_some(),
         pid,
         reason = %"IdleTimeout",
         "Idle kill: ACP shutdown started"
     );
 }
 
-fn log_idle_acp_cancel_sent(conversation_id: &str, backend: &str, session_id: &str, pid: u32) {
+fn log_idle_acp_cancel_sent(conversation_id: &str, backend: &str, pid: u32) {
     info!(
         conversation_id = %conversation_id,
         backend = %backend,
-        session_id = %session_id,
         pid,
         "Idle kill: ACP session cancel sent"
     );
@@ -1612,6 +1622,20 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
 
     #[tracing::instrument(skip_all, fields(conversation_id = %self.params.conversation_id, msg_id = %data.msg_id))]
     async fn send_message(&self, data: SendMessageData) -> Result<(), AgentSendError> {
+        self.send_with_dispatch(data, &crate::types::TurnDispatch::default())
+            .await
+            .map(|_| ())
+    }
+
+    async fn send_with_dispatch(
+        &self,
+        data: SendMessageData,
+        gate: &crate::types::TurnDispatch,
+    ) -> Result<bool, AgentSendError> {
+        if gate.is_stopped() {
+            return Ok(false);
+        }
+
         self.runtime.bump_activity();
         info!(
             conversation_id = %self.params.conversation_id,
@@ -1620,7 +1644,7 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
             "ACP send_message started"
         );
 
-        match self.ensure_session_and_send(&data).await {
+        match self.ensure_session_and_send(&data, gate).await {
             Ok(PromptOutcome::Completed { session_id }) => {
                 info!(
                     agent_type = "acp",
@@ -1629,7 +1653,7 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
                     "ACP send_message completed"
                 );
                 self.runtime.emit_finish(Some(session_id));
-                Ok(())
+                Ok(true)
             }
             Ok(PromptOutcome::Cancelled { session_id }) => {
                 info!(
@@ -1639,31 +1663,31 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
                     "ACP send_message cancelled"
                 );
                 self.runtime.emit_finish(Some(session_id));
-                Ok(())
+                Ok(true)
             }
             Ok(PromptOutcome::InfoTip { session_id, tips } | PromptOutcome::WarningTip { session_id, tips }) => {
+                // The span carries the Host conversation and message IDs; the
+                // peer-assigned session ID stays out of the log.
                 info!(
                     agent_type = "acp",
                     terminal_kind = "finish",
                     source = "empty_response",
-                    session_id = %session_id,
                     "ACP send_message completed without visible output"
                 );
                 self.runtime.emit(AgentStreamEvent::Tips(tips));
                 self.runtime.emit_finish(Some(session_id));
-                Ok(())
+                Ok(true)
             }
-            Ok(PromptOutcome::TerminalError { session_id, error }) => {
+            Ok(PromptOutcome::TerminalError { error }) => {
                 info!(
                     agent_type = "acp",
                     terminal_kind = "error",
                     source = "empty_response_stderr",
-                    session_id = %session_id,
                     error_code = ?error.code,
                     "ACP send_message empty turn classified as terminal upstream error"
                 );
                 self.runtime.emit_error_data(error);
-                Ok(())
+                Ok(true)
             }
             Err(err) => {
                 let backend = self.params.metadata.backend.as_deref();
@@ -1699,6 +1723,7 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
 
     #[tracing::instrument(skip_all, fields(conversation_id = %self.params.conversation_id))]
     async fn cancel(&self) -> Result<(), AgentError> {
+        self.stop_bound_approvals();
         info!("Cancelling ACP session");
         let session_id = self.session.read().await.session_id().map(ToOwned::to_owned);
         if let Some(sid) = &session_id {
@@ -1715,7 +1740,7 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
         info!(
             agent_type = "acp",
             source = "cancel_request",
-            session_id = session_id.as_deref().unwrap_or("none"),
+            session_present = session_id.is_some(),
             "ACP cancel requested; waiting for prompt outcome before terminal finish"
         );
 
@@ -1729,7 +1754,11 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
 }
 
 impl AcpAgentManager {
-    fn start_kill(&self, reason: Option<AgentKillReason>, graceful: bool) -> tokio::task::JoinHandle<()> {
+    fn start_kill(
+        &self,
+        reason: Option<AgentKillReason>,
+        graceful: bool,
+    ) -> tokio::task::JoinHandle<Result<(), AgentError>> {
         info!(
             conversation_id = %self.params.conversation_id,
             ?reason,
@@ -1756,7 +1785,7 @@ impl AcpAgentManager {
         if let Some(sid) = session_id.as_deref() {
             self.protocol.cancel(CancelNotification::new(SessionId::new(sid)));
             if idle_timeout {
-                log_idle_acp_cancel_sent(&self.params.conversation_id, backend, sid, pid);
+                log_idle_acp_cancel_sent(&self.params.conversation_id, backend, pid);
             }
         } else if idle_timeout {
             log_idle_acp_cancel_skipped(&self.params.conversation_id, backend, pid);
@@ -1787,7 +1816,8 @@ impl AcpAgentManager {
             if let Some(drain) = drain {
                 drain.await;
             }
-            match process.kill(grace).await {
+            let killed = process.kill(grace).await;
+            match &killed {
                 Ok(()) => {
                     if idle_timeout {
                         info!(
@@ -1811,12 +1841,20 @@ impl AcpAgentManager {
                         process_group_id,
                         elapsed_ms = now_ms().saturating_sub(started_at),
                         result = "error",
-                        error = %ErrorChain(&e),
+                        error = %ErrorChain(e),
                         "Idle kill: ACP process shutdown completed"
                     );
                 }
             }
+            killed
         })
+    }
+
+    /// Only the provisional Studio writer needs a checked result for its
+    /// successor. Preserve the normal ready-task kill and cancel interfaces.
+    pub(crate) fn reap_provisional(&self, permit: crate::opening_reap::OpeningPermit) -> crate::opening_reap::Reap {
+        let process = self.process.clone();
+        permit.reap(self.start_kill(None, true), move || process.exit_status().is_some())
     }
 
     pub fn kill_and_wait(
@@ -1829,10 +1867,58 @@ impl AcpAgentManager {
         })
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) async fn hold_session_preflight(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.session_lock.lock().await
+    }
+
     /// Pending ACP permission prompts recoverable through the conversation
     /// confirmation API.
     pub fn get_confirmations(&self) -> Vec<aionui_common::Confirmation> {
-        self.permission_router.get_confirmations()
+        let mut cards = self.permission_router.get_confirmations();
+        cards.extend(self.protocol.bound_approvals().confirmations());
+        cards
+    }
+
+    pub(crate) fn disable_bound_approvals(&self) {
+        self.protocol.bound_approvals().disable();
+    }
+
+    pub fn has_bound_approvals(&self) -> bool {
+        self.protocol.bound_approvals().negotiated()
+    }
+    pub(crate) fn stop_idle_approvals(&self) -> Option<crate::protocol::acp_relay::ManualStopWait> {
+        self.protocol.stop_idle_approvals()
+    }
+
+    pub fn manual_write_wait(
+        &self,
+        request: &aionui_api_types::AcpExtensionRequest,
+    ) -> Option<crate::protocol::acp_relay::ManualStopWait> {
+        self.protocol.manual_write_wait(request)
+    }
+
+    /// Prompts are refused until the binding is replaced or a late
+    /// confirmation settles the previous protected Stop.
+    pub fn refuses_prompts(&self) -> bool {
+        self.protocol.refuses_prompts()
+    }
+
+    pub fn stop_bound_approvals(&self) {
+        self.protocol.stop_bound_approvals();
+    }
+
+    pub fn confirm_bound_approval(
+        &self,
+        call_id: &str,
+        data: &Value,
+        always_allow: bool,
+        admission: crate::protocol::acp_relay::RelayWriteAdmission,
+    ) -> Result<tokio::sync::oneshot::Receiver<()>, crate::protocol::acp_relay::RelayError> {
+        let option = confirm_option_id(data)
+            .filter(|_| !always_allow)
+            .ok_or(crate::protocol::acp_relay::RelayError::MethodDenied)?;
+        self.protocol.bound_approvals().confirm(call_id, &option, admission)
     }
 
     /// Submit a permission response for a pending tool call. ACP confirms
@@ -2170,7 +2256,11 @@ mod tests {
         assert!(captured.contains("Idle kill: ACP shutdown started"));
         assert!(captured.contains("conversation_id=conv_openclaw"));
         assert!(captured.contains("backend=openclaw"));
-        assert!(captured.contains("session_id=session_123"));
+        assert!(captured.contains("session_present=true"));
+        assert!(
+            !captured.contains("session_123"),
+            "peer-assigned session IDs stay out of logs"
+        );
         assert!(captured.contains("pid=4242"));
         assert!(captured.contains("reason=IdleTimeout"));
     }

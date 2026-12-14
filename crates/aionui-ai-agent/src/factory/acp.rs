@@ -67,6 +67,7 @@ pub(super) async fn build(
     deps: Arc<AgentFactoryDeps>,
     build_context: AcpSessionBuildContext,
     ctx: FactoryContext,
+    opening: Option<Arc<crate::task_manager::OpeningApprovalSlot>>,
 ) -> Result<AgentInstance, AgentError> {
     let mut config = build_context.config;
 
@@ -301,6 +302,13 @@ pub(super) async fn build(
     )
     .await;
     params.studio_launch = studio_launch;
+    if build_context.team.is_none() && crate::protocol::acp_relay::is_builtin_aelix(&params.metadata, studio_launch) {
+        params.approval_context = Some(crate::protocol::bound_approval::ApprovalContext::new(
+            &params.user_id,
+            &params.conversation_id,
+            deps.broadcaster.clone(),
+        ));
+    }
     params.team_permission_mode = build_context.team.as_ref().map(|team| {
         if team.runtime_seed.selected_permission_mode.as_deref() == Some("yolo") {
             "yolo"
@@ -312,6 +320,15 @@ pub(super) async fn build(
     let skill_mgr = deps.skill_manager.clone();
     let catalog_tx = deps.agent_registry.catalog_sender();
 
+    // Reserve before spawning the validated builtin. The conversation's
+    // receipt is shared across replacement task slots and cancelled requests.
+    let provisional = match opening {
+        Some(slot) if params.approval_context.is_some() => {
+            let permit = slot.reserve(&ctx.conversation_id).await?;
+            Some((slot, permit))
+        }
+        _ => None,
+    };
     let (agent, domain_rx, notification_rx) = AcpAgentManager::build(Arc::new(params), skill_mgr, &catalog_tx).await?;
 
     let arc = Arc::new(
@@ -319,6 +336,16 @@ pub(super) async fn build(
             .with_session_repository(deps.acp_agent_service.repo())
             .with_conversation_repository(deps.conversation_repo.clone()),
     );
+    let mut opening_registration = None;
+    if let Some((slot, permit)) = provisional.filter(|_| arc.has_bound_approvals()) {
+        let stopped = slot.publish(&arc, permit).await?;
+        let registration = OpeningRegistration {
+            slot,
+            stopped,
+            agent: Some(arc.clone()),
+        };
+        opening_registration = Some(registration);
+    }
     arc.start_permission_handler();
     arc.start_session_event_tracker(notification_rx);
     CatalogForwarder::spawn(
@@ -328,31 +355,71 @@ pub(super) async fn build(
         catalog_tx,
     );
 
-    // Desired (mode/model/config) are seeded from `params.session_snapshot`
-    // inside `AcpAgentManager::new`. The CLI-assigned session id is still
-    // loaded here so the first turn after a task rebuild takes the resume
-    // path.
-    if let Some(sid) = build_context.session_id {
-        arc.set_session_id(sid).await;
+    let prepare = async {
+        // Desired (mode/model/config) are seeded from `params.session_snapshot`
+        // inside `AcpAgentManager::new`. The CLI-assigned session id is still
+        // loaded here so the first turn after a task rebuild takes the resume
+        // path.
+        if let Some(sid) = build_context.session_id {
+            arc.set_session_id(sid).await;
+        }
+
+        // Open the ACP session eagerly so runtime preparation returns only after
+        // session/new (or claude-meta-resume / session/load) and the first
+        // reconcile pass have completed. Matches aionrs factory behaviour:
+        // the caller sees "warmed up" == "ready for PUT /mode | /model".
+        arc.warmup_session().await?;
+        arc.enforce_team_permission_mode().await?;
+
+        // Hand the service the domain event receiver so it can
+        // persist user intent changes without reverse-engineering
+        // them from CLI observations.
+        deps.acp_agent_service
+            .attach(ctx.user_id, ctx.conversation_id, domain_rx)
+            .await;
+
+        Ok(())
+    };
+    if let Some(mut registration) = opening_registration {
+        // The peer can be waiting for a permission that Stop just withdrew.
+        // Wake every remaining provisional await and reap this manager before
+        // the OnceCell admits the next attempt against the same saved session.
+        let result = tokio::select! {
+            biased;
+            _ = registration.stopped.cancelled() => Err(AgentError::conflict("ACP task stopped during warmup")),
+            result = prepare => result.and_then(|()| registration.slot.finish_warmup()),
+        };
+        if let Err(error) = result {
+            if let Some(shutdown) = registration.take_shutdown() {
+                shutdown.wait().await?;
+            }
+            return Err(error);
+        }
+        registration.agent.take();
+    } else {
+        prepare.await?;
     }
+    Ok(AgentInstance::Acp(arc))
+}
 
-    // Open the ACP session eagerly so runtime preparation returns only after
-    // session/new (or claude-meta-resume / session/load) and the first
-    // reconcile pass have completed. Matches aionrs factory behaviour:
-    // the caller sees "warmed up" == "ready for PUT /mode | /model".
-    arc.warmup_session().await?;
-    arc.enforce_team_permission_mode().await?;
+/// Own the provisional process across every await until the task is ready.
+struct OpeningRegistration {
+    stopped: tokio_util::sync::CancellationToken,
+    slot: Arc<crate::task_manager::OpeningApprovalSlot>,
+    agent: Option<Arc<AcpAgentManager>>,
+}
 
-    let instance = AgentInstance::Acp(Arc::clone(&arc));
+impl OpeningRegistration {
+    fn take_shutdown(&mut self) -> Option<crate::opening_reap::Reap> {
+        self.slot.reap(&self.agent.take()?)
+    }
+}
 
-    // Hand the service the domain event receiver so it can
-    // persist user intent changes without reverse-engineering
-    // them from CLI observations.
-    deps.acp_agent_service
-        .attach(ctx.user_id, ctx.conversation_id, domain_rx)
-        .await;
-
-    Ok(instance)
+impl Drop for OpeningRegistration {
+    fn drop(&mut self) {
+        // Starting the reap synchronously leaves its completion in the slot.
+        self.take_shutdown();
+    }
 }
 
 pub(super) async fn resolve_catalog_metadata(

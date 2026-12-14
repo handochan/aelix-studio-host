@@ -266,6 +266,7 @@ async fn run_handshake(proc: &CliAgentProcess, private: bool) -> ProbeOutcome {
             cold_start: false,
         },
         false,
+        None,
         false,
         private,
     );

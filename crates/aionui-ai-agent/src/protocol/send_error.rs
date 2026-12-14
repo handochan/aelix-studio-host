@@ -221,6 +221,18 @@ impl AgentSendError {
         self.stream_error.code
     }
 
+    pub fn is_acp_session_open_refusal(&self) -> bool {
+        self.code() == Some(AgentErrorCode::UserAgentOperationRefused)
+            && self.stream_error.protocol_code == Some(-32004)
+            && self
+                .stream_error
+                .data
+                .as_ref()
+                .and_then(|data| data.get("kind"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(super::acp_session_refusal::is_kind)
+    }
+
     pub fn ownership(&self) -> Option<AgentErrorOwnership> {
         self.stream_error.ownership
     }
@@ -375,6 +387,18 @@ impl AgentSendError {
                 false,
                 false,
                 None,
+            ),
+            // The host refused before handoff. Report it rather than replay it:
+            // the turn's terminal error recycles the runtime, and the user
+            // decides whether to send again after the unconfirmed Stop.
+            AcpError::CancellationUnconfirmed => Self::new(
+                "AionUI did not send the message because the previous Stop is unconfirmed",
+                AgentErrorCode::AionuiStateInconsistent,
+                AgentErrorOwnership::Aionui,
+                Some(detail),
+                false,
+                false,
+                resolution(AgentErrorResolutionKind::ReconnectAgent, None),
             ),
             AcpError::OtherProtocolError { .. } | AcpError::ApplicationError { .. } => Self::new(
                 "The selected Agent returned a non-standard protocol error",
@@ -1185,6 +1209,23 @@ mod tests {
         assert!(data.resolution.is_none());
         let wire = serde_json::to_value(data).unwrap();
         assert_eq!(wire["code"], "USER_AGENT_PROMPT_OUTCOME_UNKNOWN");
+    }
+
+    #[test]
+    fn unconfirmed_stop_is_a_host_refusal_with_a_restart_hint() {
+        let data = AgentSendError::from(AcpError::CancellationUnconfirmed).into_stream_error();
+        assert_eq!(data.code, Some(AgentErrorCode::AionuiStateInconsistent));
+        assert_eq!(data.ownership, Some(AgentErrorOwnership::Aionui));
+        assert_eq!(data.retryable, Some(false), "never auto-replayed");
+        assert_eq!(
+            data.resolution.map(|resolution| resolution.kind),
+            Some(AgentErrorResolutionKind::ReconnectAgent)
+        );
+        assert!(!data.message.contains("Agent reported"), "{}", data.message);
+        let wire = serde_json::to_value(data).unwrap();
+        assert_eq!(wire["code"], "AIONUI_STATE_INCONSISTENT");
+        assert_eq!(wire["ownership"], "aionui");
+        assert_eq!(wire["resolution"], json!({"kind":"reconnect_agent"}));
     }
 
     #[test]

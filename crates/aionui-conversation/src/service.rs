@@ -13,7 +13,7 @@ use aionui_ai_agent::{
 use crate::message_cursor::{decode_message_cursor, encode_message_cursor};
 use crate::runtime_completion::RuntimeCompletionPublisher;
 use crate::runtime_persistence::{RuntimePersistenceCoordinator, RuntimeWriteKind};
-use crate::runtime_state::ConversationRuntimeStateService;
+use crate::runtime_state::{ConversationRuntimeStateService, IdleOpening};
 use aionui_api_types::{
     ASSISTANT_MCP_BINDING_CHANGED_EVENT, ApprovalCheckResponse, AssistantConversationOverridesRequest,
     AssistantMcpBindingChanged, CancelConversationResponse, CloneConversationRequest, ConfirmRequest,
@@ -852,13 +852,19 @@ impl ConversationService {
             None => self.static_supports_midturn_delivery(conversation_id).await,
         };
 
-        self.runtime_state.summary_from_parts(
+        let mut summary = self.runtime_state.summary_from_parts(
             conversation_id,
             task_status,
             has_task,
             pending_confirmations,
             supports_midturn_delivery,
-        )
+        );
+        // After an unconfirmed protected Stop the binding refuses prompts
+        // until Restart replaces it. Do not advertise a Send that would fail.
+        if agent.as_ref().is_some_and(AgentInstance::refuses_prompts) {
+            summary.can_send_message = false;
+        }
+        summary
     }
 
     /// Backend-static `supports_midturn_delivery` for a conversation with no
@@ -946,10 +952,14 @@ impl ConversationService {
     }
 
     pub async fn complete_turn(&self, user_id: &str, conversation_id: &str, turn_id: &str) {
-        let runtime = self.runtime_summary_for(conversation_id).await;
-        self.completion_publisher(user_id)
-            .publish(conversation_id, turn_id, Some(runtime))
-            .await;
+        let publisher = self.completion_publisher(user_id);
+        if publisher.persist(conversation_id, turn_id).await {
+            // Finish persistence promptly. Studio consumes a single terminal
+            // event to refresh availability and drain its command queue.
+            self.runtime_state.wait_for_stop_release(conversation_id, turn_id).await;
+            let runtime = self.runtime_summary_for(conversation_id).await;
+            publisher.broadcast(conversation_id, turn_id, Some(runtime));
+        }
     }
 
     pub(crate) async fn complete_released_turn(
@@ -3490,12 +3500,13 @@ impl ConversationService {
                 id: conversation_id.to_owned(),
             })?;
 
-        let agent = match task_manager.get_task(conversation_id) {
-            Some(a) => a,
-            None => return Ok(Vec::new()),
-        };
-
-        Ok(agent.get_confirmations())
+        let mut cards = Vec::new();
+        task_manager.visit_approval_task(conversation_id, &mut |agent, _opening| {
+            if !matches!(agent, AgentInstance::Acp(a) if !a.relay_owned_by(user_id)) {
+                cards = agent.get_confirmations();
+            }
+        });
+        Ok(cards)
     }
 
     /// Confirm a pending tool call.
@@ -4339,8 +4350,16 @@ impl ConversationService {
         };
 
         let msg_id = row.msg_id.clone().unwrap_or_else(|| row.id.clone());
-        let content_value: serde_json::Value =
-            serde_json::from_str(&row.content).unwrap_or_else(|_| serde_json::Value::String(row.content.clone()));
+        let (event_type, content_value) = if err.is_acp_session_open_refusal() {
+            // Project the session-open refusal through the same live error body
+            // as StreamRelay, which does not exist during task creation.
+            ("error", serde_json::json!(err.stream_error()))
+        } else {
+            (
+                row.r#type.as_str(),
+                serde_json::from_str(&row.content).unwrap_or_else(|_| serde_json::Value::String(row.content.clone())),
+            )
+        };
         self.broadcaster.broadcast(WebSocketMessage::new(
             "message.stream",
             serde_json::json!({
@@ -4348,7 +4367,7 @@ impl ConversationService {
                 "conversation_id": row.conversation_id,
                 "msg_id": msg_id,
                 "turn_id": turn_id,
-                "type": row.r#type,
+                "type": event_type,
                 "data": content_value,
                 "position": row.position,
                 "status": row.status,
@@ -4461,53 +4480,55 @@ impl ConversationService {
                 id: conversation_id.to_owned(),
             })?;
 
-        let active_turn_id = self.runtime_state.active_turn_id_for(conversation_id);
-        if active_turn_id.as_deref() != Some(turn_id) {
-            info!(
-                conversation_id,
-                requested_turn_id = %turn_id,
-                active_turn_id = active_turn_id.as_deref(),
-                "cancel ignored because turn id mismatched"
-            );
-            return Ok(CancelConversationResponse {
-                runtime: self.runtime_summary_for(conversation_id).await,
-            });
-        }
-
-        let Some(agent) = task_manager.get_task(conversation_id) else {
-            // The turn IS live — its id matched above — but its agent has not
-            // registered yet, because building one runs real work first (an
-            // Antigravity build probes models, checks the CLI version, installs
-            // its permission hook and writes the MCP config). Dropping the
-            // request here loses it: the turn runs to completion while the user
-            // has been told it stopped.
-            //
-            // Record the intent instead. The orchestrator applies it as soon as
-            // the task appears, so a cancel issued during the build behaves like
-            // one issued a second later.
-            self.runtime_state.defer_cancel(conversation_id, turn_id);
-            info!(
-                conversation_id,
-                turn_id, "Cancel arrived before the agent registered; deferring it to the build"
-            );
-            // A deferred cancel IS a real cancel intent — the orchestrator
-            // applies it as soon as the task appears — so pending deliveries
-            // aimed here must go now, not after the turn we are cancelling
-            // finally starts.
-            self.notify_turn_cancelled(user_id, conversation_id, turn_id, cause)
-                .await;
-            return Ok(CancelConversationResponse {
-                runtime: self.runtime_summary_for(conversation_id).await,
-            });
+        use crate::runtime_state::StopAction;
+        let mut idle_wait = None;
+        let action = self.runtime_state.admit_stop(
+            conversation_id,
+            turn_id,
+            cause == TurnCancelCause::UserRequested,
+            |idle| {
+                let ready = task_manager.get_task(conversation_id);
+                idle_wait = task_manager.stop_approvals(conversation_id, user_id, idle);
+                ready
+            },
+        );
+        let (agent, lease) = match action {
+            StopAction::Ready(agent, lease) => (agent, lease),
+            StopAction::Deferred => {
+                self.notify_turn_cancelled(user_id, conversation_id, turn_id, cause)
+                    .await;
+                return Ok(CancelConversationResponse {
+                    runtime: self.runtime_summary_for(conversation_id).await,
+                });
+            }
+            StopAction::Idle | StopAction::Unmatched => {
+                if let Some(receipt) = idle_wait {
+                    receipt.wait().await.map_err(|reason| {
+                        warn!(
+                            conversation_id,
+                            ?reason,
+                            "Protected idle Stop could not confirm settlement"
+                        );
+                        ConversationError::Busy {
+                            reason: "Previous protected session cancellation is unconfirmed".into(),
+                        }
+                    })?;
+                }
+                return Ok(CancelConversationResponse {
+                    runtime: self.runtime_summary_for(conversation_id).await,
+                });
+            }
         };
-
-        self.runtime_state.mark_cancelling(conversation_id);
-        if let Err(e) = agent.cancel().await {
-            self.runtime_state.clear_cancelling(conversation_id);
+        let cancelled = match cause {
+            TurnCancelCause::UserRequested => agent.cancel().await,
+            TurnCancelCause::RuntimeRestart => agent.as_task().cancel_for_restart().await,
+        };
+        if let Err(e) = cancelled {
             warn!(conversation_id, turn_id, error = %ErrorChain(&e), "Failed to cancel agent");
             return Err(e.into());
         }
 
+        lease.acknowledge();
         // The watchdog is runtime-agnostic — it only checks whether the turn is
         // still claimed and kills the task. agy cancels by killing its per-turn
         // child, but nothing guarantees the pump drains, and without this net a
@@ -4520,22 +4541,21 @@ impl ConversationService {
 
             tokio::spawn(async move {
                 tokio::time::sleep(ACP_CANCEL_DRAIN_TIMEOUT).await;
-                if runtime_state.active_turn_id_for(&conv_id).as_deref() == Some(active_turn.as_str())
-                    && runtime_state.is_cancelling(&conv_id)
-                {
+                if let Some(shutdown) = runtime_state.with_cancelling_turn(&conv_id, &active_turn, || {
+                    task_manager.retire_cancelled_task(&conv_id, &agent)
+                }) {
                     warn!(
                         conversation_id = %conv_id,
                         turn_id = %active_turn,
                         timeout_ms = ACP_CANCEL_DRAIN_TIMEOUT.as_millis() as u64,
                         "CLI agent cancel did not drain before timeout; killing task"
                     );
-                    task_manager
-                        .kill_and_wait(&conv_id, Some(AgentKillReason::UserCancelTimeout))
-                        .await;
+                    shutdown.await;
                 }
             });
         }
 
+        drop(lease);
         info!(conversation_id, turn_id, "Stream cancel acknowledged");
         self.notify_turn_cancelled(user_id, conversation_id, turn_id, cause)
             .await;
@@ -4780,7 +4800,7 @@ impl ConversationService {
         task_manager: &Arc<dyn IWorkerTaskManager>,
     ) -> Result<(), ConversationError> {
         let _ = self
-            .ensure_runtime_agent(user_id, conversation_id, task_manager, "warmup")
+            .ensure_runtime_agent(user_id, conversation_id, task_manager, "warmup", None)
             .await?;
         debug!("Agent warmed up");
         Ok(())
@@ -4822,6 +4842,7 @@ impl ConversationService {
             });
         }
 
+        let opening = self.runtime_state.admit_opening(conversation_id, false)?;
         let _view_lifecycle = match lifecycle {
             Some((leases, _)) => Some(leases.lock_conversation(conversation_id).await),
             None => None,
@@ -4840,7 +4861,7 @@ impl ConversationService {
         }
         let pending_fork = self.awaiting_guarded_fork(user_id, &row).await?;
         let (agent, recovered) = self
-            .ensure_runtime_agent(user_id, conversation_id, task_manager, "runtime_ensure")
+            .ensure_runtime_agent(user_id, conversation_id, task_manager, "runtime_ensure", Some(&opening))
             .await?;
         let config_options = agent
             .get_config_options()
@@ -4928,7 +4949,7 @@ impl ConversationService {
             });
         }
 
-        self.runtime_state.begin_restart(conversation_id)?;
+        let opening = self.runtime_state.admit_opening(conversation_id, true)?;
         let restart_result = async {
             if let Some(turn_id) = self.runtime_state.active_turn_id_for(conversation_id) {
                 // `RuntimeRestart`, not a user stop: cancelling here is only a
@@ -4953,7 +4974,13 @@ impl ConversationService {
             self.runtime_state.clear_turn_state_for_restart(conversation_id);
 
             let (agent, recovered) = self
-                .ensure_runtime_agent(user_id, conversation_id, task_manager, "runtime_restart")
+                .ensure_runtime_agent(
+                    user_id,
+                    conversation_id,
+                    task_manager,
+                    "runtime_restart",
+                    Some(&opening),
+                )
                 .await?;
             let config_options = agent
                 .get_config_options()
@@ -4963,8 +4990,9 @@ impl ConversationService {
             Ok::<_, ConversationError>((recovered, config_options))
         }
         .await;
-        self.runtime_state.clear_restarting(conversation_id);
         let (recovered, config_options) = restart_result?;
+        opening.check()?;
+        drop(opening);
 
         Ok(EnsureConversationRuntimeResponse {
             recovered,
@@ -4979,6 +5007,7 @@ impl ConversationService {
         conversation_id: &str,
         task_manager: &Arc<dyn IWorkerTaskManager>,
         phase: &'static str,
+        admitted: Option<&IdleOpening>,
     ) -> Result<(AgentInstance, bool), ConversationError> {
         let row = self
             .conversation_repo
@@ -4988,6 +5017,17 @@ impl ConversationService {
                 id: conversation_id.to_owned(),
             })?;
 
+        // Warmup arrives without an earlier admission. Verify its owner above
+        // before revealing lifecycle state or starting asynchronous preparation.
+        let warmup;
+        let opening = match admitted {
+            Some(opening) => opening,
+            None => {
+                warmup = self.runtime_state.admit_opening(conversation_id, false)?;
+                &warmup
+            }
+        };
+        opening.check()?;
         reject_deprecated_runtime_row(&row)?;
 
         if let Some(agent) = task_manager.get_task(conversation_id) {
@@ -5001,7 +5041,14 @@ impl ConversationService {
         self.ensure_session_skill_view(&build_opts.context).await;
         let stored_workspace = build_opts.context.workspace.stored_path.clone();
         let backend = build_options_backend(&build_opts).map(str::to_owned);
-        let agent = match task_manager.get_or_build_task(conversation_id, build_opts).await {
+        opening.check()?;
+        build_opts.opening_turn_stop = Some(opening.stop_flag());
+        let built = task_manager.get_or_build_task(conversation_id, build_opts).await;
+        if matches!(built, Err(AgentError::ProvisionalReapUnconfirmed)) {
+            return Err(AgentError::ProvisionalReapUnconfirmed.into());
+        }
+        opening.check()?;
+        let agent = match built {
             Ok(agent) => agent,
             Err(err) => {
                 let send_error = AgentSendError::from_agent_error_ref_for_backend(&err, backend.as_deref());
@@ -5087,7 +5134,7 @@ pub(crate) fn agent_error_top_level_code(error: &AgentError) -> &'static str {
         AgentError::Unauthorized(_) => "UNAUTHORIZED",
         AgentError::Forbidden(_) => "FORBIDDEN",
         AgentError::NotFound(_) => "NOT_FOUND",
-        AgentError::Conflict(_) => "CONFLICT",
+        AgentError::ProvisionalReapUnconfirmed | AgentError::Conflict(_) => "CONFLICT",
         AgentError::BadGateway(_) | AgentError::Acp(_) => "BAD_GATEWAY",
         AgentError::Timeout(_) => "TIMEOUT",
         AgentError::RateLimited => "RATE_LIMITED",

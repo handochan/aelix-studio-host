@@ -102,13 +102,24 @@ async fn admit(
     }
 
     let path = request.uri().path();
-    let acp_relay = path
+    let manual_reply = path
         .strip_prefix("/api/conversations/")
-        .and_then(|path| {
-            path.strip_suffix("/acp-extensions")
-                .or_else(|| path.strip_suffix("/byte-grants"))
-        })
-        .is_some_and(|id| !id.is_empty() && !id.contains('/'));
+        .and_then(|tail| tail.split_once("/confirmations/"))
+        .is_some_and(|(id, tail)| {
+            !id.is_empty()
+                && !id.contains('/')
+                && tail
+                    .strip_suffix("/confirm")
+                    .is_some_and(aionui_ai_agent::protocol::acp_relay::is_manual_card_id)
+        });
+    let acp_relay = manual_reply
+        || path
+            .strip_prefix("/api/conversations/")
+            .and_then(|path| {
+                path.strip_suffix("/acp-extensions")
+                    .or_else(|| path.strip_suffix("/byte-grants"))
+            })
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'));
     if acp_relay
         && (request.headers().contains_key(RUNTIME_TOKEN_HEADER)
             || request.headers().contains_key(RUNTIME_USER_ID_HEADER)

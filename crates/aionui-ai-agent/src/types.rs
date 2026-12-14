@@ -7,6 +7,31 @@ use serde::{Deserialize, Serialize};
 
 use crate::session_context::AgentSessionContext;
 
+/// Order a turn's Stop marker with the synchronous handoff to its backend.
+/// Backends own their writes and cancellation once the command is handed off.
+#[derive(Debug, Default)]
+pub struct TurnDispatch {
+    stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handoff: std::sync::Mutex<()>,
+}
+
+impl TurnDispatch {
+    pub fn stop_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.stopped.clone()
+    }
+    pub fn stop(&self) {
+        let _handoff = self.handoff.lock().unwrap();
+        self.stopped.store(true, std::sync::atomic::Ordering::Release);
+    }
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub(crate) fn handoff<T>(&self, submit: impl FnOnce() -> T) -> Option<T> {
+        let _handoff = self.handoff.lock().unwrap();
+        (!self.is_stopped()).then(submit)
+    }
+}
+
 /// Data payload for sending a user message to an Agent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SendMessageData {
@@ -42,6 +67,8 @@ pub struct PromptMediaCaps {
 /// Options for building (creating or resuming) an Agent task.
 #[derive(Debug, Clone)]
 pub struct BuildTaskOptions {
+    pub(crate) opening_approval_slot: Option<std::sync::Arc<crate::task_manager::OpeningApprovalSlot>>,
+    pub opening_turn_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub context: AgentSessionContext,
     pub runtime_capabilities: RuntimeCapabilities,
 }
@@ -51,6 +78,8 @@ impl BuildTaskOptions {
         Self {
             context,
             runtime_capabilities: RuntimeCapabilities::default(),
+            opening_approval_slot: None,
+            opening_turn_stop: None,
         }
     }
 
