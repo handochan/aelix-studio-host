@@ -153,6 +153,9 @@ while True:
         break
     frame = json.loads(line)
     method, params, rpc_id = frame.get("method"), frame.get("params", {}), frame.get("id")
+    if method == "initialize" and counter.with_suffix(".initialize-error").exists():
+        send({"id": rpc_id, "error": {"code": -32603, "message": "private-h1-standard-initialize-failure"}})
+        continue
     if method == "initialize":
         relay = params["clientCapabilities"].get("_meta", {}).get("aelix/sessionRelay")
         counter.with_suffix(".initialize").write_text("relay" if relay else "standard")
@@ -195,6 +198,21 @@ while True:
             send({"id": rpc_id, "error": {"code": -32004,
                 "message": escaped_marker, "data": json.loads(refusal.read_text(encoding="utf-8"))}})
             continue
+        if counter.with_suffix(".peer-requests").exists():
+            # Invalid requests from this peer. The open result waits for the
+            # Host's answers, so an unanswered request stalls the open.
+            waiting = {"peer-request-permission": ("session/request_permission", {"sessionId": raw_marker}),
+                       "peer-request-unknown": ("fs/read_text_file", {"path": raw_marker})}
+            for request_id, (request_method, request_params) in waiting.items():
+                send({"id": request_id, "method": request_method, "params": request_params})
+            while waiting:
+                answer = sys.stdin.readline()
+                if not answer:
+                    break
+                reply = json.loads(answer)
+                if "method" not in reply and waiting.pop(reply.get("id"), None):
+                    with counter.with_suffix(".peer-replies").open("a", encoding="utf-8") as replies:
+                        replies.write(answer)
         meta = params.get("_meta", {}).get("aelix/sessionRelay")
         binding = meta["bindingId"] if meta else None
         update("user_message_chunk", "session replay", "load-replay")

@@ -486,6 +486,7 @@ impl AcpProtocol {
         } else {
             send().block_task().await
         };
+        self.relay.log_settlement(method);
         if !self.private_peer_diagnostics() {
             log_agent_response(method, &json_or_err(&rsp));
         }
@@ -778,6 +779,7 @@ impl AcpProtocol {
             .start_standard(method, || self.connection.send_request(req))
             .block_task()
             .await;
+        self.relay.log_settlement(method);
         if !self.private_peer_diagnostics() {
             log_agent_response(method, &json_or_err(&rsp));
         }

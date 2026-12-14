@@ -79,8 +79,9 @@ The host omits `extensionId` and all peer messages.
 [Managed extension checks](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/runtime/managed_extensions.py#L205-L214)
 
 The host correlates startup refusals with a pending session-open request to an
-initialized Aelix peer and projects the raw reply before SDK tracing. Invalid
-data, unknown kinds, duplicate members and extra fields omit `data` while
+initialized Aelix peer and projects the raw reply before the SDK receives it.
+Invalid data, unknown kinds, duplicate members, extra fields and members named
+with serde_json's private `$serde_json::private::` prefix omit `data` while
 retaining the error code. The same startup projection reaches legacy and
 protected connections. A generic open refusal uses a live `tips` frame.
 Unrelated error codes retain their numeric classification. The existing
@@ -92,19 +93,28 @@ Unrelated error codes retain their numeric classification. The existing
 
 A version-invalid Aelix reply with an unambiguous `-32004` error object and a
 pending session-open request ID completes the request with a host-authored
-`-32004` and omits `data`. This discards the peer bytes before tracing and
-settles the request even when the peer sends no replacement reply.
+`-32004` and omits `data`. The peer bytes never reach the SDK, and the request
+settles even when the peer sends no replacement reply.
 
-For the builtin launch, the Host checks frames before the initialize handshake.
-A generic connection holds a bounded prelude until a correlated initialize
-result identifies the peer. It discards that prelude for Aelix and releases
-it to the existing decoder for other peers. An anonymous initialization
-failure exposes a host-authored error with the original numeric code. The boundary admits a standard reply only for a live
-outgoing request, reconstructs its typed result or public error, and retires
-the ID once. Ambiguous headers, invalid calls, unknown IDs and late replies
-are discarded before transcript handling, dialect logging or SDK tracing.
-Legacy batch members are admitted in order. The protected resource relay
-keeps its own reply-size limit and opaque JSON result contract.
+The Host admits each stdout line of an Aelix peer at one boundary, before the
+SDK, transcript handling or dialect logging receives any of it. This holds
+whether or not SDK frame tracing is enabled on the connection. The builtin
+launch is an Aelix peer from spawn. A generic connection holds a bounded
+prelude until its correlated initialize result. A valid `aelix-acp` result
+discards the prelude and makes the connection an Aelix peer. A result for
+another agent releases the prelude and the reply unchanged to the existing
+decoder, so other agents keep their established handling. An initialize error
+names no peer. On either connection it exposes a host-authored error with the
+original numeric code, and startup still reports a failed handshake.
+
+For an Aelix peer, the boundary admits a standard reply only for a live
+outgoing request. It reconstructs the typed result or public error and
+retires the ID once. Ambiguous headers, invalid calls, unknown IDs and late
+replies are discarded. A rejected peer request with a readable ID receives one
+host-built method-not-found reply without peer data. A rejected session update
+marks a staged transcript replay incomplete. Legacy batch members are admitted
+in order. The protected resource relay keeps its own reply-size limit and
+opaque JSON result contract.
 
 The transport's 32 MiB line limit applies to both Aelix transports.
 Unanswered standard session opens expire after 120 seconds. Configuration

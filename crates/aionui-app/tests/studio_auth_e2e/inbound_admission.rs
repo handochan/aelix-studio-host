@@ -59,16 +59,16 @@ async fn exercise(agent: &str, sequence: impl FnOnce(Value) -> String, oversized
         log.lines()
             .filter(|line| line.contains("ACP request settled")
                 && line.contains("session/load")
-                && line.contains("pending_standard=0"))
+                && line.contains("pending_standard=0")
+                && line.contains("pending_extensions=0"))
             .count(),
         2,
         "one complete retirement per HTTP and message-send load"
     );
-    let mut sdk = log.lines().filter(|line| line.contains("Received JSON-RPC message"));
+    // No peer text reached the trace above, whether or not a legacy
+    // connection traces SDK frames. The protected one never does.
     if agent == "builtin-aelix" {
-        assert!(sdk.next().is_none());
-    } else {
-        assert!(sdk.any(|line| line.contains("ACP request failed")));
+        assert!(!log.contains("Received JSON-RPC message"));
     }
 }
 
@@ -97,6 +97,212 @@ async fn malformed_input_is_private_before_dialect_transcript_and_sdk_dispatch()
         )
         .await;
     }
+}
+
+/// Every parse outcome of the inbound boundary, in one reply sequence for a
+/// live child, before and after the one valid reply.
+fn every_outcome(agent: &str, good: Value) -> String {
+    let error = json!({"code":-32004,"message":MARKER});
+    let duplicate = json!({"jsonrpc":"2.0","id":ID,"error":error});
+    let mut lines = vec![
+        // Malformed JSON.
+        format!("{{{MARKER}"),
+        // Wrong JSON-RPC versions: an unrelated code and a dialect-shaped hybrid.
+        json!({"jsonrpc":"1.0","id":ID,"error":{"code":-32603,"message":MARKER}}).to_string(),
+        json!({"jsonrpc":2,"id":ID,"method":"session/update","error":{"code":-33002,"message":MARKER},
+            "params":{"sessionId":MARKER,"update":{"sessionUpdate":"session_end"}}})
+        .to_string(),
+        // Duplicate member names in the envelope and in the error.
+        format!(r#"{{"jsonrpc":"2.0","id":"{ID}","id":"{ID}","error":{error}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","id":"{ID}","error":{{"code":-32004,"message":"x","message":"{MARKER}"}}}}"#),
+        // Wrong types in an error, a result and a notification.
+        json!({"jsonrpc":"2.0","id":ID,"error":{"code":-32004,"message":[MARKER]}}).to_string(),
+        json!({"jsonrpc":"2.0","id":ID,"result":{"modes":MARKER}}).to_string(),
+        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":false,"update":MARKER}}).to_string(),
+        // Both method and error; both result and error with undecodable data.
+        json!({"jsonrpc":"2.0","id":ID,"method":null,"error":error}).to_string(),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":"{ID}","result":null,"error":{{"code":-33002,"message":"{MARKER}","data":{{"count":1e400}}}}}}"#
+        ),
+        // Unknown ID.
+        json!({"jsonrpc":"2.0","id":"unknown-id","error":error}).to_string(),
+    ];
+    // The valid reply, then duplicates for its settled ID: a legacy batch
+    // sibling and a separate frame.
+    lines.push(if agent == "custom-aelix" {
+        json!([good, duplicate]).to_string()
+    } else {
+        good.to_string()
+    });
+    lines.push(duplicate.to_string());
+    lines.join("\n")
+}
+
+/// Also oversized: the child first writes a line above the 32 MiB limit.
+#[tokio::test]
+async fn every_parse_outcome_stays_private_and_the_open_settles_once() {
+    for agent in ["custom-aelix", "builtin-aelix"] {
+        exercise(
+            agent,
+            |good| every_outcome(agent, good),
+            true,
+            json!({"kind":"profile_unavailable","profile":"quiet"}),
+        )
+        .await;
+    }
+}
+
+/// The child answers its open only after the Host answers both requests, so
+/// a dropped request would stall the open instead of passing.
+#[tokio::test]
+async fn rejected_peer_requests_get_one_host_reply_without_peer_text() {
+    for agent in ["custom-aelix", "builtin-aelix"] {
+        let trace = byte_grants::ByteTrace::default();
+        let capture = trace.clone();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(move || capture.clone())
+                .finish(),
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        for suffix in ["host-bytes-enabled", "peer-requests"] {
+            std::fs::write(dir.join(format!("relay-calls.{suffix}")), "").unwrap();
+        }
+        let host = start_relay_host(dir, fixture(dir).await).await;
+        let id = create(&host, dir, agent).await;
+        let ensure = host
+            .client
+            .post(format!("{}/api/conversations/{id}/runtime/ensure", host.url))
+            .header(PRIVATE_HEADER, FIXTURE_TOKEN)
+            .send();
+        let response = tokio::time::timeout(Duration::from_secs(10), ensure)
+            .await
+            .expect("the open must not wait on an unanswered peer request")
+            .unwrap();
+        read(response, StatusCode::OK).await;
+        host.tasks.kill_and_wait(&id, None).await;
+
+        let replies = std::fs::read_to_string(dir.join("relay-calls.peer-replies")).unwrap();
+        let replies: Vec<Value> = replies
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let mut ids: Vec<_> = replies.iter().map(|reply| reply["id"].as_str().unwrap()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["peer-request-permission", "peer-request-unknown"], "{agent}");
+        for reply in &replies {
+            assert_eq!(reply["error"]["code"], -32601, "{agent} {reply}");
+            assert!(reply.get("result").is_none());
+            assert!(!reply.to_string().contains("private-h1-standard"), "{agent} {reply}");
+        }
+        let log = String::from_utf8(trace.0.lock().unwrap().clone()).unwrap();
+        assert!(!log.contains("private-h1-standard"), "{agent}: peer text reached a log");
+    }
+}
+
+/// An initialize error names no peer, so neither a generic launch (here of
+/// another agent) nor the builtin launch lets its text reach a diagnostic.
+/// Startup reports the same failed handshake either way.
+#[tokio::test]
+async fn initialize_failures_settle_at_once_without_peer_text() {
+    let trace = byte_grants::ByteTrace::default();
+    let capture = trace.clone();
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || capture.clone())
+            .finish(),
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    std::fs::write(dir.join("relay-calls.host-bytes-enabled"), "").unwrap();
+    let db = fixture(dir).await;
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp_relay.py");
+    sqlx::query(
+        "INSERT INTO agent_metadata
+         (id, agent_id, user_id, name, backend, agent_type, agent_source, command, args, created_at, updated_at)
+         VALUES ('custom-other', 'custom-other', 'system_default_user', 'custom-other', 'aelix', 'acp', 'custom',
+                 'python3', ?, 1, 1)",
+    )
+    .bind(json!([script, dir.join("relay-calls"), "fixture-other"]).to_string())
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let host = start_relay_host(dir, db).await;
+    std::fs::write(dir.join("relay-calls.initialize-error"), "").unwrap();
+    for agent in ["custom-other", "custom-aelix", "builtin-aelix"] {
+        let id = create(&host, dir, agent).await;
+        let root = format!("{}/api/conversations/{id}", host.url);
+        let mut upgrade = host.upgrade();
+        upgrade
+            .headers_mut()
+            .insert(PRIVATE_HEADER, FIXTURE_TOKEN.parse().unwrap());
+        let (mut websocket, _) = tokio_tungstenite::connect_async(upgrade).await.unwrap();
+        let accepted = read(
+            host.client
+                .post(format!("{root}/messages"))
+                .header(PRIVATE_HEADER, FIXTURE_TOKEN)
+                .json(&json!({"content": "Fixture prompt"}))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::ACCEPTED,
+        )
+        .await;
+        let turn_id = accepted["data"]["turn_id"].as_str().unwrap().to_owned();
+        // Well inside the initialize budget: the error itself settles it.
+        let live = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut errors = Vec::new();
+            loop {
+                let frame = websocket.next().await.unwrap().unwrap();
+                let Ok(text) = frame.to_text() else { continue };
+                let event: Value = serde_json::from_str(text).unwrap();
+                if event["data"]["conversation_id"] != id || event["data"]["turn_id"] != turn_id {
+                    continue;
+                }
+                match event["name"].as_str() {
+                    Some("message.stream") if matches!(event["data"]["type"].as_str(), Some("error" | "tips")) => {
+                        errors.push(event["data"]["data"].clone());
+                    }
+                    Some("turn.completed") => break errors,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("an initialize error settles the handshake");
+        assert!(
+            matches!(&live[..], [error] if error["error"]["code"] == "USER_AGENT_STARTUP_FAILED"),
+            "{agent} {live:?}"
+        );
+        let history = read(
+            host.client
+                .get(format!("{root}/messages"))
+                .header(PRIVATE_HEADER, FIXTURE_TOKEN)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        for surface in [json!(live), history] {
+            assert!(
+                !surface.to_string().contains("private-h1-standard"),
+                "{agent} {surface}"
+            );
+        }
+        host.tasks.kill_and_wait(&id, None).await;
+    }
+    let log = String::from_utf8(trace.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        !log.contains("private-h1-standard"),
+        "initialize text reached a diagnostic"
+    );
+    assert!(log.contains("Failed to establish ACP protocol connection"));
 }
 
 #[tokio::test]

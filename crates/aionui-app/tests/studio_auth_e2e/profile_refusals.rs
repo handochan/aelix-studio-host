@@ -67,6 +67,11 @@ async fn protected_session_load_refusals_reach_studio() {
         r#"{"kind":"profile_unavailable","profile":"sk-proj-abcdefgh"}"#.into(),
         Value::Null,
     ));
+    // A kind behind serde_json's private value token is not validated.
+    cases.push((
+        r#"{"kind":{"$serde_json::private::RawValue":"\"profile_unavailable\""},"profile":"quiet"}"#.into(),
+        Value::Null,
+    ));
     for (wire, public) in cases {
         let id = create(&host, dir, "builtin-aelix").await;
         let root = format!("{}/api/conversations/{id}", host.url);
@@ -223,12 +228,12 @@ async fn invalid_version_load_refusal_settles_without_peer_text_in_sdk_tracing()
         assert_eq!(response["details"], refusal_body(Value::Null));
 
         let log = String::from_utf8(trace.0.lock().unwrap().clone()).unwrap();
-        let mut sdk_lines = log.lines().filter(|line| line.contains("Received JSON-RPC message"));
+        // The invariant is that no peer text reaches the trace, whether or not
+        // a legacy connection traces SDK frames. The HTTP details above show
+        // that the SDK received the Host-built refusal.
         if initialize == "relay" {
             // The protected connection disables the SDK's frame diagnostics.
-            assert!(sdk_lines.next().is_none());
-        } else {
-            assert!(sdk_lines.any(|line| line.contains("ACP request failed") && line.contains("-32004")));
+            assert!(!log.contains("Received JSON-RPC message"));
         }
         assert!(!log.contains("/private/bad-version-"));
     }

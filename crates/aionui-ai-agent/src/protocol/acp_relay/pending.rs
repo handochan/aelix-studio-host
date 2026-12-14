@@ -138,7 +138,7 @@ impl RelayConnection {
 
     // Called by the API-side awaiter, outside the SDK's private tracing
     // dispatch. Only Host method names and counts cross this boundary.
-    pub(in crate::protocol) fn log_settlement(&self, method: &'static str) {
+    pub(in crate::protocol) fn log_settlement(&self, method: &str) {
         if self.aelix_admission() && tracing::enabled!(tracing::Level::DEBUG) {
             let standard = self.standard_pending.lock().unwrap().len();
             let extensions = self.wire.lock().unwrap().len();

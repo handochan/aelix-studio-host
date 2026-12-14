@@ -696,6 +696,8 @@ async fn provider_causes_reach_studio_live_and_history_without_redispatch() {
             r#"{"kind":"turn_failed_after_dispatch","retryable":false,"cause":{"kind":"private-h1-standard-cause","kind":"provider_auth","retryable":false}}"#,
             r#"{"kind":false,"private":"private-h1-standard-data"}"#,
             r#"{"kind":"unrelated","kind":"turn_failed_after_dispatch","retryable":false,"cause":{"kind":"provider_auth","retryable":1e400}}"#,
+            // A token-wrapped kind is neither an unrelated nor a validated kind.
+            r#"{"kind":{"$serde_json::private::RawValue":"\"unrelated\""},"private":"private-h1-standard-data"}"#,
         ].map(|wire| (wire.into(), None, false)));
         cases.push((
             provider_failure_data(Some("provider_auth")).to_string(),

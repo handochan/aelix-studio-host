@@ -1,16 +1,19 @@
 //! The only admission path for Aelix stdout. A rejected member produces no
-//! SDK input and does not acknowledge, cancel, or remove a pending request.
+//! peer-derived SDK input and does not acknowledge, cancel, or remove a
+//! pending request. A rejected peer request is answered by a Host stub.
 mod codec;
 mod json;
 
 use super::{
     EXT_FRAME_LIMIT, IncomingFrame, RelayConnection, RelayError, STDIO_LINE_LIMIT, sdk_ack, valid_json_bounds,
 };
-use crate::protocol::{acp_error_wire, acp_transcript::TranscriptCapture};
+use crate::protocol::{acp_error_wire, acp_transcript::TranscriptCapture, byte_grants};
 use agent_client_protocol::schema::v1::*;
 pub(crate) use codec::PeerLines;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+
+const TRANSCRIPT_SETTLED: &str = "_aelix/transcript/settled";
 
 fn typed<T: DeserializeOwned + Serialize>(value: Value) -> Option<Value> {
     if !value.is_object() {
@@ -100,14 +103,37 @@ fn call_params(method: &str, request: bool, value: Value) -> Option<Value> {
 }
 
 enum Handshake<'a> {
+    /// A correlated initialize result; `true` only for a valid aelix-acp result.
     Identity(bool),
+    /// A correlated initialize error. It names no peer, so its text is
+    /// handled as an Aelix peer's would be.
     Error(&'a str),
 }
 
+/// Outcome of admitting one call-shaped member.
+enum Call {
+    Admitted(IncomingFrame),
+    /// Validated input that intentionally does not reach the SDK.
+    Consumed,
+    /// Rejected input. `reply` is the ID of a call-shaped request that still
+    /// needs one response from this client.
+    Rejected {
+        reply: Option<RequestId>,
+    },
+}
+
+/// The SDK answers this Host-built request with a method-not-found error, so
+/// the peer's request settles without any peer-provided method or params.
+fn unsupported_request(id: RequestId) -> Option<IncomingFrame> {
+    let frame = json!({"jsonrpc":"2.0","id":id,"method":"_aelix/session/unsupported","params":{}});
+    (frame["id"].to_string().len() <= byte_grants::MAX_ID_BYTES).then(|| IncomingFrame::Sdk(frame.to_string()))
+}
+
 impl RelayConnection {
-    /// Select compatibility only after an accepted initialize result. Until
+    /// Select compatibility only after a correlated initialize result. Until
     /// then the generic launcher has no identity: hold its unsolicited lines
-    /// out of every consumer. Replay them for other peers after identification.
+    /// out of every consumer. A valid aelix-acp result discards them; a result
+    /// for another agent replays them for the existing decoder.
     pub(in crate::protocol) fn admit_incoming(
         &self,
         line: String,
@@ -189,17 +215,15 @@ impl RelayConnection {
             return None;
         }
         match (fields.get("result"), fields.get("error")) {
+            // An error names no peer, so it keeps only its code. Startup
+            // reports any connect failure as a failed handshake; the text only
+            // ever reached diagnostics (manager/acp/agent.rs).
             (None, Some(_)) => Some(Handshake::Error(line)),
             (Some(result), None) => {
                 let result = json::value(result)?;
-                if !result.is_object() {
-                    return None;
-                }
-                let init = InitializeResponse::deserialize(&result).ok()?;
-                if result.get("agentInfo").is_some_and(|info| !info.is_null()) && init.agent_info.is_none() {
-                    return None;
-                }
-                let aelix = init.agent_info.is_some_and(|info| info.name == "aelix-acp");
+                let aelix = result.pointer("/agentInfo/name").and_then(Value::as_str) == Some("aelix-acp");
+                // An aelix-acp claim must be a valid result to identify the
+                // peer; any other result is decoded by the SDK as before.
                 if (aelix || self.candidate) && (fields.len() != 3 || success("initialize", result).is_none()) {
                     return None;
                 }
@@ -216,6 +240,9 @@ impl RelayConnection {
         }
         if line.trim_start().starts_with('[') {
             if self.candidate {
+                // ACP stdio carries one message per line. A batch could hide
+                // replay frames, so a staged transcript cannot complete.
+                transcript.unreadable_input();
                 return None;
             }
             let Some(entries) = json::batch(line) else {
@@ -241,76 +268,33 @@ impl RelayConnection {
         let version = fields
             .get("jsonrpc")
             .and_then(|v| serde_json::from_str::<String>(v).ok());
-        let id = match fields.get("id") {
-            Some(raw) => Some(
-                serde_json::from_str::<RequestId>(raw)
-                    .ok()
-                    .filter(|id| *id != RequestId::Null)?,
-            ),
-            None => None,
-        };
+        // None: absent. Some(None): present but not a usable request ID.
+        let id = fields.get("id").map(|raw| {
+            serde_json::from_str::<RequestId>(raw)
+                .ok()
+                .filter(|id| *id != RequestId::Null)
+        });
 
         if let Some(method) = fields.get("method") {
-            if version.as_deref() != Some("2.0") || fields.contains_key("error") || fields.contains_key("result") {
-                return None;
-            }
-            if fields.len() != 3 + usize::from(id.is_some()) {
-                return None;
-            }
-            let method: String = serde_json::from_str(method).ok()?;
-            let params = fields.get("params")?;
-            if self.candidate && method.starts_with("_aelix/host/") {
-                return Self::reverse_request(raw, &method, id?).map(IncomingFrame::Reverse);
-            }
-            if self.candidate && method.starts_with(super::METHOD_PREFIX) {
-                return Some(IncomingFrame::Sdk(
-                    json!({"jsonrpc":"2.0","id":id?,
-                    "method":"_aelix/session/unsupported","params":{}})
-                    .to_string(),
-                ));
-            }
-            let params = json::value(params)?;
-            if method == "_aelix/transcript/settled" && id.is_none() {
-                // TranscriptCapture validates receipt fields and binding; this
-                // private notification has no SDK route.
-                if params.is_object() && params["sessionId"].is_string() {
-                    transcript.observe(&json!({"jsonrpc":"2.0","method":method,"params":params}).to_string());
+            let method = serde_json::from_str::<String>(method).ok();
+            return match self.admit_call(raw, &fields, version.as_deref(), method.as_deref(), id, transcript) {
+                Call::Admitted(frame) => Some(frame),
+                Call::Consumed => None,
+                Call::Rejected { reply } => {
+                    // A rejected update or receipt may be part of a staged
+                    // replay or hidden input, which therefore cannot complete.
+                    if matches!(method.as_deref(), None | Some("session/update" | TRANSCRIPT_SETTLED)) {
+                        transcript.unreadable_input();
+                    }
+                    reply.and_then(unsupported_request)
                 }
-                return None;
-            }
-            let Some(params) = call_params(&method, id.is_some(), params) else {
-                if method == "session/update" {
-                    transcript.unreadable_input();
-                }
-                return None;
             };
-            let mut call = json!({"jsonrpc":"2.0", "method":method, "params":params});
-            if let Some(id) = id {
-                call["id"] = json!(id);
-            }
-            let line = call.to_string();
-            if transcript.observe(&line) {
-                return None;
-            }
-            if self.candidate
-                && call.pointer("/params/update/sessionUpdate").and_then(Value::as_str) == Some("user_message_chunk")
-                && !self
-                    .session
-                    .lock()
-                    .unwrap()
-                    .prompt
-                    .as_ref()
-                    .is_some_and(|p| p.receiving_on_wire)
-            {
-                return None;
-            }
-            return Some(IncomingFrame::Sdk(line));
         }
 
         if fields.contains_key("params") {
             return None;
         }
-        let id = id?;
+        let id = id??;
         match (fields.get("error"), fields.get("result")) {
             (Some(error), None) => {
                 if !error.trim_start().starts_with('{') {
@@ -354,6 +338,87 @@ impl RelayConnection {
             }
             _ => None,
         }
+    }
+
+    /// Rebuild a notification or peer request from its validated params.
+    fn admit_call(
+        &self,
+        raw: &str,
+        fields: &std::collections::BTreeMap<String, &str>,
+        version: Option<&str>,
+        method: Option<&str>,
+        id: Option<Option<RequestId>>,
+        transcript: &TranscriptCapture,
+    ) -> Call {
+        // Only an unambiguous request envelope can be answered. A hybrid or
+        // wrong-version frame may share an ID with a pending Host request.
+        let (Some(method), Some("2.0"), false, false) = (
+            method,
+            version,
+            fields.contains_key("error"),
+            fields.contains_key("result"),
+        ) else {
+            return Call::Rejected { reply: None };
+        };
+        let id = match id {
+            None => None,
+            Some(Some(id)) => Some(id),
+            Some(None) => return Call::Rejected { reply: None },
+        };
+        let rejected = || Call::Rejected { reply: id.clone() };
+        if fields.len() != 3 + usize::from(id.is_some()) {
+            return rejected();
+        }
+        let Some(params) = fields.get("params") else {
+            return rejected();
+        };
+        if self.candidate && method.starts_with("_aelix/host/") {
+            return match id.and_then(|id| Self::reverse_request(raw, method, id)) {
+                Some(request) => Call::Admitted(IncomingFrame::Reverse(request)),
+                None => Call::Rejected { reply: None },
+            };
+        }
+        if self.candidate && method.starts_with(super::METHOD_PREFIX) {
+            // The relay negotiates Host requests only. Refuse peer requests
+            // in its namespace and ignore notifications.
+            return id.map_or(Call::Consumed, |id| Call::Rejected { reply: Some(id) });
+        }
+        let Some(params) = json::value(params) else {
+            return rejected();
+        };
+        if method == TRANSCRIPT_SETTLED && id.is_none() {
+            // TranscriptCapture validates receipt fields and binding; this
+            // private notification has no SDK route.
+            if params.is_object() && params["sessionId"].is_string() {
+                transcript.observe(&json!({"jsonrpc":"2.0","method":method,"params":params}).to_string());
+                return Call::Consumed;
+            }
+            return rejected();
+        }
+        let Some(params) = call_params(method, id.is_some(), params) else {
+            return rejected();
+        };
+        let mut call = json!({"jsonrpc":"2.0", "method":method, "params":params});
+        if let Some(id) = id {
+            call["id"] = json!(id);
+        }
+        let line = call.to_string();
+        if transcript.observe(&line) {
+            return Call::Consumed;
+        }
+        if self.candidate
+            && call.pointer("/params/update/sessionUpdate").and_then(Value::as_str) == Some("user_message_chunk")
+            && !self
+                .session
+                .lock()
+                .unwrap()
+                .prompt
+                .as_ref()
+                .is_some_and(|p| p.receiving_on_wire)
+        {
+            return Call::Consumed;
+        }
+        Call::Admitted(IncomingFrame::Sdk(line))
     }
 
     fn standard_error(
@@ -409,34 +474,4 @@ impl RelayConnection {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn bootstrap_keeps_unattributed_bytes_out_of_the_aelix_sdk_and_preserves_other_peers() {
-        for name in ["aelix-acp", "fixture-other"] {
-            let relay = RelayConnection::new(false, false);
-            let capture = TranscriptCapture::default();
-            let id = RequestId::Number(1);
-            relay.register_test_request(id.clone(), "initialize");
-            assert!(relay.prepare_standard_write(&id, "initialize", None, true));
-            let prelude = "fixture text before initialize";
-            assert!(relay.admit_incoming(prelude.into(), &capture).is_empty());
-            let init = json!({"jsonrpc":"2.0","id":1,"result":{
-                "protocolVersion":1,"agentInfo":{"name":name,"version":"1"},"agentCapabilities":{}
-            }})
-            .to_string();
-            let output = relay.admit_incoming(init.clone(), &capture);
-            if name == "aelix-acp" {
-                assert!(matches!(&output[..], [IncomingFrame::Sdk(s)] if !s.contains(prelude)));
-                assert!(relay.standard_pending.lock().unwrap().is_empty());
-            } else {
-                assert!(matches!(&output[..], [IncomingFrame::Sdk(a),IncomingFrame::Sdk(b)] if a==prelude && b==&init));
-                let other =
-                    r#"{"jsonrpc":"2.0","id":"foreign","error":{"code":-32603,"message":"fixture remote message"}}"#;
-                assert!(
-                    matches!(&relay.admit_incoming(other.into(), &capture)[..], [IncomingFrame::Sdk(s)] if s==other)
-                );
-            }
-        }
-    }
-}
+mod tests;
