@@ -71,11 +71,8 @@ async fn exercise(agent: &str, sequence: impl FnOnce(Value) -> String, oversized
         2,
         "one complete retirement per HTTP and message-send load"
     );
-    // No peer text reached the trace above, whether or not a legacy
-    // connection traces SDK frames. The protected one never does.
-    if agent == "builtin-aelix" {
-        assert!(!log.contains("Received JSON-RPC message"));
-    }
+    // No Host connection traces SDK frames, legacy or protected.
+    assert!(!log.contains("Received JSON-RPC message"), "{agent}");
 }
 
 #[tokio::test]
