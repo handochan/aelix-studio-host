@@ -148,56 +148,54 @@ async fn cancel_during_antigravity_queue_promotion_reaches_the_promoted_child() 
     drop(publish);
 }
 
+/// Stop a turn whose child is killed but cannot confirm its exit before the
+/// backend's existing deadline. Returns the outcome and whether the turn's
+/// pending permission was denied.
 #[cfg(unix)]
-#[tokio::test(start_paused = true)]
-async fn failed_antigravity_kill_withdraws_pending_permissions() {
-    // Park only the exit monitor's executor. The real child is killed but its
-    // exit receipt cannot arrive before the backend's existing deadline.
-    let (proc_tx, proc_rx) = tokio::sync::oneshot::channel();
-    let (resume, held) = std::sync::mpsc::channel::<()>();
-    let monitor = std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let proc = Arc::new(
-            rt.block_on(aionui_process::ManagedProcess::spawn(
-                CommandSpec {
-                    command: "/bin/sleep".into(),
-                    args: vec!["60".into()],
-                    cwd: None,
-                    env: vec![],
-                },
-                &[],
-            ))
-            .unwrap(),
-        );
-        assert!(proc_tx.send(proc.clone()).is_ok());
-        let _ = held.recv_timeout(std::time::Duration::from_secs(15));
-        rt.block_on(proc.wait_for_exit())
-    });
-    let proc = proc_rx.await.unwrap();
+async fn stop_with_unconfirmed_exit(claimed: bool) -> (Result<CommandReceipt, BackendError>, bool) {
+    let child = crate::testing::WithheldExit::spawn().await;
+    let proc = child.process();
     let b = backend_for_permissions().await;
     *b.current.lock().await = Some(proc.clone());
     let mut callback = std::pin::pin!(b.request_external_permission("fixture".into(), json!({})));
     assert!(futures_util::poll!(&mut callback).is_pending());
     assert_eq!(b.pending_permission_requests().len(), 1);
-    let err = b
-        .dispatch(Command::Cancel {
+    let outcome = if claimed {
+        b.cancel_claimed_turn().await
+    } else {
+        b.dispatch(Command::Cancel {
             target: CancelTarget::Turn,
         })
         .await
-        .unwrap_err();
-    resume.send(()).unwrap();
-    assert!(monitor.join().unwrap().is_some());
+    };
+    assert!(child.release(), "the withheld child exited");
+    // The reader still owns this child's final anchor and slot release.
+    assert!(b.current.lock().await.as_ref().is_some_and(|p| Arc::ptr_eq(p, &proc)));
+    let withdrawn = b.pending_permission_requests().is_empty();
+    if withdrawn {
+        assert_eq!(callback.await, PermissionDecision::Denied);
+    }
+    (outcome, withdrawn)
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn failed_antigravity_kill_withdraws_pending_permissions() {
+    let (outcome, withdrawn) = stop_with_unconfirmed_exit(true).await;
+    assert!(withdrawn, "failed kill left a permission answerable");
+    let err = outcome.unwrap_err();
     assert!(
         matches!(err, BackendError::Transport(ref message) if message.contains("did not exit after SIGKILL")),
         "{err:?}"
     );
-    assert!(b.current.lock().await.as_ref().is_some_and(|p| Arc::ptr_eq(p, &proc)));
-    assert!(
-        b.pending_permission_requests().is_empty(),
-        "failed kill left a permission answerable"
-    );
-    assert_eq!(callback.await, PermissionDecision::Denied);
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn ordinary_antigravity_cancel_keeps_its_receipt_after_a_failed_kill() {
+    // Restart's pre-teardown Cancel must reach the teardown that follows it.
+    let (outcome, withdrawn) = stop_with_unconfirmed_exit(false).await;
+    let receipt = outcome.expect("ordinary Cancel kept the established receipt");
+    assert!(receipt.accepted);
+    assert!(withdrawn, "failed kill left a permission answerable");
 }

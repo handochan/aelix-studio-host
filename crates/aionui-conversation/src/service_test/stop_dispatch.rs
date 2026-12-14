@@ -283,6 +283,69 @@ async fn restart_recycles_codex_after_an_unconfirmed_user_stop() {
     assert!(restarted.recovered && restarted.runtime.can_send_message);
 }
 
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn restart_recycles_antigravity_after_an_unconfirmed_child_exit() {
+    use aionui_session::testing::{OneChildSpawner, WithheldExit};
+    use aionui_session::{AntigravityConnection, BackendConnection, ContentBlock, SessionConfig, SessionSpec};
+
+    // The turn's child is killed, but its exit cannot be observed until release.
+    let child = WithheldExit::spawn().await;
+    let backend = AntigravityConnection::new(Arc::new(OneChildSpawner::new("withheld-turn", child.process())))
+        .open_session(
+            SessionSpec::Fresh {
+                session_id: "session".into(),
+            },
+            SessionConfig::default(),
+        )
+        .await
+        .unwrap();
+    let initial = Mutex::new(Some(backend.clone()));
+    let manager: Arc<dyn IWorkerTaskManager> =
+        Arc::new(aionui_ai_agent::WorkerTaskManagerImpl::new(Arc::new(move |opts| {
+            let id = opts.conversation_id().to_owned();
+            let agent = match initial.lock().unwrap().take() {
+                Some(backend) => AgentInstance::Session(SessionAgentTask::new(
+                    AgentType::Antigravity,
+                    id,
+                    "user_1".into(),
+                    "/tmp".into(),
+                    backend,
+                    None,
+                )),
+                None => AgentInstance::Mock(Arc::new(MockAgent::new(&id))),
+            };
+            Box::pin(std::future::ready(Ok(agent)))
+        })));
+    let svc = stop_service(Arc::new(aionui_realtime::BroadcastEventBus::new(16)), manager.clone());
+    let conv = svc.create("user_1", make_create_req()).await.unwrap();
+    svc.warmup("user_1", &conv.id, &manager).await.unwrap();
+    let old = manager.get_task(&conv.id).unwrap();
+    let _claim = svc.runtime_state().try_claim_turn(&conv.id, "turn").unwrap();
+    backend
+        .dispatch(Command::Send {
+            content: vec![ContentBlock::Text("withheld-turn".into())],
+            metadata: Default::default(),
+        })
+        .await
+        .unwrap();
+    let err = svc.cancel("user_1", &conv.id, "turn", &manager).await.unwrap_err();
+    assert!(err.to_string().contains("did not exit after SIGKILL"), "{err}");
+    assert_ne!(old.status(), Some(ConversationStatus::Finished));
+    let restarted = svc
+        .restart_runtime("user_1", &conv.id, &manager)
+        .await
+        .expect("explicit Restart reached teardown and rebuild");
+    assert_eq!(
+        old.status(),
+        Some(ConversationStatus::Finished),
+        "old task never reached teardown"
+    );
+    assert!(matches!(manager.get_task(&conv.id), Some(AgentInstance::Mock(_))));
+    assert!(restarted.recovered && restarted.runtime.can_send_message);
+    assert!(child.release(), "the withheld child exited");
+}
+
 #[tokio::test(start_paused = true)]
 async fn passive_subscriber_receives_send_availability_when_last_stop_settles() {
     let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(16));

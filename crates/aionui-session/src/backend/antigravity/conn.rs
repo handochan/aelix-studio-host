@@ -663,6 +663,14 @@ impl AntigravitySessionBackend {
         killed.map_err(|err| BackendError::Transport(format!("stop Antigravity child: {err}")))
     }
 
+    fn stopped(&self) -> CommandReceipt {
+        CommandReceipt {
+            accepted: true,
+            admission: Admission::Started,
+            turn_gen: self.turn_gen.load(Ordering::SeqCst),
+        }
+    }
+
     async fn start_turn(
         &self,
         current: &mut Option<Arc<aionui_process::ManagedProcess>>,
@@ -942,12 +950,13 @@ impl SessionBackend for AntigravitySessionBackend {
                 if matches!(target, CancelTarget::Tool { .. }) {
                     return Err(BackendError::CommandNotSupported { command: "cancel_tool" });
                 }
-                self.stop_current().await?;
-                Ok(CommandReceipt {
-                    accepted: true,
-                    admission: Admission::Started,
-                    turn_gen: self.turn_gen.load(Ordering::SeqCst),
-                })
+                // Restart's pre-teardown Cancel and the session facade keep the
+                // established receipt: teardown follows, and permissions are
+                // already withdrawn. A claimed host Stop reports the failure.
+                if let Err(error) = self.stop_current().await {
+                    tracing::warn!(session_id = %self.session_id, %error, "Antigravity Cancel could not confirm child exit");
+                }
+                Ok(self.stopped())
             }
             Command::Acknowledge { .. } => Ok(CommandReceipt {
                 accepted: true,
@@ -1081,6 +1090,12 @@ impl SessionBackend for AntigravitySessionBackend {
         if let Err(error) = self.stop_current().await {
             tracing::error!(session_id = %self.session_id, %error, "Antigravity child termination failed");
         }
+    }
+
+    /// A user's Stop must not acknowledge a child whose exit is unconfirmed.
+    async fn cancel_claimed_turn(&self) -> Result<CommandReceipt, BackendError> {
+        self.stop_current().await?;
+        Ok(self.stopped())
     }
 
     async fn request_external_permission(&self, tool_name: String, input: serde_json::Value) -> PermissionDecision {
