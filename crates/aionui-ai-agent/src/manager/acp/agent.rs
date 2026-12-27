@@ -7,7 +7,7 @@ use crate::error::AgentError;
 use crate::factory::acp_assembler::AcpSessionParams;
 use crate::manager::acp::{AcpSession, AcpSessionEvent, PermissionRouter, SessionNewPreludeHook};
 use crate::manager::process_registry::{register_session_process, unregister_agent_process};
-use crate::protocol::acp::{AcpProtocol, PermissionRequest};
+use crate::protocol::acp::{AcpProtocol, PROMPT_HOLD, PermissionRequest, SESSION_BUSY};
 use crate::protocol::error::{AcpError, CloseReason};
 use crate::protocol::events::AgentStreamEvent;
 use crate::protocol::npx_cache_repair::CorruptNpxCacheRepair;
@@ -996,7 +996,7 @@ impl AcpAgentManager {
                 self.set_config_option_confirmed_inner(&reported.option_id, expected)
                     .boxed()
             };
-            let _ = self.select_for_turn(gate, select).await?;
+            let selected = self.select_for_turn(gate, select).await?;
             reported = self.reported_model().await;
             if reported.current == expected {
                 info!(
@@ -1005,6 +1005,11 @@ impl AcpAgentManager {
                     "Selected the expected model before the prompt"
                 );
                 return Ok(());
+            }
+            // Something else than a notice turn holds the session. The model is
+            // on offer, so the user has nothing to select.
+            if let Err(busy @ AgentError::Acp(AcpError::ApplicationError { code: SESSION_BUSY, .. })) = selected {
+                return Err(busy);
             }
         }
         warn!(
@@ -1027,7 +1032,7 @@ impl AcpAgentManager {
         select: impl Fn() -> BoxFuture<'a, Result<T, AgentError>>,
     ) -> Result<Result<T, AgentError>, AgentError> {
         let sid = SessionId::new(self.session_id().await.unwrap_or_default());
-        let deadline = tokio::time::Instant::now() + crate::protocol::acp::PROMPT_HOLD;
+        let deadline = tokio::time::Instant::now() + PROMPT_HOLD;
         loop {
             let Some(wakes) = self.protocol.notice_turns_over(&sid, deadline, gate).await? else {
                 return Err(AgentError::conflict("The turn was stopped before its selection"));

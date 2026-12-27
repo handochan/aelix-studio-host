@@ -80,7 +80,7 @@ const CONFIG_RPC_TIMEOUT_SECS: u64 = 10;
 /// turns. ACP ends a turn after ten minutes itself.
 pub(crate) const PROMPT_HOLD: std::time::Duration = std::time::Duration::from_secs(600);
 /// ACP answers this while a turn holds the session.
-const SESSION_BUSY: i32 = -32000;
+pub(crate) const SESSION_BUSY: i32 = -32000;
 
 /// Client identity reported in the ACP `initialize` handshake (`clientInfo`).
 ///

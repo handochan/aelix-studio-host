@@ -383,6 +383,18 @@ async fn a_message_selects_its_model_after_the_notice_turn() {
     agent.settled().await;
     let errors = rig.errors(&conversation).await;
     assert!(errors.is_empty(), "{errors:?}");
+
+    // Something else holds the session, such as a change of its profile. The
+    // model is on offer, so the user has nothing to select.
+    rig.write_body(&conversation, expecting("picked")).await;
+    let select = agent.call("session/set_config_option").await;
+    let busy = json!({"jsonrpc":"2.0","id":select["id"],"error":{"code":-32000,"message":"Session is busy"}});
+    agent.send(&busy).await;
+    rig.idle(&conversation).await;
+    agent.settled().await;
+    let errors = rig.errors(&conversation).await;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0]["content"]["error"]["code"], "USER_AGENT_BUSY");
 }
 
 /// A schedule sets its permission mode before every run.

@@ -271,7 +271,9 @@ answers in the form that ACP uses for a prompt without a model:
 `USER_AGENT_OPERATION_REFUSED`, `protocol_code: -32004` and
 `{"kind":"model_selection_required","configId":"model","availableModels":2,"retryable":false}`.
 `availableModels` counts the models that this process offers. The worker stays
-open, so the user can choose a model and send the message again.
+open, so the user can choose a model and send the message again. If the process
+offers the model but refuses the selection because something else holds the
+session, the turn ends with `USER_AGENT_BUSY` instead.
 
 Without the field, the Host expects the model in the conversation's
 `extra.studio_initial_model`. Studio records the pick for an outstanding first
