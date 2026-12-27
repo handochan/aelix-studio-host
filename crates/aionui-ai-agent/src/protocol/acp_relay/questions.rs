@@ -35,6 +35,8 @@ pub fn is_question_id(id: &str) -> bool {
 
 pub(super) struct Question {
     rpc_id: RequestId,
+    /// Host turn that asks, or empty when none is known.
+    turn_id: String,
     /// The user's prompt waits for the answer. A background child or a notice
     /// turn does not keep the user from writing.
     in_prompt: bool,
@@ -47,6 +49,12 @@ pub(super) struct Question {
     withdrawn: CancellationToken,
     writer: Option<mpsc::WeakSender<StandardFrame>>,
     answered: bool,
+}
+
+impl Question {
+    pub(super) fn is_of(&self, turn_id: &str) -> bool {
+        self.turn_id == turn_id
+    }
 }
 
 impl Drop for Question {
@@ -75,7 +83,7 @@ fn reply_cancelled(writer: Option<&mpsc::WeakSender<StandardFrame>>, id: &Reques
 
 impl LiveBinding {
     /// Withdraw the matching questions from the table and the subscribers.
-    fn withdraw_questions(&mut self, matches: impl Fn(&Question) -> bool) -> bool {
+    pub(super) fn withdraw_questions(&mut self, matches: impl Fn(&Question) -> bool) -> bool {
         let withdrawn: Vec<_> = self.questions.extract_if(.., |question| matches(question)).collect();
         for question in &withdrawn {
             self.publish_removal(&question.confirmation.id);
@@ -117,12 +125,13 @@ impl RelayConnection {
             if child.is_none() && mark.is_none() && !early {
                 return false;
             }
-            reply_cancelled(writer.as_ref(), rpc_id);
+            self.refuse_question(rpc_id, "no open session with subscribers");
             return true;
         };
         // Two live requests with one ID share one reply, so neither can be
         // answered. Withdrawing the first one sends that reply.
         if live.withdraw_questions(|question| question.rpc_id == *rpc_id) {
+            self.log_refused_question("repeated request ID");
             return true;
         }
         // The turn of an extension request asks, as long as it runs.
@@ -135,14 +144,19 @@ impl RelayConnection {
         }
         let options: HashSet<_> = request.options.iter().map(|option| &option.option_id).collect();
         let waiting: usize = live.questions.iter().map(|question| question.bytes).sum();
-        if !known
-            || request.session_id != live.session
-            || options.is_empty()
-            || options.len() != request.options.len()
-            || live.questions.len() >= MAX_WAITING
-            || waiting + bytes > STDIO_LINE_LIMIT
-        {
-            reply_cancelled(writer.as_ref(), rpc_id);
+        let refusal = if !known {
+            Some("no live notice turn")
+        } else if request.session_id != live.session {
+            Some("another session")
+        } else if options.is_empty() || options.len() != request.options.len() {
+            Some("no distinct options")
+        } else if live.questions.len() >= MAX_WAITING || waiting + bytes > STDIO_LINE_LIMIT {
+            Some("too many open questions")
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            self.refuse_question(rpc_id, reason);
             return true;
         }
         let event = permission_request_to_event_data(&request);
@@ -157,6 +171,7 @@ impl RelayConnection {
         self.note_activity();
         live.questions.push(Question {
             rpc_id: rpc_id.clone(),
+            turn_id,
             in_prompt,
             confirmation,
             tool_call,
@@ -167,6 +182,17 @@ impl RelayConnection {
             answered: false,
         });
         true
+    }
+
+    /// Answer `cancelled` without asking anyone.
+    fn refuse_question(&self, rpc_id: &RequestId, reason: &'static str) {
+        self.log_refused_question(reason);
+        reply_cancelled(self.approvals.weak_writer().as_ref(), rpc_id);
+    }
+
+    fn log_refused_question(&self, reason: &'static str) {
+        let conversation_id = self.approvals.audience().map(|(_, conversation)| conversation);
+        tracing::warn!(conversation_id, reason, "The Host cancelled an ACP question");
     }
 
     /// ACP withdrew one request. `false` when no question belongs to it.

@@ -42,7 +42,7 @@ The stream frames of an ACP conversation (`message.stream`) go to every socket o
 
 ## What the Host reads
 
-A relayed line is `{"jsonrpc":"2.0","method":…,"params":{"sessionId","bindingId","payload"}}` with exactly these members. The payload crosses unread. Lines are at most 262,144 bytes as ACP wrote them, without the line feed, and at most 32 levels deep. Integers stay within the range that JavaScript represents exactly.
+A relayed line is `{"jsonrpc":"2.0","method":…,"params":{"sessionId","bindingId","payload"}}` with exactly these members. The payload crosses as it is. The Host reads only `children/activity`, to know which children run. Lines are at most 262,144 bytes as ACP wrote them, without the line feed, and at most 32 levels deep. Integers stay within the range that JavaScript represents exactly.
 
 - A line for another session or binding is dropped without a trace.
 - A line of the live binding that cannot be relayed whole, unreadable input, and a frame over the rate are gaps. Every subscriber gets one `EXT_RESYNC_REQUIRED` and loses its subscription. The binding stays, and a client recovers by discovering and subscribing again.
@@ -63,7 +63,7 @@ A question is one opaque instance. The Host shows it to subscribed sockets only:
 `msg_id` and the row's `id` are the instance. `turn_id` is the running prompt's host turn, or that of a notice turn (below). It is empty for a background child and while no prompt runs. Only a question of the user's prompt sets the runtime to `waiting_confirmation`. The others count in `pending_confirmations`, but the conversation stays idle and the operator can send the next message.
 
 - **Answer.** The confirmation needs the protected admission, and a browser also needs its double-submit token (403 `CSRF_INVALID`). It does not use up the budget for extension calls. The Host checks the owner, instance, call, offered option and live binding, and writes the reply under the same lock that retires the question. The first answer wins across all tabs. If the reply cannot be written, for example after a logout, the question waits again.
-- **End.** `$/cancel_request` ends the named question. Stop ends all questions of the session, and a retired binding takes its own along. ACP gets `cancelled` for each of them exactly once. A late, repeated or unknown answer gets 400 `Pending permission expired`, even if a new question about the same call waits in the ordinary router.
+- **End.** `$/cancel_request` ends the named question. The reply to a prompt ends the questions that its turn asked, because ACP can give up on them without a word. Stop ends all questions of the session, and a retired binding takes its own along. ACP gets `cancelled` for each of them exactly once. A late, repeated or unknown answer gets 400 `Pending permission expired`, even if a new question about the same call waits in the ordinary router.
 - **No scope.** A question before the open reply is cancelled at once. The parent of a binding without notifications keeps the ordinary router, and a child's question there is cancelled, because nobody could subscribe to it.
 - **Bounds.** A binding holds at most 128 questions and 32 MiB of their requests. A further one is cancelled. A question that does not fit into a socket's queue ends the subscription with `EXT_RESYNC_REQUIRED` and is recovered by reading the confirmations.
 
@@ -87,6 +87,15 @@ ACP marks each update of such a notice turn with the JSON-RPC ID of the request 
 - **Loss.** If the binding retires first, the stored rows keep their last confirmed state, and no `finish` follows.
 - **Stop.** `POST /api/conversations/{id}/cancel` accepts the notice turn's `turn_id`, or an empty one, since the turn has no name before its first frame. The Host sends one `session/cancel` and cancels the questions of the session. While a user turn is running, only the Stop of that turn has an effect. It ends both.
 - **Pace.** The writer slows down when a reading socket falls behind, for at most a quarter of a second. After that the limits below decide.
+
+## Lifetime of the session
+
+A session stays open while work goes on in it, even if no window shows the conversation. Work means a running child or an open question. The release of the conversation waits for its end, and the idle scan leaves the agent alone. Meanwhile no other process, such as the terminal, can open the session.
+
+- **Running children.** The Host takes them from `_meta["aelix/child"]` (`id`, `epoch`, `end`) on the cards and from the rows of `children/activity`. A new epoch or a retired binding ends all former ones. While a release waits for children alone, the Host asks ACP every 30 seconds for the complete `children/list`, so a lost end does not hold the session.
+- **Close.** The binding ends when ACP has accepted `session/close`. A refusal changes nothing.
+- **Failed turn.** An error reply ends the agent process as before, but not while children still run at a connected agent.
+- **Restart and deletion** end the process with its children. When the next load starts a new worker, the Host closes the cards of the children that still ran (`end:"stopped"`, `closedBy:"adapter"`).
 
 ## Limits and pressure
 

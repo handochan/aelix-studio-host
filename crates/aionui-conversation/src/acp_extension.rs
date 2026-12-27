@@ -17,6 +17,7 @@ use crate::{ConversationError, ConversationService};
 const STORE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long the operator's answer may wait for the pipe.
 const ANSWER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(45);
+const CHILDREN_LIST: &str = "_aelix/session/children/list";
 
 #[derive(Debug)]
 pub(crate) enum ExtensionError {
@@ -263,8 +264,54 @@ impl ConversationService {
             let admission = self.relay_write_admission(&access.owner, conversation, agent, browser, deadline, false);
             Ok(agent.answer_question(&request.msg_id, call_id, &request.data, admission)?)
         })?;
-        receipt.await.map_err(|_| RelayError::StaleBinding)??;
+        // The pipe can be blocked by an earlier frame. The writer sends
+        // nothing after the deadline.
+        tokio::time::timeout_at(deadline, receipt)
+            .await
+            .map_err(|_| RelayError::DeadlineUnknown)?
+            .map_err(|_| RelayError::StaleBinding)??;
         Ok(())
+    }
+
+    /// Ask ACP which children still run. If the end of one never arrived here,
+    /// the session would stay open for good, and no terminal could open it.
+    pub(crate) async fn list_running_children(&self, owner: &str, conversation: &str, agent: &Arc<AcpAgentManager>) {
+        let Some(binding) = agent.only_children_run() else {
+            return;
+        };
+        let (mut epoch, mut running) = (String::new(), std::collections::HashSet::new());
+        let mut page = None;
+        // ACP pages by size. This is far more than it keeps.
+        for _ in 0..64 {
+            let mut payload = serde_json::Map::new();
+            if let Some(page) = page.take() {
+                payload.insert("epoch".into(), epoch.clone().into());
+                payload.insert("page".into(), page);
+            }
+            let request = AcpExtensionRequest {
+                binding_id: binding.clone(),
+                method: CHILDREN_LIST.into(),
+                payload,
+            };
+            if self.charge_acp_extension(owner).is_err() {
+                return;
+            }
+            let Ok(AcpExtensionResult { result }) = self.call_acp_extension(owner, conversation, request, None).await
+            else {
+                return;
+            };
+            let (Some(listed), Some(rows)) = (result["epoch"].as_str(), result["children"].as_array()) else {
+                return;
+            };
+            epoch = listed.to_owned();
+            let live = rows.iter().filter(|row| row["end"].is_null());
+            running.extend(live.filter_map(|row| row["id"].as_str().map(str::to_owned)));
+            if result["nextPage"].is_null() {
+                agent.children_listed(&binding, &epoch, &running);
+                return;
+            }
+            page = Some(result["nextPage"].clone());
+        }
     }
 
     pub(crate) fn charge_acp_extension(&self, owner: &str) -> Result<(), ExtensionError> {

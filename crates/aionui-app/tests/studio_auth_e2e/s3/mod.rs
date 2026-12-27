@@ -13,6 +13,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 
 mod approvals;
 mod delivery;
+mod lifetime;
 mod output;
 mod replay;
 mod trace;
@@ -285,7 +286,7 @@ impl Agent {
             &call,
             json!({"protocolVersion":1,"agentInfo":{"name":"aelix-acp","version":"0.2.0a1"},"authMethods":[],
                 "agentCapabilities":{"loadSession":true,"_meta":{RELAY:relay},
-                    "sessionCapabilities":{"fork":{"_meta":{"aelix/expectedHead":1}}}}}),
+                    "sessionCapabilities":{"close":{},"fork":{"_meta":{"aelix/expectedHead":1}}}}}),
         )
         .await;
     }

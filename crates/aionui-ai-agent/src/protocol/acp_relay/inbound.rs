@@ -563,6 +563,9 @@ impl RelayConnection {
         if transcript.observe(&line) {
             return Call::Consumed;
         }
+        if self.candidate && method == "session/update" {
+            self.note_child_card(&call["params"]);
+        }
         if self.candidate
             && method == "session/update"
             && let Some(delivered) = self.scoped_output(&call["params"])

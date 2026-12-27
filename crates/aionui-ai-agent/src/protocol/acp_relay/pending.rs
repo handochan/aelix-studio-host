@@ -155,10 +155,14 @@ impl RelayConnection {
             }
             pending.remove(id)?
         };
-        if let Some(prompt) = self.session.lock().unwrap().prompt.as_mut()
-            && &prompt.request_id == id
-        {
+        let mut session = self.session.lock().unwrap();
+        if let Some(prompt) = session.prompt.as_mut().filter(|prompt| &prompt.request_id == id) {
             prompt.receiving_on_wire = false;
+            // ACP does not wait for them any more, whether it said so or not.
+            let turn = prompt.turn_id.clone();
+            if let Some(live) = &mut session.binding {
+                live.withdraw_questions(|question| question.is_of(&turn));
+            }
         }
         Some(request)
     }
