@@ -323,6 +323,8 @@ impl ConversationService {
             .get_assistant_snapshot(user_id, &caller.id)
             .await
             .map_err(ConversationCreateError::transport)?;
+        let caller_extra: Value = serde_json::from_str(&caller.extra).unwrap_or(Value::Null);
+        let caller_assistant_id = snapshot.as_ref().map(|snapshot| snapshot.assistant_id.clone());
         // A snapshot whose definition has since been deleted would make `create`
         // fail with "Either `type` or `assistant.id` is required"; fall back to
         // the legacy triple so the new conversation still mirrors the caller.
@@ -349,7 +351,13 @@ impl ConversationService {
             });
         }
 
-        let caller_extra: Value = serde_json::from_str(&caller.extra).unwrap_or(Value::Null);
+        // The triple names only the agent. A caller restricted by an Aelix profile
+        // must not get a conversation without it.
+        if caller_extra.get("aelix_profile").is_some() {
+            return Err(ConversationCreateError::AssistantNotFound {
+                id: caller_assistant_id.unwrap_or_default(),
+            });
+        }
         let mut legacy_triple = Map::new();
         for key in ["backend", "agent_id", "agent_source"] {
             if let Some(value) = caller_extra.get(key).and_then(Value::as_str).filter(|v| !v.is_empty()) {

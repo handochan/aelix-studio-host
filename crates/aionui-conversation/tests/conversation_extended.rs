@@ -879,6 +879,14 @@ async fn native_fork_persists_the_selected_head_and_rejects_a_stale_renderer_ref
     let db = init_database_memory().await.unwrap();
     let (svc, repo, acp_repo, broadcaster) = setup_fork_in_pool(db.pool());
     let parent = svc.create(USER_ID, fork_create_req("gemini")).await.unwrap();
+    // As `create` copies it from an assistant with an Aelix profile.
+    let profile = json!({"name": "quiet", "scope": "user", "revision": "sha256:00"});
+    sqlx::query("UPDATE conversations SET extra = json_set(extra, '$.aelix_profile', json(?)) WHERE id = ?")
+        .bind(profile.to_string())
+        .bind(&parent.id)
+        .execute(db.pool())
+        .await
+        .unwrap();
     acp_repo
         .update_session_id_for_user(USER_ID, &parent.id, "parent-sid")
         .await
@@ -905,6 +913,7 @@ async fn native_fork_persists_the_selected_head_and_rejects_a_stale_renderer_ref
     let error = svc.fork(USER_ID, &parent.id, request).await.unwrap_err();
     assert!(matches!(error, ConversationError::Busy { reason } if reason.starts_with("FORK_HEAD_CHANGED")));
     let selected = svc.fork(USER_ID, &parent.id, fork_req(&message.id)).await.unwrap();
+    assert_eq!(selected.extra["aelix_profile"], profile);
     let reset = svc.reset(USER_ID, &selected.id).await.unwrap_err();
     assert!(matches!(reset, ConversationError::Busy { reason } if reason.starts_with("FORK_PENDING")));
     let mut later = make_message(&parent.id, "later reply", 2);

@@ -2,6 +2,7 @@
 
 use std::sync::LazyLock;
 
+use aionui_api_types::AelixProfileRef;
 use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::Value;
@@ -47,16 +48,8 @@ struct Recovery {
 #[derive(Deserialize, Serialize)]
 #[serde(untagged)]
 enum OriginalProfile {
-    Ref(#[serde(deserialize_with = "object")] ProfileRef),
+    Ref(#[serde(deserialize_with = "object")] AelixProfileRef),
     Missing(()),
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct ProfileRef {
-    name: String,
-    scope: String,
-    revision: String,
 }
 
 pub(super) fn is_kind(kind: &str) -> bool {
@@ -98,11 +91,7 @@ fn project(refusal: Refusal, on_wire: bool) -> Option<Value> {
                     | "outcome-unknown"
             ) && recovery.action == "restore-original-and-reopen"
                 && match &recovery.original {
-                    OriginalProfile::Ref(profile) => {
-                        valid_profile_name(&profile.name)
-                            && matches!(profile.scope.as_str(), "bundled" | "user" | "project")
-                            && valid_revision(&profile.revision)
-                    }
+                    OriginalProfile::Ref(profile) => profile.is_valid() && valid_profile_name(&profile.name),
                     OriginalProfile::Missing(()) => reason == "invalid-record",
                 }
         }
@@ -150,15 +139,6 @@ pub(super) fn valid_profile_name(name: &str) -> bool {
         && !matches!(name, "." | ".." | "--none")
         && !name.contains(['/', '\\', ':'])
         && !UNSAFE_NAME.is_match(name)
-}
-
-fn valid_revision(revision: &str) -> bool {
-    revision.strip_prefix("sha256:").is_some_and(|hash| {
-        hash.len() == 64
-            && hash
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    })
 }
 
 // src/aelix_acp/runtime/managed_extensions.py: IDENTIFIER.

@@ -76,6 +76,7 @@ async fn make_mock_agent(script: &str, backend: &str) -> (Arc<AcpAgentManager>, 
         session_mcp_servers: vec![],
         user_id: None,
         fork: None,
+        aelix_profile: None,
     };
 
     let tmp_skills = tempfile::TempDir::new().unwrap();

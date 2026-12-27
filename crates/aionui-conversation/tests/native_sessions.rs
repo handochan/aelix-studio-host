@@ -11,12 +11,13 @@ use aionui_common::{AgentKillReason, TimestampMs};
 use aionui_conversation::skill_resolver::SkillResolver;
 use aionui_conversation::{ConversationError, ConversationService};
 use aionui_db::{
-    IAcpSessionRepository, IAssistantDefinitionRepository, IAssistantPreferenceRepository, SqliteAcpSessionRepository,
-    SqliteAgentMetadataRepository, SqliteAssistantDefinitionRepository, SqliteAssistantOverlayRepository,
-    SqliteAssistantPreferenceRepository, SqliteConversationRepository, UpsertAssistantDefinitionParams,
-    UpsertAssistantPreferenceParams, init_database_memory,
+    Database, IAcpSessionRepository, IAssistantDefinitionRepository, IAssistantPreferenceRepository,
+    SqliteAcpSessionRepository, SqliteAgentMetadataRepository, SqliteAssistantDefinitionRepository,
+    SqliteAssistantOverlayRepository, SqliteAssistantPreferenceRepository, SqliteConversationRepository,
+    UpsertAssistantDefinitionParams, UpsertAssistantPreferenceParams, init_database_memory,
 };
 use aionui_realtime::EventBroadcaster;
+use serde_json::json;
 
 const USER_ID: &str = "system_default_user";
 
@@ -114,10 +115,7 @@ fn generated_assistant(agent_id: &str) -> UpsertAssistantDefinitionParams<'_> {
     }
 }
 
-#[tokio::test]
-async fn a_listed_session_gets_exactly_one_conversation() {
-    let db = init_database_memory().await.unwrap();
-    let acp_sessions = Arc::new(SqliteAcpSessionRepository::new(db.pool().clone()));
+fn service_over(db: &Database) -> ConversationService {
     let service = ConversationService::new(
         std::env::temp_dir(),
         Arc::new(Silent),
@@ -125,15 +123,24 @@ async fn a_listed_session_gets_exactly_one_conversation() {
         Arc::new(Silent),
         Arc::new(SqliteConversationRepository::new(db.pool().clone())),
         Arc::new(SqliteAgentMetadataRepository::new(db.pool().clone())),
-        acp_sessions.clone(),
+        Arc::new(SqliteAcpSessionRepository::new(db.pool().clone())),
     );
+    service.with_assistant_definition_repo(Arc::new(SqliteAssistantDefinitionRepository::new(db.pool().clone())));
+    service.with_assistant_state_repo(Arc::new(SqliteAssistantOverlayRepository::new(db.pool().clone())));
+    service.with_assistant_preference_repo(Arc::new(SqliteAssistantPreferenceRepository::new(db.pool().clone())));
+    service
+}
+
+#[tokio::test]
+async fn a_listed_session_gets_exactly_one_conversation() {
+    let db = init_database_memory().await.unwrap();
+    let acp_sessions = SqliteAcpSessionRepository::new(db.pool().clone());
+    let service = service_over(&db);
     // The assistant that Studio starts for this agent.
-    let definitions = Arc::new(SqliteAssistantDefinitionRepository::new(db.pool().clone()));
-    definitions
+    SqliteAssistantDefinitionRepository::new(db.pool().clone())
         .upsert_for_user(USER_ID, &generated_assistant("builtin-aelix"))
         .await
         .unwrap();
-    let preferences = Arc::new(SqliteAssistantPreferenceRepository::new(db.pool().clone()));
     let preference = UpsertAssistantPreferenceParams {
         assistant_definition_id: "aelix-definition",
         last_model_id: None,
@@ -143,10 +150,10 @@ async fn a_listed_session_gets_exactly_one_conversation() {
         last_disabled_builtin_skill_ids: "[]",
         last_mcp_ids: "[]",
     };
-    preferences.upsert_for_user(USER_ID, &preference).await.unwrap();
-    service.with_assistant_definition_repo(definitions);
-    service.with_assistant_state_repo(Arc::new(SqliteAssistantOverlayRepository::new(db.pool().clone())));
-    service.with_assistant_preference_repo(preferences);
+    SqliteAssistantPreferenceRepository::new(db.pool().clone())
+        .upsert_for_user(USER_ID, &preference)
+        .await
+        .unwrap();
     let without_catalog = service.list_native_sessions(USER_ID).await.unwrap();
     assert!(!without_catalog.supported);
 
@@ -227,4 +234,58 @@ async fn a_listed_session_gets_exactly_one_conversation() {
     assert!(!foreign.supported && foreign.sessions.is_empty());
     *catalog.0.lock().unwrap() = None;
     assert!(!service.list_native_sessions(USER_ID).await.unwrap().supported);
+}
+
+/// No assistant started a terminal session, so its conversation must not name
+/// the profile of one: the session never ran under it.
+#[tokio::test]
+async fn an_opened_session_gets_no_profile_from_an_assistant() {
+    let quiet = UpsertAssistantDefinitionParams {
+        id: "quiet-definition",
+        assistant_id: "quiet",
+        source: "user",
+        source_ref: Some("quiet"),
+        ..generated_assistant("builtin-aelix")
+    };
+    let profile = r#"{"name":"quiet","scope":"user","revision":"sha256:00"}"#;
+    // Studio's own assistant for Aelix is missing until the agent was online once.
+    for own_assistant in [Some("bare:builtin-aelix"), None] {
+        let db = init_database_memory().await.unwrap();
+        let service = service_over(&db);
+        let definitions = SqliteAssistantDefinitionRepository::new(db.pool().clone());
+        definitions
+            .upsert_for_user_with_aelix_profile(USER_ID, &quiet, Some(profile))
+            .await
+            .unwrap();
+        if own_assistant.is_some() {
+            definitions
+                .upsert_for_user(USER_ID, &generated_assistant("builtin-aelix"))
+                .await
+                .unwrap();
+        }
+        let workspace = tempfile::tempdir().unwrap();
+        let session = NativeSession {
+            id: "native-1".into(),
+            title: "From the terminal".into(),
+            workspace: workspace.path().to_string_lossy().into_owned(),
+            updated_at: "2026-12-20T00:00:00+00:00".into(),
+        };
+        service.with_native_session_catalog(Arc::new(Catalog(Mutex::new(Some(vec![session])))));
+
+        let opened = service.open_native_session(USER_ID, "native-1").await.unwrap();
+        assert_eq!(
+            opened.assistant.as_ref().map(|assistant| assistant.id.as_str()),
+            own_assistant
+        );
+        assert_eq!(opened.extra["agent_id"], "builtin-aelix");
+        assert_eq!(opened.extra.get("aelix_profile"), None);
+
+        // A conversation that is started with that assistant has the profile.
+        let request = json!({"assistant": {"id": "quiet"}, "extra": {"workspace": workspace.path()}});
+        let started = service
+            .create(USER_ID, serde_json::from_value(request).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(started.extra["aelix_profile"]["name"], "quiet");
+    }
 }

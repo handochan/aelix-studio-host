@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::TeamMcpStdioConfig;
+use crate::{AelixProfileRef, TeamMcpStdioConfig};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -121,6 +121,10 @@ pub struct AcpBuildExtra {
     /// the first session open when no backend session id is bound yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork: Option<ForkSpec>,
+    /// The profile every `session/new` of this conversation has to start under,
+    /// copied from its assistant. Only the server writes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aelix_profile: Option<AelixProfileRef>,
 }
 
 /// Aionrs-specific fields extracted from `extra` in build task options.

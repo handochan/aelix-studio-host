@@ -175,12 +175,12 @@ impl ConversationTurnOrchestrator {
                 self.service
                     .clear_persisted_acp_session_after_disown(&input.user_id, &input.conv_id, send_error.code())
                     .await;
-                record_agent_session_failure(
+                record_agent_failure_unless_refused(
                     &self.service,
                     &input.user_id,
                     availability_agent_id.as_deref(),
                     "session_build_failed",
-                    &failure_message,
+                    &send_error,
                 )
                 .await;
                 self.service
@@ -367,13 +367,12 @@ impl ConversationTurnOrchestrator {
                     return;
                 }
                 if let Err(e) = result {
-                    let failure_message = send_error_display_message(&e);
-                    record_agent_session_failure(
+                    record_agent_failure_unless_refused(
                         &feedback_service,
                         &feedback_user_id,
                         feedback_agent_id.as_deref(),
                         "session_send_failed",
-                        &failure_message,
+                        &e,
                     )
                     .await;
                     let task_status = send_agent.status();
@@ -827,6 +826,22 @@ fn turn_attempt_error_message(summary: &TurnAttemptSummary) -> Option<String> {
             .unwrap_or(error.message.as_str())
             .to_owned()
     })
+}
+
+/// An agent that refuses to open one session still works: the session's Aelix
+/// profile changed, for example, or a terminal has the session open. Marking the
+/// agent offline would make every other assistant that runs it unavailable.
+async fn record_agent_failure_unless_refused(
+    service: &ConversationService,
+    user_id: &str,
+    agent_id: Option<&str>,
+    code: &str,
+    error: &AgentSendError,
+) {
+    let locked = error.code() == Some(AgentErrorCode::UserAgentSessionLocked);
+    if !locked && !error.is_acp_session_open_refusal() {
+        record_agent_session_failure(service, user_id, agent_id, code, &send_error_display_message(error)).await;
+    }
 }
 
 async fn record_agent_session_failure(

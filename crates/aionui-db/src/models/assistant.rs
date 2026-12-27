@@ -68,6 +68,8 @@ pub struct AssistantDefinitionRow {
     pub default_disabled_builtin_skill_ids: String,
     pub default_mcps_mode: String,
     pub default_mcp_ids: String,
+    /// JSON `AelixProfileRef`, or `None` for an assistant without a profile.
+    pub aelix_profile: Option<String>,
     pub created_at: TimestampMs,
     pub updated_at: TimestampMs,
     pub deleted_at: Option<TimestampMs>,
@@ -148,6 +150,9 @@ pub struct UpsertOverrideParams<'a> {
 }
 
 /// Insert-or-update parameters for `assistant_definitions`.
+///
+/// They leave out `aelix_profile` on purpose: an ordinary upsert keeps it. See
+/// `IAssistantDefinitionRepository::upsert_for_user_with_aelix_profile`.
 #[derive(Debug, Clone)]
 pub struct UpsertAssistantDefinitionParams<'a> {
     pub id: &'a str,

@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use aionui_common::AgentType;
 
-use crate::{AgentManagementStatus, AgentSource};
+use crate::remote_agent::deserialize_optional_nullable;
+use crate::{AelixProfileRef, AgentManagementStatus, AgentSource};
 
 pub const ASSISTANT_MCP_BINDING_CHANGED_EVENT: &str = "assistant.mcpBindingChanged";
 
@@ -87,6 +88,10 @@ pub struct AssistantResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team_block_reason: Option<String>,
     pub deletable: bool,
+    /// Always present, `null` when unset. A client takes a missing key to mean
+    /// that the Host does not support profiles.
+    #[serde(default)]
+    pub aelix_profile: Option<AelixProfileRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,6 +224,9 @@ pub struct AssistantDetailResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team_block_reason: Option<String>,
     pub deletable: bool,
+    /// Always present, as in [`AssistantResponse`].
+    #[serde(default)]
+    pub aelix_profile: Option<AelixProfileRef>,
     pub profile: AssistantProfileResponse,
     pub state: AssistantStateResponse,
     pub engine: AssistantEngineResponse,
@@ -323,6 +331,10 @@ pub struct CreateAssistantRequest {
     pub recommended_prompts_i18n: Option<HashMap<String, Vec<String>>>,
     #[serde(default)]
     pub defaults: Option<AssistantDefaultsRequest>,
+    /// The profile conversations of this assistant start under. Only for an
+    /// assistant that runs on [`crate::BUILTIN_AELIX_AGENT_ID`].
+    #[serde(default)]
+    pub aelix_profile: Option<AelixProfileRef>,
 }
 
 /// `PUT /api/assistants/{id}`. All fields optional; partial update semantics.
@@ -358,6 +370,13 @@ pub struct UpdateAssistantRequest {
     pub recommended_prompts_i18n: Option<HashMap<String, Vec<String>>>,
     #[serde(default)]
     pub defaults: Option<AssistantDefaultsRequest>,
+    /// Omitted keeps the stored profile; only an explicit `null` clears it.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub aelix_profile: Option<Option<AelixProfileRef>>,
 }
 
 /// `PATCH /api/assistants/{id}/state`. Upserts `assistant_overrides`.
@@ -502,9 +521,11 @@ mod tests {
             team_selectable: true,
             team_block_reason: None,
             deletable: true,
+            aelix_profile: None,
         };
 
         let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json.get("aelix_profile"), Some(&serde_json::Value::Null));
         assert!(json.get("preset_agent_type").is_none());
         assert_eq!(json["agent_id"], "agent-gemini");
         assert!(json["agent"].get("id").is_none());
@@ -531,6 +552,30 @@ mod tests {
         assert_eq!(req.name.as_deref(), Some("renamed"));
         assert!(req.description.is_none());
         assert!(req.defaults.is_none());
+        assert!(req.aelix_profile.is_none());
+    }
+
+    #[test]
+    fn update_assistant_request_tells_an_omitted_profile_from_null() {
+        let profile = serde_json::json!({
+            "name": "quiet", "scope": "user", "revision": format!("sha256:{}", "1d".repeat(32))
+        });
+        for (body, expected) in [
+            (serde_json::json!({}), None),
+            (serde_json::json!({ "aelix_profile": null }), Some(None)),
+            (
+                serde_json::json!({ "aelix_profile": profile }),
+                Some(Some(serde_json::from_value(profile.clone()).unwrap())),
+            ),
+        ] {
+            let req: UpdateAssistantRequest = serde_json::from_value(body.clone()).unwrap();
+            assert_eq!(req.aelix_profile, expected);
+            // A request that is sent on must not turn "keep" into "clear".
+            assert_eq!(
+                serde_json::to_value(&req).unwrap().get("aelix_profile"),
+                body.get("aelix_profile")
+            );
+        }
     }
 
     #[test]

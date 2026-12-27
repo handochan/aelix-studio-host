@@ -3,6 +3,7 @@
 //! All HTTP request/response DTOs shared across the API surface.
 mod acp;
 mod acp_prompt_hook;
+mod aelix_profile;
 mod agent_build_extra;
 mod agent_discovery;
 mod agent_error;
@@ -50,6 +51,7 @@ pub use acp::{
     TryConnectCustomAgentResponse, WorkspaceBrowseQuery, WorkspaceEntry,
 };
 pub use acp_prompt_hook::AcpPromptHookWarningPayload;
+pub use aelix_profile::{AelixProfileRef, BUILTIN_AELIX_AGENT_ID};
 pub use agent_build_extra::{
     AcpBuildExtra, AcpModelInfo, AionrsBuildExtra, ForkSpec, NativeForkPoint, SessionMcpServer, SessionMcpTransport,
     SlashCommandCompletionBehavior, SlashCommandItem,

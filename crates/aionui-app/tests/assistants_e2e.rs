@@ -938,6 +938,89 @@ async fn update_builtin_is_forbidden() {
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
 
+async fn send(fx: &Fixture, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+    let request = json_with_token(method, path, body, &fx.token, &fx.csrf);
+    let response = fx.app.clone().oneshot(request).await.unwrap();
+    (response.status(), body_json(response).await)
+}
+
+fn assistant_with_aelix_profile() -> Value {
+    json!({
+        "id": "quiet", "name": "Quiet", "agent_id": "builtin-aelix",
+        "aelix_profile": { "name": "quiet", "scope": "user", "revision": format!("sha256:{}", "1d".repeat(32)) }
+    })
+}
+
+#[tokio::test]
+async fn an_aelix_profile_is_set_kept_and_cleared_and_every_assistant_reports_it() {
+    let fx = fixture().await;
+    let request = assistant_with_aelix_profile();
+    let profile = request["aelix_profile"].clone();
+    let (status, created) = send(&fx, "POST", "/api/assistants", request).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["data"]["aelix_profile"], profile);
+
+    let list = get_with_token("/api/assistants", &fx.token);
+    let list = body_json(fx.app.clone().oneshot(list).await.unwrap()).await;
+    for row in list["data"].as_array().unwrap() {
+        let expected = if row["id"] == "quiet" { &profile } else { &Value::Null };
+        assert_eq!(row.get("aelix_profile"), Some(expected), "{row}");
+    }
+
+    for (update, stored) in [
+        (json!({ "name": "Renamed" }), &profile),
+        (json!({ "aelix_profile": null }), &Value::Null),
+        (json!({ "name": "Renamed again" }), &Value::Null),
+    ] {
+        let (status, updated) = send(&fx, "PUT", "/api/assistants/quiet", update).await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(updated["data"].get("aelix_profile"), Some(stored));
+        let detail = get_with_token("/api/assistants/quiet", &fx.token);
+        let detail = body_json(fx.app.clone().oneshot(detail).await.unwrap()).await;
+        assert_eq!(detail["data"].get("aelix_profile"), Some(stored));
+    }
+
+    let mut extra_member = profile.clone();
+    extra_member["path"] = json!("/quiet.md");
+    let mut wrong_scope = profile.clone();
+    wrong_scope["scope"] = json!("elsewhere");
+    for malformed in [json!("quiet"), json!({ "name": "quiet" }), extra_member, wrong_scope] {
+        let update = json!({ "aelix_profile": malformed });
+        let (status, refused) = send(&fx, "PUT", "/api/assistants/quiet", update).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    }
+}
+
+/// Startup defines the assistants that have a legacy row but no definition, and
+/// that row does not know the profile.
+#[tokio::test]
+async fn an_assistant_that_failed_to_get_its_aelix_profile_does_not_come_back_without_it() {
+    let fx = fixture().await;
+    let pool = fx.services.database.pool();
+    sqlx::query(
+        "CREATE TRIGGER refuse_definition BEFORE INSERT ON assistant_definitions
+         WHEN NEW.assistant_id = 'quiet' BEGIN SELECT RAISE(ABORT, 'fixture'); END",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    for (path, body) in [
+        ("/api/assistants", assistant_with_aelix_profile()),
+        (
+            "/api/assistants/import",
+            json!({ "assistants": [assistant_with_aelix_profile()] }),
+        ),
+    ] {
+        let (status, failed) = send(&fx, "POST", path, body).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{failed}");
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM assistants WHERE id = 'quiet'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0, "{path}");
+    }
+}
+
 #[tokio::test]
 async fn update_extension_registry_id_without_user_row_returns_404() {
     let fx = fixture().await;

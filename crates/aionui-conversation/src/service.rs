@@ -16,17 +16,18 @@ use crate::runtime_completion::RuntimeCompletionPublisher;
 use crate::runtime_persistence::{RuntimePersistenceCoordinator, RuntimeWriteKind};
 use crate::runtime_state::{ConversationRuntimeStateService, IdleOpening};
 use aionui_api_types::{
-    ASSISTANT_MCP_BINDING_CHANGED_EVENT, ApprovalCheckResponse, AssistantConversationOverridesRequest,
-    AssistantMcpBindingChanged, CancelConversationResponse, CloneConversationRequest, ConfirmRequest,
-    ConfirmationListResponse, ConversationArtifactKind, ConversationArtifactListResponse, ConversationArtifactResponse,
-    ConversationArtifactStatus, ConversationListResponse, ConversationMcpStatus, ConversationMcpStatusKind,
-    ConversationNameUpdatedPayload, ConversationResponse, ConversationRuntimeSummary, CreateConversationRequest,
-    EnsureConversationRuntimeResponse, ForkCapabilityView, ForkConversationRequest, ListConversationsQuery,
-    ListMessagesQuery, McpRuntimeSnapshot, MessageListResponse, MessageResponse, MessageSearchResponse,
-    NativeForkPoint, PromptCapabilityView, RuntimeReleaseOutcome, SearchMessagesQuery, SendMessageRequest,
-    SendMessageResponse, SessionMcpServer, SessionMcpTransport, TEAM_MCP_SERVER_NAME, TeamMcpSelection,
-    TeamSessionBinding, UpdateConversationArtifactRequest, UpdateConversationRequest, WebSocketMessage,
-    assistant_avatar_response_value, assistant_avatar_response_value_with_version, assistant_mcp_binding_fingerprint,
+    ASSISTANT_MCP_BINDING_CHANGED_EVENT, AelixProfileRef, ApprovalCheckResponse, AssistantConversationOverridesRequest,
+    AssistantMcpBindingChanged, BUILTIN_AELIX_AGENT_ID, CancelConversationResponse, CloneConversationRequest,
+    ConfirmRequest, ConfirmationListResponse, ConversationArtifactKind, ConversationArtifactListResponse,
+    ConversationArtifactResponse, ConversationArtifactStatus, ConversationListResponse, ConversationMcpStatus,
+    ConversationMcpStatusKind, ConversationNameUpdatedPayload, ConversationResponse, ConversationRuntimeSummary,
+    CreateConversationRequest, EnsureConversationRuntimeResponse, ForkCapabilityView, ForkConversationRequest,
+    ListConversationsQuery, ListMessagesQuery, McpRuntimeSnapshot, MessageListResponse, MessageResponse,
+    MessageSearchResponse, NativeForkPoint, PromptCapabilityView, RuntimeReleaseOutcome, SearchMessagesQuery,
+    SendMessageRequest, SendMessageResponse, SessionMcpServer, SessionMcpTransport, TEAM_MCP_SERVER_NAME,
+    TeamMcpSelection, TeamSessionBinding, UpdateConversationArtifactRequest, UpdateConversationRequest,
+    WebSocketMessage, assistant_avatar_response_value, assistant_avatar_response_value_with_version,
+    assistant_mcp_binding_fingerprint,
 };
 use aionui_api_types::{ChatFileRef, SessionRef};
 use aionui_common::{
@@ -159,6 +160,8 @@ pub(crate) struct AssistantSnapshot {
     #[serde(default)]
     default_modes: AssistantSnapshotDefaultModes,
     pub(crate) resolved_defaults: AssistantSnapshotResolvedDefaults,
+    #[serde(default)]
+    aelix_profile: Option<AelixProfileRef>,
     created_at: i64,
 }
 
@@ -1081,7 +1084,7 @@ impl ConversationService {
         // `extra.fork` is server-minted by the fork API only. A client-supplied
         // value would let anyone fork an arbitrary `parent_session_id` they do
         // not own — strip it unconditionally on the create path.
-        strip_request_fork_spec(&mut extra);
+        strip_request_server_fields(&mut extra);
 
         let assistant_id = req
             .assistant
@@ -1102,8 +1105,13 @@ impl ConversationService {
             .unwrap_or_default();
         let assistant_snapshot = match assistant_id.as_deref() {
             Some(id) => {
-                self.resolve_assistant_snapshot(user_id, id, assistant_locale.as_deref(), &assistant_overrides, &extra)
-                    .await?
+                let snapshot = self
+                    .resolve_assistant_snapshot(user_id, id, assistant_locale.as_deref(), &assistant_overrides, &extra)
+                    .await?;
+                if snapshot.is_none() {
+                    self.refuse_deleted_profile_assistant(user_id, id).await?;
+                }
+                snapshot
             }
             None => None,
         };
@@ -1233,6 +1241,13 @@ impl ConversationService {
                 );
             } else {
                 obj.remove("agent_source");
+            }
+            if let Some(profile) = snapshot.aelix_profile.as_ref() {
+                obj.insert(
+                    "aelix_profile".to_owned(),
+                    serde_json::to_value(profile)
+                        .map_err(|e| ConversationError::internal(format!("Failed to serialize Aelix profile: {e}")))?,
+                );
             }
             if let Some(model_id) = snapshot.resolved_defaults.model.as_ref() {
                 obj.insert(
@@ -1753,12 +1768,21 @@ impl ConversationService {
                 .unwrap_or_default(),
         };
 
+        let aelix_profile = definition
+            .aelix_profile
+            .as_deref()
+            .map(serde_json::from_str::<AelixProfileRef>)
+            .transpose()
+            .map_err(|e| ConversationError::internal(format!("invalid Aelix profile of assistant: {e}")))?;
+        // A profile can bring its own model and reasoning level. The last used
+        // ones would replace them as soon as the session is open.
+        let last_used = preference.as_ref().filter(|_| aelix_profile.is_none());
         let model = overrides
             .model
             .clone()
             .or_else(|| match definition.default_model_mode.as_str() {
                 "fixed" => definition.default_model_value.clone(),
-                "auto" => preference.as_ref().and_then(|row| row.last_model_id.clone()),
+                "auto" => last_used.and_then(|row| row.last_model_id.clone()),
                 _ => None,
             });
         let permission = overrides
@@ -1775,7 +1799,7 @@ impl ConversationService {
                 .clone()
                 .or_else(|| match definition.default_thought_level_mode.as_str() {
                     "fixed" => definition.default_thought_level_value.clone(),
-                    "auto" => preference.as_ref().and_then(|row| row.last_thought_level_value.clone()),
+                    "auto" => last_used.and_then(|row| row.last_thought_level_value.clone()),
                     _ => None,
                 });
 
@@ -1802,6 +1826,11 @@ impl ConversationService {
             .ok_or_else(|| ConversationError::BadRequest {
                 reason: format!("assistant agent `{effective_agent_id}` is not registered in agent_metadata"),
             })?;
+        if aelix_profile.is_some() && agent_binding.agent_id != BUILTIN_AELIX_AGENT_ID {
+            return Err(ConversationError::BadRequest {
+                reason: format!("assistant `{assistant_id}` has an Aelix profile, which its agent cannot apply"),
+            });
+        }
         let agent_type = parse_agent_type_from_metadata(&agent_binding.agent_type)?;
 
         Ok(Some(AssistantSnapshot {
@@ -1837,8 +1866,32 @@ impl ConversationService {
                 disabled_builtin_skill_ids,
                 mcp_ids,
             },
+            aelix_profile,
             created_at: now_ms(),
         }))
+    }
+
+    /// A request that names an assistant which no longer exists goes on with its
+    /// explicit `type`. One that had an Aelix profile must not: the conversation
+    /// would run as plain Aelix, without the restrictions the user chose.
+    async fn refuse_deleted_profile_assistant(
+        &self,
+        user_id: &str,
+        assistant_id: &str,
+    ) -> Result<(), ConversationError> {
+        let Some(definition_repo) = self.assistant_definition_repo() else {
+            return Ok(());
+        };
+        let deleted = definition_repo
+            .get_by_assistant_id_including_deleted_for_user(user_id, assistant_id)
+            .await
+            .map_err(|e| ConversationError::internal(format!("assistant definition lookup failed: {e}")))?;
+        if deleted.is_some_and(|definition| definition.aelix_profile.is_some()) {
+            return Err(ConversationError::BadRequest {
+                reason: format!("assistant `{assistant_id}` was deleted, so its Aelix profile cannot be applied"),
+            });
+        }
+        Ok(())
     }
 
     async fn persist_assistant_preferences_from_snapshot(
@@ -2370,7 +2423,7 @@ impl ConversationService {
             let mut existing_extra: serde_json::Value =
                 serde_json::from_str(&existing.extra).unwrap_or_else(|_| serde_json::json!({}));
             let mut patch = new_extra.clone();
-            strip_request_fork_spec(&mut patch);
+            strip_request_server_fields(&mut patch);
             merge_json(&mut existing_extra, &patch);
             strip_request_owner_user_id(&mut existing_extra);
             if existing_type == AgentType::Aionrs
@@ -2502,7 +2555,7 @@ impl ConversationService {
 
         let mut merged: serde_json::Value =
             serde_json::from_str(&existing.extra).unwrap_or_else(|_| serde_json::json!({}));
-        strip_request_fork_spec(&mut patch);
+        strip_request_server_fields(&mut patch);
         merge_json(&mut merged, &patch);
         if patch.get("workspace").is_some() {
             normalize_workspace_extra(&mut merged)?;
@@ -5571,12 +5624,18 @@ fn strip_request_owner_user_id(extra: &mut serde_json::Value) {
     }
 }
 
-/// Only the fork API can write this lineage and its recorded HEAD.
-fn strip_request_fork_spec(extra: &mut serde_json::Value) {
-    if let Some(obj) = extra.as_object_mut()
-        && obj.remove("fork").is_some()
-    {
-        warn!("Ignoring client-supplied `extra.fork`");
+/// Drop what only the server writes: the lineage and recorded HEAD of the fork
+/// API, and the Aelix profile that `create` copies from the assistant. A client
+/// that could clear the profile before the first `session/new` would open the
+/// conversation without its restrictions.
+fn strip_request_server_fields(extra: &mut serde_json::Value) {
+    let Some(obj) = extra.as_object_mut() else {
+        return;
+    };
+    for key in ["fork", "aelix_profile"] {
+        if obj.remove(key).is_some() {
+            warn!(key, "Ignoring a client-supplied server field of conversation.extra");
+        }
     }
 }
 

@@ -10,8 +10,10 @@ use aionui_ai_agent::factory::acp_assembler::{WorkspaceInfo, assemble_acp_params
 use aionui_ai_agent::manager::acp::{AcpAgentManager, AcpSessionEvent};
 use aionui_ai_agent::registry::AgentRegistry;
 use aionui_ai_agent::types::SendMessageData;
-use aionui_ai_agent::{AcpBuildExtra, AcpSessionSyncService, AcpSkillManager, AgentInstance, AgentSendError};
-use aionui_api_types::{AgentErrorCode, ConfigOptionConfirmation};
+use aionui_ai_agent::{
+    AcpBuildExtra, AcpError, AcpSessionSyncService, AcpSkillManager, AgentError, AgentInstance, AgentSendError,
+};
+use aionui_api_types::{AelixProfileRef, AgentErrorCode, ConfigOptionConfirmation};
 use aionui_common::CommandSpec;
 use aionui_db::{
     AelixPreludeChange, CreateAcpSessionParams, IAcpSessionRepository, SqliteAcpSessionRepository,
@@ -59,7 +61,7 @@ for line in sys.stdin:
     if method == 'initialize':
         response['result'] = {
             'protocolVersion': 1, 'agentInfo': {'name': agent_name, 'version': '0.0.0'},
-            'agentCapabilities': {'loadSession': load_surface != 'legacy-no-load'}, 'authMethods': [],
+            'agentCapabilities': {'loadSession': not load_surface.endswith('no-load')}, 'authMethods': [],
         }
         if load_surface.startswith('transcript-'):
             assert params['clientCapabilities']['_meta']['aelix/transcript'] == {'version': 1}
@@ -68,6 +70,8 @@ for line in sys.stdin:
             response['result']['agentCapabilities']['promptCapabilities'] = {'image': True}
         if load_surface.endswith('instructions'):
             response['result']['agentCapabilities']['_meta'] = {'aelix/sessionInstructions': {'version': 1}}
+        if load_surface.startswith('profile'):
+            response['result']['agentCapabilities']['_meta'] = {'aelix/sessionProfile': {'version': 1}}
         if load_surface == 'fork-instructions':
             response['result']['agentCapabilities']['sessionCapabilities'] = {
                 'fork': {'_meta': {'aelix/expectedHead': 1}}}
@@ -258,7 +262,7 @@ async fn build_session(
     let mut metadata = registry.find_builtin_by_backend("gemini").await.unwrap();
     metadata.backend = None;
     metadata.handshake = Default::default();
-    metadata.behavior_policy.session_load_via_meta_field = load_surface == "meta";
+    metadata.behavior_policy.session_load_via_meta_field = load_surface.ends_with("meta");
     let params = assemble_acp_params(
         CONVERSATION.into(),
         USER.into(),
@@ -302,6 +306,7 @@ async fn build_session(
                     }
                 }),
             }),
+            aelix_profile: load_surface.contains("profile").then(quiet_profile),
             ..Default::default()
         },
         vec![],
@@ -1203,6 +1208,99 @@ async fn a_guarded_fork_carries_the_rules_beside_its_native_reference() {
             }])]
         );
         assert_eq!(prompt_trace(temp.path(), "fork.txt"), ["In the fork"]);
+    }
+}
+
+fn quiet_profile() -> AelixProfileRef {
+    AelixProfileRef {
+        name: "quiet".into(),
+        scope: "user".into(),
+        revision: format!("sha256:{}", "1d".repeat(32)),
+    }
+}
+
+fn under_quiet_profile() -> serde_json::Value {
+    serde_json::json!({ "aelix/sessionProfile": { "version": 1, "profile": quiet_profile() } })
+}
+
+/// The session that an earlier run left with the conversation.
+async fn bind_session(sync: &AcpSessionSyncService, session_id: &str) {
+    let repo = sync.repo();
+    assert!(
+        repo.update_session_id_for_user(USER, CONVERSATION, session_id)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn every_new_session_names_the_aelix_profile_and_a_load_leaves_it_to_the_agent() {
+    let (temp, registry, sync) = setup().await;
+    let fresh = open_session(temp.path(), &registry, &sync, "aelix-acp", "new.txt", "profile").await;
+    fresh.kill_and_wait(None).await;
+    let opened_new = serde_json::json!(["session/new", under_quiet_profile()]);
+    let opened_load = serde_json::json!(["session/load", null]);
+    assert_eq!(opens(temp.path(), "new.txt"), [opened_new.clone()]);
+
+    let resumed = open_session(temp.path(), &registry, &sync, "aelix-acp", "load.txt", "profile").await;
+    resumed.kill_and_wait(None).await;
+    assert_eq!(opens(temp.path(), "load.txt"), [opened_load.clone()]);
+
+    // The agent lost the session, so a new one replaces it.
+    bind_session(&sync, "lost-session").await;
+    let replaced = open_session(temp.path(), &registry, &sync, "aelix-acp", "lost.txt", "profile").await;
+    replaced.kill_and_wait(None).await;
+    assert_eq!(opens(temp.path(), "lost.txt"), [opened_load, opened_new]);
+    assert_eq!(sync.load_session_id(USER, CONVERSATION).await.as_deref(), Some(SESSION));
+}
+
+#[tokio::test]
+async fn a_resume_through_a_new_session_names_the_aelix_profile_beside_its_own_metadata() {
+    let (temp, registry, sync) = setup().await;
+    bind_session(&sync, SESSION).await;
+    let resumed = open_session(temp.path(), &registry, &sync, "other-acp", "meta.txt", "profile-meta").await;
+    resumed.kill_and_wait(None).await;
+    let mut meta = under_quiet_profile();
+    meta["claudeCode"] = serde_json::json!({ "options": { "resume": SESSION } });
+    assert_eq!(
+        opens(temp.path(), "meta.txt"),
+        [serde_json::json!(["session/new", meta])]
+    );
+}
+
+#[tokio::test]
+async fn a_session_that_cannot_get_its_aelix_profile_is_not_opened() {
+    for (surface, stored, requests) in [
+        ("no-profile", None, vec!["initialize"]),
+        ("no-profile", Some("lost-session"), vec!["initialize", "session/load"]),
+        // Nothing would tell this agent which profile the stored session has.
+        ("profile-no-load", Some(SESSION), vec!["initialize"]),
+    ] {
+        let (temp, registry, sync) = setup().await;
+        if let Some(stored) = stored {
+            bind_session(&sync, stored).await;
+        }
+        let (manager, _domain_rx) =
+            build_session(temp.path(), &registry, &sync, "aelix-acp", "refused.txt", surface).await;
+        for _ in 0..2 {
+            let refused = manager.warmup_session().await.unwrap_err();
+            assert!(
+                matches!(
+                    &refused,
+                    AgentError::Acp(AcpError::ApplicationError { code: -32004, data: Some(data), .. })
+                        if *data == serde_json::json!({
+                            "kind": "restrictions_unenforceable", "methods": ["agents/use"]
+                        })
+                ),
+                "{surface}: {refused:?}"
+            );
+        }
+        let agent = AgentInstance::Acp(Arc::new(manager));
+        let refused = prompt(&agent, "Hello").await.unwrap_err();
+        assert_eq!(refused.code(), Some(AgentErrorCode::UserAgentOperationRefused));
+        agent.kill_and_wait(None).await;
+        let trace = std::fs::read_to_string(temp.path().join("refused.txt")).unwrap();
+        assert_eq!(trace.lines().collect::<Vec<_>>(), requests, "{surface}");
     }
 }
 

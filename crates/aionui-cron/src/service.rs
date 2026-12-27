@@ -1723,6 +1723,10 @@ impl CronService {
             .as_ref()
             .map(|snapshot| snapshot.assistant_id.trim().to_owned())
             .filter(|value| !value.is_empty());
+        // Without its assistant, a conversation with an Aelix profile leaves only
+        // the agent to go by. A schedule for that agent would run without the
+        // profile, so it gets no assistant and is refused.
+        let has_aelix_profile = extra.get("aelix_profile").is_some();
         let legacy_agent_label = if row.r#type == "aionrs" {
             Some("aionrs".to_owned())
         } else {
@@ -1737,7 +1741,9 @@ impl CronService {
             extra_assistant_id.as_ref(),
             legacy_agent_label,
         ) {
-            (None, None, Some(label)) => self.resolve_assistant_id_for_agent_label(&row.user_id, &label).await,
+            (None, None, Some(label)) if !has_aelix_profile => {
+                self.resolve_assistant_id_for_agent_label(&row.user_id, &label).await
+            }
             _ => None,
         };
         let fallback_assistant_id = match (
@@ -1745,7 +1751,7 @@ impl CronService {
             extra_assistant_id.as_ref(),
             legacy_assistant_id.as_ref(),
         ) {
-            (None, None, None) => self.resolve_default_assistant_id(&row.user_id).await,
+            (None, None, None) if !has_aelix_profile => self.resolve_default_assistant_id(&row.user_id).await,
             _ => None,
         };
         let uses_default_assistant_fallback = fallback_assistant_id.is_some();

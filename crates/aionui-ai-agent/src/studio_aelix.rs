@@ -2,11 +2,11 @@
 
 use std::path::{Path, PathBuf};
 
-use aionui_api_types::{AgentMetadata, AgentSource};
+use aionui_api_types::{AgentMetadata, AgentSource, BUILTIN_AELIX_AGENT_ID};
 use aionui_common::{CommandSpec, EnvVar};
 use serde::Deserialize;
 
-pub(crate) const AGENT_ID: &str = "builtin-aelix";
+pub(crate) const AGENT_ID: &str = BUILTIN_AELIX_AGENT_ID;
 pub(crate) const RUNTIME_UNAVAILABLE: &str = "Studio did not provide a usable Aelix runtime";
 pub(crate) const AGENT_DISABLED: &str = "Builtin Aelix is disabled";
 

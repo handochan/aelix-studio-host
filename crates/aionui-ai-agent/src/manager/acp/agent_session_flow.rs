@@ -8,12 +8,12 @@ use crate::protocol::events::{
     TipsEventData,
 };
 use crate::protocol::send_error::AgentSendError;
-use crate::protocol::session_instructions;
+use crate::protocol::{session_instructions, session_profile};
 use crate::shared_kernel::SessionId as DomainSessionId;
 use crate::types::SendMessageData;
 use agent_client_protocol::schema::v1::{
-    AudioContent, AuthMethod, ContentBlock, ForkSessionRequest, ImageContent, LoadSessionRequest, Meta, PromptRequest,
-    PromptResponse, SessionId, StopReason, Usage, UsageUpdate,
+    AudioContent, AuthMethod, ContentBlock, ForkSessionRequest, ImageContent, LoadSessionRequest, Meta,
+    NewSessionRequest, PromptRequest, PromptResponse, SessionId, StopReason, Usage, UsageUpdate,
 };
 use aionui_api_types::{
     AELIX_EXPECTED_FORK_HEAD, AELIX_FORK_POINT, AgentSource, FORK_HEAD_CHANGED, FORK_POINT_UNAVAILABLE,
@@ -179,6 +179,27 @@ impl AcpAgentManager {
         meta
     }
 
+    /// Every `session/new` of this conversation. With an Aelix profile it names
+    /// the profile or fails: a first open and a replacement of a lost session
+    /// are both refused rather than opened without it.
+    fn new_session_request(&self, meta: Option<Meta>) -> Result<NewSessionRequest, AgentError> {
+        let meta = match &self.params.config.aelix_profile {
+            Some(profile) => {
+                let capabilities = self.protocol.agent_capabilities();
+                Some(
+                    session_profile::require(meta, profile, capabilities.as_ref()).inspect_err(|_| {
+                        warn!(
+                            conversation_id = %self.params.conversation_id,
+                            "The agent takes no Aelix profile at session start; not opening the session without it"
+                        );
+                    })?,
+                )
+            }
+            None => meta,
+        };
+        Ok(self.params.new_session_request().meta(meta))
+    }
+
     /// Establish a fresh ACP session (session/new) and apply desired
     /// mode/model/config via reconcile. Does NOT send a prompt and
     /// does NOT emit Start/Finish — callers wrap that around if needed.
@@ -191,7 +212,7 @@ impl AcpAgentManager {
     async fn open_fresh_session(&self, stale_session_id: Option<&str>) -> Result<String, AgentError> {
         let instructions = self.session_instructions().await;
         let has_instructions = instructions.is_some();
-        let req = self.params.new_session_request().meta(instructions);
+        let req = self.new_session_request(instructions)?;
         let (session_response, legacy_models) = self.protocol.new_session(req).await?;
 
         let sid = session_response.session_id.to_string();
@@ -296,7 +317,7 @@ impl AcpAgentManager {
             claude_code.insert("options".into(), Value::Object(options));
             meta.insert("claudeCode".into(), Value::Object(claude_code));
 
-            let req = self.params.new_session_request().meta(meta);
+            let req = self.new_session_request(Some(meta))?;
             let (new_response, legacy_models) = match self.protocol.new_session(req).await {
                 Ok(r) => r,
                 Err(e) if is_missing_resumed_session(&e, session_id) => {
@@ -415,7 +436,11 @@ impl AcpAgentManager {
 
         // Legacy path: backend advertised neither claude-meta-resume nor
         // session/load. Seed the aggregate with the stored id and let the
-        // caller prompt — matches pre-refactor behaviour.
+        // caller prompt — matches pre-refactor behaviour. Nothing would tell
+        // such an agent which Aelix profile the session runs under.
+        if self.params.config.aelix_profile.is_some() {
+            return Err(session_profile::unenforceable().into());
+        }
         let pending_prelude = self.restore_deferred_prelude(session_id, session_id).await?;
         {
             let mut session = self.session.write().await;
