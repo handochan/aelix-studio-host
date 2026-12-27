@@ -6,6 +6,7 @@ use aionui_realtime::{BroadcastEventBus, ConnectionId, ScopedQueue};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use super::output::WAKE;
 use super::{IncomingFrame, META_KEY, RelayConnection, StandardFrame};
 use crate::protocol::acp_transcript::TranscriptCapture;
 use crate::protocol::bound_approval::{ApprovalContext, BoundApprovals};
@@ -35,7 +36,7 @@ impl Peer {
         relay.negotiate(
             &serde_json::from_value(
                 json!({"protocolVersion":1,"agentInfo":{"name":"aelix-acp","version":"1"},
-                "agentCapabilities":{"_meta":{(META_KEY):{"version":1,"requests":[CALL],"notifications":notifications}}}}),
+                "agentCapabilities":{"_meta":{(META_KEY):{"version":1,"requests":[CALL, WAKE],"notifications":notifications}}}}),
             )
             .unwrap(),
         );
@@ -63,7 +64,7 @@ impl Peer {
         let attempt = self.relay.prepare_open(&mut meta, Some(&SessionId::new("s")));
         let mut echo = meta.unwrap()[META_KEY].clone();
         let binding = echo["bindingId"].as_str().unwrap().to_owned();
-        echo["requests"] = json!([CALL]);
+        echo["requests"] = json!([CALL, WAKE]);
         echo["notifications"] = json!(notifications);
         let meta = json!({(META_KEY):echo});
         self.relay.opened(SessionId::new("s"), attempt, meta.as_object());

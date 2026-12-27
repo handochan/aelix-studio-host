@@ -9,7 +9,6 @@
 //! prompt asked for it, so it must not end up in the stream of a user turn.
 //! The conversation stores it under a host turn of its own and shows it to the
 //! subscribers.
-use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::Mutex;
 
@@ -17,8 +16,10 @@ use agent_client_protocol::schema::v1::{Meta, RequestId, SessionId, SessionNotif
 use aionui_common::normalize_keys_to_snake_case;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 use super::feed::Subscribers;
+use super::questions::Question;
 use super::{LiveBinding, RelayConnection};
 use crate::protocol::events::{AgentStreamEvent, FinishEventData, session_notification_to_events};
 
@@ -28,6 +29,10 @@ const PARENT_CALL: &str = "parentToolCallId";
 /// Dispatched requests that ACP has not answered. The call limits keep a
 /// working peer far below this.
 const MAX_ORIGINS: usize = 256;
+/// Starts a turn of its own, which holds the session at ACP.
+pub(super) const WAKE: &str = "_aelix/session/children/notices";
+/// How often a held prompt looks whether it can go.
+const HOLD_STEP: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// The stream of one turn that an extension request started.
 pub struct NoticeTurn {
@@ -46,6 +51,23 @@ pub struct NoticeTurn {
 pub(super) struct Origin {
     turn: Option<(String, mpsc::UnboundedSender<AgentStreamEvent>)>,
     stored: Option<mpsc::Sender<Infallible>>,
+    wake: bool,
+}
+
+impl Origin {
+    /// ACP refuses prompts and a close until it has answered this request.
+    fn holds_session(&self) -> bool {
+        self.wake || self.turn.is_some()
+    }
+}
+
+/// How the wait of a prompt behind notice turns ended.
+pub(crate) enum Hold {
+    /// No notice turn holds the session. The number of wakes so far tells
+    /// later whether another one came first.
+    Over(u64),
+    Stopped,
+    TooLong,
 }
 
 /// Hands the turns to the one consumer that stores them.
@@ -88,6 +110,23 @@ pub(crate) fn is_nested_call(notification: &SessionNotification) -> bool {
 }
 
 impl LiveBinding {
+    /// Reserve a request whose first byte is on the pipe.
+    pub(super) fn reserve_origin(&mut self, id: &RequestId, stored: Stored, wake: bool) {
+        self.wakes += u64::from(wake);
+        if self.origins.len() < MAX_ORIGINS {
+            let origin = Origin {
+                turn: None,
+                stored,
+                wake,
+            };
+            self.origins.insert(id.clone(), origin);
+        }
+    }
+
+    pub(super) fn notice_turns(&self) -> usize {
+        self.origins.values().filter(|origin| origin.holds_session()).count()
+    }
+
     /// The host turn of the request that `mark` names. The first use starts
     /// it. `None` when the request is unknown or already answered.
     pub(super) fn notice_turn(
@@ -119,23 +158,59 @@ impl RelayConnection {
         self.notice_turns.rx.lock().unwrap().take()
     }
 
-    /// Reserve a request whose first byte is on the pipe.
-    pub(super) fn reserve_origin(origins: &mut HashMap<RequestId, Origin>, id: &RequestId, stored: Stored) {
-        if origins.len() < MAX_ORIGINS {
-            origins.insert(id.clone(), Origin { turn: None, stored });
-        }
-    }
-
     /// ACP answered the request, in time or late. Its turn, if any, is over.
     pub(super) fn end_origin(&self, id: &RequestId) -> bool {
         let mut session = self.session.lock().unwrap();
-        let Some(origin) = session.binding.as_mut().and_then(|live| live.origins.remove(id)) else {
+        let Some(live) = session.binding.as_mut() else {
             return false;
         };
-        if let Some((_, events)) = origin.turn {
+        let Some(origin) = live.origins.remove(id) else {
+            return false;
+        };
+        // ACP does not wait for an answer to its questions any more.
+        if origin.holds_session() && live.notice_turns() == 0 {
+            live.withdraw_questions(Question::is_of_unnamed_notice_turn);
+        }
+        if let Some((turn_id, events)) = origin.turn {
+            live.withdraw_questions(|question| question.is_of(&turn_id));
             let _ = events.send(AgentStreamEvent::Finish(FinishEventData::default()));
         }
         true
+    }
+
+    /// ACP refuses a prompt while a notice turn holds the session. Wait until
+    /// none does, the prompt is stopped or `deadline` has passed.
+    pub(crate) async fn notice_turns_over(
+        &self,
+        sid: &SessionId,
+        deadline: Instant,
+        stopped: impl Fn() -> bool,
+    ) -> Hold {
+        loop {
+            if stopped() {
+                return Hold::Stopped;
+            }
+            let (turns, wakes) = self.wakes(sid);
+            if turns == 0 {
+                return Hold::Over(wakes);
+            }
+            if Instant::now() >= deadline {
+                return Hold::TooLong;
+            }
+            tokio::time::sleep(HOLD_STEP).await;
+        }
+    }
+
+    /// A wake that came after `wakes` can be the reason for a refusal.
+    pub(crate) fn woken_since(&self, sid: &SessionId, wakes: u64) -> bool {
+        let (turns, now) = self.wakes(sid);
+        turns > 0 || now != wakes
+    }
+
+    fn wakes(&self, sid: &SessionId) -> (usize, u64) {
+        let session = self.session.lock().unwrap();
+        let live = session.binding.as_ref().filter(|live| live.session == *sid);
+        live.map_or((0, 0), |live| (live.notice_turns(), live.wakes))
     }
 
     /// Take a scoped update out of the ordinary stream. `None` leaves it

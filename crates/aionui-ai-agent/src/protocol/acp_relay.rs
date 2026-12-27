@@ -39,7 +39,9 @@ pub use idle_stop::ManualStopWait;
 use idle_stop::{IdleCancelFrame, IdleStop};
 
 pub use super::bound_approval::is_manual_card_id;
+pub(super) use feed::Pace;
 pub use feed::Subscribers;
+pub(crate) use output::Hold;
 pub use output::NoticeTurn;
 pub(crate) use output::is_nested_call;
 pub(super) use questions::SUBSCRIBER_OPT_INS;
@@ -156,6 +158,8 @@ struct LiveBinding {
     questions: Vec<Question>,
     /// Dispatched extension requests without an answer.
     origins: HashMap<RequestId, output::Origin>,
+    /// How many wakes this binding has dispatched.
+    wakes: u64,
     children: children::Children,
 }
 
@@ -337,6 +341,7 @@ struct WireRequest {
     started: Arc<AtomicBool>,
     reply: oneshot::Sender<Result<Value, RelayError>>,
     stored: output::Stored,
+    wake: bool,
 }
 
 /// The raw actor line is intercepted outside the ACP SDK's payload tracing.
@@ -532,6 +537,7 @@ impl RelayConnection {
             feed,
             questions: Vec::new(),
             origins: HashMap::new(),
+            wakes: 0,
             children: Default::default(),
         });
     }
@@ -660,6 +666,7 @@ impl RelayConnection {
                 started: started.clone(),
                 reply,
                 stored: Some(stored),
+                wake: request.method == output::WAKE,
             },
         );
         self.pending_changed.notify_one();
@@ -802,7 +809,7 @@ impl RelayConnection {
         let result = write();
         if matches!(result, std::task::Poll::Ready(Ok(bytes)) if bytes > 0) {
             request.started.store(true, Ordering::Release);
-            Self::reserve_origin(&mut live.origins, id, request.stored.take());
+            live.reserve_origin(id, request.stored.take(), request.wake);
         }
         Some(result)
     }

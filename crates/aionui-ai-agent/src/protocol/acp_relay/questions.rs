@@ -37,6 +37,8 @@ pub(super) struct Question {
     rpc_id: RequestId,
     /// Host turn that asks, or empty when none is known.
     turn_id: String,
+    /// A child asks, not the parent itself.
+    child: bool,
     /// The user's prompt waits for the answer. A background child or a notice
     /// turn does not keep the user from writing.
     in_prompt: bool,
@@ -54,6 +56,12 @@ pub(super) struct Question {
 impl Question {
     pub(super) fn is_of(&self, turn_id: &str) -> bool {
         self.turn_id == turn_id
+    }
+
+    /// The parent asks although no prompt runs. That can only be a notice
+    /// turn. ACP does not mark its questions.
+    pub(super) fn is_of_unnamed_notice_turn(&self) -> bool {
+        self.turn_id.is_empty() && !self.child
     }
 }
 
@@ -111,6 +119,7 @@ impl RelayConnection {
         let mark = output::take_mark(&mut request.meta);
         let child = request.tool_call.meta.as_ref().and_then(|meta| meta.get(CHILD));
         let background = child.is_some_and(|child| child["background"] == true);
+        let from_child = child.is_some();
         let mut session = self.session.lock().unwrap();
         let prompt = session.prompt_on_wire().filter(|_| !background);
         let mut in_prompt = prompt.is_some();
@@ -122,7 +131,7 @@ impl RelayConnection {
                 .is_some_and(|methods| !methods.notifications.is_empty());
         let writer = self.approvals.weak_writer();
         let Some(live) = session.binding.as_mut().filter(|live| live.feed.is_some()) else {
-            if child.is_none() && mark.is_none() && !early {
+            if !from_child && mark.is_none() && !early {
                 return false;
             }
             self.refuse_question(rpc_id, "no open session with subscribers");
@@ -172,6 +181,7 @@ impl RelayConnection {
         live.questions.push(Question {
             rpc_id: rpc_id.clone(),
             turn_id,
+            child: from_child,
             in_prompt,
             confirmation,
             tool_call,

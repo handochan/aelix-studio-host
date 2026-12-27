@@ -96,12 +96,14 @@ impl RelayConnection {
         }
     }
 
-    /// Work that goes on without a prompt: running children and questions that
-    /// wait for the operator.
+    /// Work that goes on without a prompt: running children, questions that
+    /// wait for the operator, and notice turns.
     pub(crate) fn background_work(&self) -> usize {
         let session = self.session.lock().unwrap();
         let live = session.binding.as_ref();
-        live.map_or(0, |live| live.children.running() + live.questions.len())
+        live.map_or(0, |live| {
+            live.children.running() + live.questions.len() + live.notice_turns()
+        })
     }
 
     /// The children of the live binding that the Host takes for running, if
@@ -109,7 +111,8 @@ impl RelayConnection {
     pub(crate) fn only_children_run(&self) -> Option<String> {
         let session = self.session.lock().unwrap();
         let live = session.binding.as_ref()?;
-        (live.children.running() > 0 && live.questions.is_empty()).then(|| live.id.clone())
+        let others = live.questions.len() + live.notice_turns();
+        (live.children.running() > 0 && others == 0).then(|| live.id.clone())
     }
 
     /// ACP listed all children of `epoch`. Whatever it does not list as

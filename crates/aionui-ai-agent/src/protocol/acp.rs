@@ -76,6 +76,12 @@ fn build_legacy_set_model_params(session_id: &str, model_id: &str) -> serde_json
 /// dropped/absent response self-heals via retry.
 const CONFIG_RPC_TIMEOUT_SECS: u64 = 10;
 
+/// How long a prompt waits behind notice turns. ACP ends a turn after ten
+/// minutes itself.
+const PROMPT_HOLD: std::time::Duration = std::time::Duration::from_secs(600);
+/// ACP answers this while a turn holds the session.
+const SESSION_BUSY: i32 = -32000;
+
 /// Client identity reported in the ACP `initialize` handshake (`clientInfo`).
 ///
 /// Always send non-empty name/version: regression protection for upstream #3326.
@@ -446,6 +452,44 @@ impl AcpProtocol {
     /// Blocks until the agent returns a `PromptResponse` (turn completed).
     /// Streaming events arrive via the `event_tx` broadcast channel.
     pub async fn prompt(
+        &self,
+        req: PromptRequest,
+        turn_id: Option<&str>,
+        hidden: Option<&CaptureGuard<'_, HiddenInputStage>>,
+        gate: &crate::types::TurnDispatch,
+    ) -> Result<Option<PromptResponse>, AcpError> {
+        if !self.relay.candidate {
+            return self.prompt_once(req, turn_id, hidden, gate).await;
+        }
+        // ACP refuses a prompt while a notice turn holds the session, before
+        // it does anything with it. So the prompt waits here, and goes again
+        // if a wake was faster.
+        let deadline = tokio::time::Instant::now() + PROMPT_HOLD;
+        loop {
+            let hold = self
+                .relay
+                .notice_turns_over(&req.session_id, deadline, || gate.is_stopped());
+            let wakes = match hold.await {
+                acp_relay::Hold::Over(wakes) => wakes,
+                acp_relay::Hold::Stopped => return Ok(None),
+                acp_relay::Hold::TooLong => {
+                    return Err(AcpError::ApplicationError {
+                        code: SESSION_BUSY,
+                        message: "Session is busy".into(),
+                        data: None,
+                    });
+                }
+            };
+            let result = self.prompt_once(req.clone(), turn_id, hidden, gate).await;
+            let refused = matches!(result, Err(AcpError::ApplicationError { code: SESSION_BUSY, .. }));
+            if !refused || !self.relay.woken_since(&req.session_id, wakes) {
+                return result;
+            }
+            info!(turn_id, "The prompt goes again after a notice turn that came first");
+        }
+    }
+
+    async fn prompt_once(
         &self,
         req: PromptRequest,
         turn_id: Option<&str>,
@@ -1085,9 +1129,11 @@ async fn run_sdk_background(
     let stdout = FramedRead::new(stdout, acp_relay::PeerLines::new(relay.clone()));
     let (raw_incoming, drain_stdout) = if candidate {
         let stdout = Arc::new(tokio::sync::Mutex::new(stdout));
-        let incoming = futures_util::stream::unfold(stdout.clone(), |stdout| async move {
+        let pace = acp_relay::Pace::new(relay.clone());
+        let incoming = futures_util::stream::unfold((stdout.clone(), pace), |(stdout, mut pace)| async move {
+            pace.let_sockets_send().await;
             let line = stdout.lock().await.next().await?;
-            Some((line, stdout))
+            Some((line, (stdout, pace)))
         });
         (futures_util::future::Either::Left(incoming), Some(stdout))
     } else {

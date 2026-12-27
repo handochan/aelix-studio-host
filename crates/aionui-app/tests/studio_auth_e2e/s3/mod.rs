@@ -70,14 +70,19 @@ impl Rig {
     }
 
     async fn prompt_with(&self, conversation: &Conversation, agent: &mut Agent, text: &str) -> (String, Value) {
+        let turn = self.write(conversation, text).await;
+        (turn, agent.call("session/prompt").await)
+    }
+
+    /// Send a user message and return its host turn.
+    async fn write(&self, conversation: &Conversation, text: &str) -> String {
         let url = format!("{}/messages", conversation.root);
         let request = self.desktop(reqwest::Method::POST, &url).json(&json!({"content":text}));
         let response = request.send().await.unwrap();
         let status = response.status();
         let body: Value = response.json().await.unwrap();
         assert!(status.is_success(), "{status}: {body}");
-        let prompt = agent.call("session/prompt").await;
-        (body["data"]["turn_id"].as_str().unwrap().to_owned(), prompt)
+        body["data"]["turn_id"].as_str().unwrap().to_owned()
     }
 
     /// Returns once no user turn holds the conversation.

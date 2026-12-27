@@ -26,8 +26,8 @@ const IN_FLIGHT: usize = 8;
 /// Frames that may wait for the slowest socket before the writer pauses.
 const BACKLOG: usize = SCOPED_QUEUE_FRAMES / 4;
 const PAUSE: Duration = Duration::from_millis(2);
-/// How long one full socket may hold up the others before its queue decides.
-const PATIENCE: Duration = Duration::from_millis(250);
+/// How long a slow socket may hold up one turn before its queue decides.
+const PATIENCE: Duration = Duration::from_secs(2);
 
 pub(crate) struct NoticeWriter {
     pub conversation_id: String,
@@ -84,17 +84,16 @@ impl NoticeWriter {
         .with_turn_completion(false);
         let (tx, rx) = broadcast::channel(2 * IN_FLIGHT);
         let feed = async move {
-            let mut patient = true;
+            let mut patience = PATIENCE;
             while let Some(event) = events.recv().await {
                 // The writer must miss nothing, and a burst must not cost a
                 // working socket its subscription.
                 while tx.len() >= IN_FLIGHT && tx.receiver_count() > 0 {
                     tokio::time::sleep(PAUSE).await;
                 }
-                patient = patient || subscribers.backlog() < BACKLOG;
-                if patient {
-                    patient = tokio::time::timeout(PATIENCE, drained(&subscribers)).await.is_ok();
-                }
+                let waiting = tokio::time::Instant::now();
+                let _ = tokio::time::timeout(patience, drained(&subscribers)).await;
+                patience = patience.saturating_sub(waiting.elapsed());
                 if tx.send(event).is_err() {
                     break;
                 }

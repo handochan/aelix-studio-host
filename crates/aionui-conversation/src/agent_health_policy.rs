@@ -36,7 +36,10 @@ impl AgentHealthPolicy {
         }
 
         let error_code = outcome.terminal.code();
-        if working && error_code != Some(AgentErrorCode::UserAgentSessionNotFound) {
+        // A busy agent refused the prompt before it did anything.
+        if error_code == Some(AgentErrorCode::UserAgentBusy)
+            || (working && error_code != Some(AgentErrorCode::UserAgentSessionNotFound))
+        {
             return AgentHealthAction::Keep;
         }
         AgentHealthAction::EvictAcpTask {
@@ -93,6 +96,17 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_busy_agent_is_kept() {
+        let outcome = error_outcome(Some(AgentErrorCode::UserAgentBusy));
+        for lifecycle in [RuntimeLifecycleState::Active, RuntimeLifecycleState::Cancelling] {
+            assert_eq!(
+                AgentHealthPolicy::decide(AgentType::Acp, &outcome, lifecycle, false),
+                AgentHealthAction::Keep
+            );
+        }
     }
 
     #[test]

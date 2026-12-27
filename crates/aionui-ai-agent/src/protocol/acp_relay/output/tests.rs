@@ -11,10 +11,14 @@ use crate::protocol::acp_relay::{DEADLINE, RelayCall, RelayError, RelayWriteAdmi
 impl Peer {
     /// Dispatch one extension request, as far as its first byte on the pipe.
     fn dispatches(&self, id: &str) -> RelayCall {
+        self.dispatches_method(id, CALL)
+    }
+
+    fn dispatches_method(&self, id: &str, method: &str) -> RelayCall {
         let id = RequestId::Str(id.into());
         let request = AcpExtensionRequest {
             binding_id: self.relay.binding_id().unwrap(),
-            method: CALL.into(),
+            method: method.into(),
             payload: Default::default(),
         };
         let admission = RelayWriteAdmission::new(None, Instant::now() + DEADLINE, |write| write());
@@ -226,6 +230,59 @@ async fn stop_finds_the_session_of_an_unanswered_request() {
     peer.answers("wake");
     assert!(peer.relay.notice_session("").is_none());
     assert!(peer.relay.notice_session(&turn.turn_id).is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_prompt_waits_until_no_notice_turn_holds_the_session() {
+    let peer = Peer::subscribed();
+    let sid = SessionId::new("s");
+    let limit = || Instant::now() + DEADLINE;
+    // An ordinary request does not hold the session, unless a turn comes of it.
+    let _list = peer.dispatches("list");
+    assert_eq!(peer.relay.background_work(), 0);
+    let over = peer.relay.notice_turns_over(&sid, limit(), || false).await;
+    assert!(matches!(over, Hold::Over(0)));
+
+    let _wake = peer.dispatches_method("wake", WAKE);
+    assert_eq!(peer.relay.background_work(), 1);
+    assert!(peer.relay.woken_since(&sid, 0));
+    let too_long = peer.relay.notice_turns_over(&sid, limit(), || false).await;
+    assert!(matches!(too_long, Hold::TooLong));
+    let stopped = peer.relay.notice_turns_over(&sid, limit(), || true).await;
+    assert!(matches!(stopped, Hold::Stopped));
+    let (over, ()) = tokio::join!(peer.relay.notice_turns_over(&sid, limit(), || false), async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        peer.answers("wake");
+    });
+    assert!(matches!(over, Hold::Over(1)));
+    // It has ended, and still explains a refusal that came meanwhile.
+    assert!(peer.relay.woken_since(&sid, 0));
+    assert!(!peer.relay.woken_since(&sid, 1));
+    assert!(!peer.updates(text("a"), Some("list")));
+    assert_eq!(peer.relay.background_work(), 1);
+    peer.relay.invalidate();
+    assert_eq!(peer.relay.background_work(), 0);
+}
+
+/// ACP marks the updates of a notice turn, but not its questions.
+#[tokio::test]
+async fn the_parents_questions_end_with_the_notice_turn() {
+    let mut peer = Peer::subscribed();
+    let _wake = peer.dispatches_method("wake", WAKE);
+    let ask = |id: &str, child: bool| {
+        let mut tool = json!({"toolCallId":"call","title":"bash"});
+        if child {
+            tool["_meta"] = json!({"aelix/child":{"id":"sub-a","background":true}});
+        }
+        json!({"jsonrpc":"2.0","id":id,"method":"session/request_permission","params":{"sessionId":"s",
+            "toolCall":tool,"options":[{"optionId":"allow-once","name":"Allow once","kind":"allow_once"}]}})
+    };
+    peer.says(ask("parent", false));
+    peer.says(ask("child", true));
+    assert!(matches!(&peer.relay.questions()[..], [(_, false), (_, false)]));
+    peer.answers("wake");
+    assert_eq!(peer.replies()[0]["id"], "parent");
+    assert_eq!(peer.relay.questions().len(), 1);
 }
 
 #[tokio::test]

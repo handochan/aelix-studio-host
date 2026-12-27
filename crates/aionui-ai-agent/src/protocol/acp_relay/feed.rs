@@ -4,9 +4,10 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use aionui_api_types::WebSocketMessage;
-use aionui_realtime::{ConnectionId, EventBroadcaster, ScopedFeed, ScopedQueue, SubscribeError};
+use aionui_realtime::{ConnectionId, EventBroadcaster, SCOPED_QUEUE_FRAMES, ScopedFeed, ScopedQueue, SubscribeError};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
@@ -38,6 +39,47 @@ impl EventBroadcaster for Subscribers {
         event.data["bindingId"] = json!(self.binding);
         self.sockets
             .publish(json!({"name":event.name,"data":event.data}).to_string());
+    }
+}
+
+/// Lets the sockets send while the reader works through a burst of lines.
+/// Their tasks can share its worker thread, and then only a pause of the
+/// reader gives them a turn before their queues overflow.
+pub(crate) struct Pace {
+    relay: Arc<RelayConnection>,
+    patience: Duration,
+}
+
+impl Pace {
+    /// Frames that may wait before the reader pauses.
+    const BACKLOG: usize = SCOPED_QUEUE_FRAMES / 2;
+    const YIELDS: usize = 64;
+    const STEP: Duration = Duration::from_millis(1);
+    /// For a socket that takes nothing. It gets this time again once it has
+    /// caught up.
+    const PATIENCE: Duration = Duration::from_millis(100);
+
+    pub(crate) fn new(relay: Arc<RelayConnection>) -> Self {
+        Self {
+            relay,
+            patience: Self::PATIENCE,
+        }
+    }
+
+    pub(crate) async fn let_sockets_send(&mut self) {
+        let mut yields = 0;
+        while self.relay.backlog() >= Self::BACKLOG {
+            if yields < Self::YIELDS {
+                yields += 1;
+                tokio::task::yield_now().await;
+            } else if self.patience.is_zero() {
+                return;
+            } else {
+                self.patience = self.patience.saturating_sub(Self::STEP);
+                tokio::time::sleep(Self::STEP).await;
+            }
+        }
+        self.patience = Self::PATIENCE;
     }
 }
 
@@ -125,6 +167,13 @@ impl ExtensionFeed {
 }
 
 impl RelayConnection {
+    /// Frames that wait for the slowest subscriber of the live binding.
+    fn backlog(&self) -> usize {
+        let session = self.session.lock().unwrap();
+        let feed = session.binding.as_ref().and_then(|live| live.feed.as_ref());
+        feed.map_or(0, |feed| feed.subscribers.backlog())
+    }
+
     /// The subscribers of the live binding, if it can have any.
     pub(crate) fn subscribers(&self) -> Option<Subscribers> {
         let session = self.session.lock().unwrap();
