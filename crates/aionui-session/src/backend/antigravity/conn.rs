@@ -109,6 +109,22 @@ fn final_turn_text(is_error: bool, result_text: &str, buffered: &str) -> Option<
         .filter(|t| !t.is_empty())
 }
 
+/// The error of a run that exited without its `result` frame.
+///
+/// Raw stderr can hold prompts, file contents or keys, so only a line the
+/// shared allowlist accepts leaves the backend (as in
+/// `adapter::redact_exit_stderr`); other output is reported as the bare exit.
+/// No output stays no error: a cancelled run ends this way too.
+fn unfinished_turn_text(exit: Option<std::process::ExitStatus>, stderr: &str) -> String {
+    if stderr.trim().is_empty() {
+        return String::new();
+    }
+    aionui_common::error_extract::extract_error_message(stderr).unwrap_or_else(|| match exit {
+        Some(status) => format!("agy exited before the turn finished ({status})"),
+        None => "agy exited before the turn finished".to_owned(),
+    })
+}
+
 /// Append one `text_delta` to the turn's buffered reply, collapsing the
 /// U+FFFD run agy leaves at the join.
 ///
@@ -846,7 +862,8 @@ impl AntigravitySessionBackend {
                         result_text: if ok {
                             String::new()
                         } else {
-                            proc.peek_stderr_tail(20).await
+                            let stderr = proc.peek_stderr_tail(crate::adapter::STDERR_PEEK_LINES).await;
+                            unfinished_turn_text(exit, &stderr)
                         },
                         epoch: 0,
                         outcome: if ok { TurnOutcome::EndTurn } else { TurnOutcome::Failed },
@@ -1201,6 +1218,69 @@ mod tests {
             content: vec![ContentBlock::Text(text.to_owned())],
             metadata: CommandMeta::default(),
         }
+    }
+
+    #[test]
+    fn unfinished_turn_text_reports_only_allowlisted_stderr() {
+        assert_eq!(unfinished_turn_text(None, " \n"), "");
+        assert_eq!(
+            unfinished_turn_text(None, "prompt: HOST90_STDERR_CANARY"),
+            "agy exited before the turn finished"
+        );
+        assert_eq!(
+            unfinished_turn_text(
+                None,
+                "key: HOST90_STDERR_CANARY\nERROR upstream: rate limit exceeded\nHOST90_STDERR_CANARY"
+            ),
+            "rate limit exceeded"
+        );
+    }
+
+    /// Host #90: the error of a turn that ends without a `result` frame goes to
+    /// Studio and its history. It must not quote what agy wrote to stderr.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_crashed_turn_does_not_report_raw_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let exit = dir.path().join("exit");
+        // The child exits only after the drain has read its stderr.
+        let script = r#"echo "prompt: HOST90_STDERR_CANARY" >&2; until [ -e "$0" ]; do sleep 0.02; done; exit 3"#;
+        let child = Arc::new(
+            aionui_process::ManagedProcess::spawn(
+                CommandSpec {
+                    command: "/bin/sh".into(),
+                    args: vec!["-c".into(), script.into(), exit.to_string_lossy().into_owned()],
+                    cwd: None,
+                    env: vec![],
+                },
+                &[],
+            )
+            .await
+            .unwrap(),
+        );
+        let b = backend_for_permissions().await;
+        let mut events = b.event_tx.subscribe();
+        b.spawn_reader(Arc::clone(&child), 1);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !child.peek_stderr_tail(1).await.contains("HOST90_STDERR_CANARY") {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            std::fs::write(&exit, "").unwrap();
+            loop {
+                if let SessionEvent::TurnResult {
+                    is_error, result_text, ..
+                } = events.recv().await.unwrap().event
+                {
+                    break (is_error, result_text);
+                }
+            }
+        })
+        .await
+        .expect("the crashed turn settles");
+        assert_eq!(
+            result,
+            (true, "agy exited before the turn finished (exit status: 3)".to_owned())
+        );
     }
 
     #[tokio::test]
