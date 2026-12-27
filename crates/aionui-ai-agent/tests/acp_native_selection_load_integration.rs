@@ -281,13 +281,20 @@ async fn build_session(
         AcpBuildExtra {
             current_model_id: Some("fixture/one".into()),
             thought_level: Some("low".into()),
-            preset_context: (load_surface != "no-rules").then(|| "Fixture conversation rules".into()),
+            preset_context: match load_surface {
+                "no-rules" => None,
+                "oversized-instructions" => Some(oversized_rules()),
+                _ => Some("Fixture conversation rules".into()),
+            },
             fork: load_surface.starts_with("fork-").then(|| aionui_api_types::ForkSpec {
                 parent_conversation_id: "parent".into(),
                 parent_message_id: "message".into(),
                 parent_session_id: "parent-session".into(),
                 last_turn_id: None,
-                expected_native_head: load_surface.starts_with("fork-point").then(|| "entry".into()),
+                expected_native_head: match load_surface {
+                    "fork-instructions" => Some("parent-turn".into()),
+                    _ => load_surface.starts_with("fork-point").then(|| "entry".into()),
+                },
                 native_point: load_surface.starts_with("fork-point").then(|| {
                     aionui_api_types::NativeForkPoint::Entry {
                         native_session_id: "native".into(),
@@ -303,14 +310,6 @@ async fn build_session(
         false,
     )
     .await;
-    let mut params = params;
-    match load_surface {
-        "oversized-instructions" => params.preset_context = Some(oversized_rules()),
-        "fork-instructions" => {
-            params.config.fork.as_mut().unwrap().expected_native_head = Some("parent-turn".into());
-        }
-        _ => {}
-    }
     let skills = Arc::new(aionui_extension::resolve_skill_paths(directory, directory));
     let (manager, domain_rx, _notifications) = AcpAgentManager::build(
         Arc::new(params),
@@ -1186,27 +1185,25 @@ async fn rules_travel_with_every_open_and_prompts_stay_verbatim_when_the_agent_t
 }
 
 #[tokio::test]
-async fn a_guarded_fork_carries_the_rules_beside_its_head_reference() {
-    let (temp, registry, sync) = setup().await;
-    let fork = open_session(
-        temp.path(),
-        &registry,
-        &sync,
-        "aelix-acp",
-        "fork.txt",
-        "fork-instructions",
-    )
-    .await;
-    prompt(&fork, "In the fork").await.unwrap();
-    fork.kill_and_wait(None).await;
-    assert_eq!(
-        opens(temp.path(), "fork.txt"),
-        [serde_json::json!(["session/fork", {
-            "aelix/sessionInstructions": { "version": 1, "text": RULES },
-            "aelix/expectedHead": "parent-turn",
-        }])]
-    );
-    assert_eq!(prompt_trace(temp.path(), "fork.txt"), ["In the fork"]);
+async fn a_guarded_fork_carries_the_rules_beside_its_native_reference() {
+    let point = serde_json::json!({ "nativeSessionId": "native", "entryId": "entry" });
+    for (surface, key, reference) in [
+        ("fork-instructions", "aelix/expectedHead", "parent-turn".into()),
+        ("fork-point-instructions", "aelix/forkPoint", point),
+    ] {
+        let (temp, registry, sync) = setup().await;
+        let fork = open_session(temp.path(), &registry, &sync, "aelix-acp", "fork.txt", surface).await;
+        prompt(&fork, "In the fork").await.unwrap();
+        fork.kill_and_wait(None).await;
+        assert_eq!(
+            opens(temp.path(), "fork.txt"),
+            [serde_json::json!(["session/fork", {
+                "aelix/sessionInstructions": { "version": 1, "text": RULES },
+                key: reference,
+            }])]
+        );
+        assert_eq!(prompt_trace(temp.path(), "fork.txt"), ["In the fork"]);
+    }
 }
 
 #[tokio::test]

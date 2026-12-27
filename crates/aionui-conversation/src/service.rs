@@ -41,8 +41,8 @@ use aionui_db::{
     AgentBindingResolution, ConversationFilters, ConversationRowUpdate, CreateAcpSessionParams, IAcpSessionRepository,
     IAgentMetadataRepository, IAssistantDefinitionRepository, IAssistantOverlayRepository,
     IAssistantPreferenceRepository, IConversationRepository, IMcpServerRepository, IProviderRepository,
-    MessagePageCursor, MessagePageDirection, MessagePageParams, NativeForkReference, SaveRuntimeStateParams,
-    UpsertConversationAssistantSnapshotParams, resolve_agent_binding_from_rows,
+    MessagePageCursor, MessagePageDirection, MessagePageParams, MessageRowUpdate, NativeForkReference,
+    SaveRuntimeStateParams, UpsertConversationAssistantSnapshotParams, resolve_agent_binding_from_rows,
 };
 use aionui_extension::AssistantRuleDispatcher;
 use aionui_mcp::{AcpMcpCapabilities, parse_acp_mcp_capabilities};
@@ -3293,7 +3293,7 @@ impl ConversationService {
             .rows_with_injected_rules(user_id, conversation, &history.items)
             .await?
         {
-            let repaired = aionui_db::MessageRowUpdate {
+            let repaired = MessageRowUpdate {
                 content: Some(content),
                 ..Default::default()
             };

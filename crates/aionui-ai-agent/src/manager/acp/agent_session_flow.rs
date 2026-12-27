@@ -485,7 +485,7 @@ impl AcpAgentManager {
             }
             let point = serde_json::to_value(point)
                 .map_err(|error| AgentError::internal(format!("Failed to serialize the fork point: {error}")))?;
-            req = req.meta(serde_json::Map::from_iter([(AELIX_FORK_POINT.to_owned(), point)]));
+            meta.get_or_insert_default().insert(AELIX_FORK_POINT.to_owned(), point);
         } else if requires_head || is_aelix || fork.expected_native_head.is_some() {
             let expected = fork
                 .expected_native_head
@@ -576,7 +576,7 @@ impl AcpAgentManager {
                 return Ok(());
             }
         }
-        let rows = match super::transcript_display::project(snapshot, conversation_id) {
+        let mut rows = match super::transcript_display::project(snapshot, conversation_id) {
             Ok(rows) => rows,
             Err(reason) => {
                 warn!(
@@ -592,7 +592,6 @@ impl AcpAgentManager {
         };
         let user_id = &self.params.user_id;
         let preset_context = self.params.preset_context.as_deref();
-        let mut rows = rows;
         for row in &mut rows {
             let changed = without_injected_rules(repo.as_ref(), user_id, preset_context, &row.message)
                 .await

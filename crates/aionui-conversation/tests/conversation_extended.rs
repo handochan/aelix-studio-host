@@ -1244,7 +1244,7 @@ async fn rules_that_an_earlier_release_stored_from_a_replay_stay_hidden_in_a_for
             &agent.agent_id,
             &UpdateAgentHandshakeParams {
                 agent_capabilities: Some(Some(
-                    r#"{"session_capabilities":{"fork":{"_meta":{"aelix/expectedHead":1}}}}"#,
+                    r#"{"session_capabilities":{"fork":{"_meta":{"aelix/expectedHead":1,"aelix/forkPoint":1}}}}"#,
                 )),
                 ..Default::default()
             },
@@ -1260,17 +1260,21 @@ async fn rules_that_an_earlier_release_stored_from_a_replay_stay_hidden_in_a_for
 
     let first = format!("{RULES}Compare the reports");
     let copied = format!("{RULES}Why is this shown?");
-    let sent = ["Compare the reports", PASTED, &copied];
+    let sent = ["Compare the reports", "Done", PASTED, &copied];
+    let row = |conversation: &str, index: usize, text: &str| MessageRow {
+        id: format!("{conversation}-{index}"),
+        content: json!({ "content": text }).to_string(),
+        position: Some(if text == "Done" { "left" } else { "right" }.into()),
+        ..make_message(conversation, "", index as i64)
+    };
     // An earlier release stored a replay as the agent returned it.
-    let replay = async |conversation: &str| {
-        let rows = [&first, PASTED, &copied]
-            .into_iter()
+    let replay = async |conversation: &str, count: usize| {
+        let stored = [first.as_str(), "Done", PASTED, &copied];
+        let rows = stored[..count]
+            .iter()
             .enumerate()
-            .map(|(index, stored)| AcpTranscriptRow {
-                message: MessageRow {
-                    content: json!({ "content": stored }).to_string(),
-                    ..make_message(conversation, "", 0)
-                },
+            .map(|(index, text)| AcpTranscriptRow {
+                message: row(conversation, index, text),
                 native: Some(NativeMessageKey {
                     session_id: format!("native-{conversation}"),
                     entry_id: format!("entry-{index}"),
@@ -1281,32 +1285,34 @@ async fn rules_that_an_earlier_release_stored_from_a_replay_stay_hidden_in_a_for
             .await
             .unwrap();
     };
-    let assert_shows_what_was_sent = async |conversation: &str| {
+    let assert_shows = async |conversation: &str, expected: &[&str]| {
         let page = svc
             .list_messages(USER_ID, conversation, ListMessagesQuery::default())
             .await
             .unwrap();
         let shown: Vec<_> = page.items.iter().map(|item| &item.content["content"]).collect();
-        assert_eq!(shown, sent);
-        page.items.last().unwrap().id.clone()
+        assert_eq!(shown, expected);
+        page.items.into_iter().map(|item| item.id).collect::<Vec<_>>()
     };
     for (index, text) in sent.into_iter().enumerate() {
-        let message = MessageRow {
-            content: json!({ "content": text }).to_string(),
-            backend_turn_id: Some("head".into()),
-            ..make_message(&parent.id, "", index as i64)
+        let typed = MessageRow {
+            id: format!("typed-{index}"),
+            ..row(&parent.id, index, text)
         };
-        repo.insert_message(USER_ID, &message).await.unwrap();
+        repo.insert_message(USER_ID, &typed).await.unwrap();
     }
-    replay(&parent.id).await;
-    let head = assert_shows_what_was_sent(&parent.id).await;
 
-    // Nothing has loaded the parent's session yet, which would repair its rows.
-    let fork = svc.fork(USER_ID, &parent.id, fork_req(&head)).await.unwrap();
-    assert_shows_what_was_sent(&fork.id).await;
-    // The fork's own session has the same stored prompts.
-    replay(&fork.id).await;
-    assert_shows_what_was_sent(&fork.id).await;
+    // Fork at an earlier reply and at the end, both before anything loads the
+    // parent's session, which would repair its rows.
+    for count in [2, sent.len()] {
+        replay(&parent.id, sent.len()).await;
+        let ids = assert_shows(&parent.id, &sent).await;
+        let fork = svc.fork(USER_ID, &parent.id, fork_req(&ids[count - 1])).await.unwrap();
+        assert_shows(&fork.id, &sent[..count]).await;
+        // The fork's own session has the same stored prompts.
+        replay(&fork.id, count).await;
+        assert_shows(&fork.id, &sent[..count]).await;
+    }
 }
 
 #[tokio::test]
