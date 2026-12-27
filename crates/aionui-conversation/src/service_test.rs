@@ -6596,6 +6596,12 @@ async fn only_a_failure_and_never_a_refused_session_marks_the_agent_unavailable(
         message: "ACP request failed".into(),
         data: Some(json!({ "kind": "profile_unavailable", "profile": "quiet" })),
     };
+    // Another process, such as the terminal, has the session open.
+    let locked = || AcpError::ApplicationError {
+        code: -33001,
+        message: "ACP request failed".into(),
+        data: Some(json!({ "kind": "session_locked" })),
+    };
     let failed = || AcpError::ApplicationError {
         code: -33002,
         message: "ACP request failed".into(),
@@ -6604,6 +6610,8 @@ async fn only_a_failure_and_never_a_refused_session_marks_the_agent_unavailable(
     for (error, while_sending, expected) in [
         (refused(), false, None),
         (refused(), true, None),
+        (locked(), false, None),
+        (locked(), true, None),
         (failed(), false, Some("session_build_failed")),
         (failed(), true, Some("session_send_failed")),
     ] {

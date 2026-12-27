@@ -828,9 +828,9 @@ fn turn_attempt_error_message(summary: &TurnAttemptSummary) -> Option<String> {
     })
 }
 
-/// An agent that refuses to open one session, for example because the session's
-/// Aelix profile changed, still works. Marking it offline would make every other
-/// assistant that runs it unavailable.
+/// An agent that refuses to open one session still works: the session's Aelix
+/// profile changed, for example, or a terminal has the session open. Marking the
+/// agent offline would make every other assistant that runs it unavailable.
 async fn record_agent_failure_unless_refused(
     service: &ConversationService,
     user_id: &str,
@@ -838,7 +838,8 @@ async fn record_agent_failure_unless_refused(
     code: &str,
     error: &AgentSendError,
 ) {
-    if !error.is_acp_session_open_refusal() {
+    let locked = error.code() == Some(AgentErrorCode::UserAgentSessionLocked);
+    if !locked && !error.is_acp_session_open_refusal() {
         record_agent_session_failure(service, user_id, agent_id, code, &send_error_display_message(error)).await;
     }
 }
