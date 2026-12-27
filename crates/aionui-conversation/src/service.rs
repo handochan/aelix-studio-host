@@ -8,6 +8,7 @@ use aionui_ai_agent::types::BuildTaskOptions;
 use aionui_ai_agent::{
     ActiveLeaseRegistry, AgentAvailabilityFeedbackPort, AgentError, AgentInstance, AgentSendError, IWorkerTaskManager,
     RuntimeTokenScope, RuntimeTokenService, TEAM_RUNTIME_TOKEN_SESSION_GENERATION, ViewDeparture,
+    without_injected_rules,
 };
 
 use crate::message_cursor::{decode_message_cursor, encode_message_cursor};
@@ -40,7 +41,7 @@ use aionui_db::{
     AgentBindingResolution, ConversationFilters, ConversationRowUpdate, CreateAcpSessionParams, IAcpSessionRepository,
     IAgentMetadataRepository, IAssistantDefinitionRepository, IAssistantOverlayRepository,
     IAssistantPreferenceRepository, IConversationRepository, IMcpServerRepository, IProviderRepository,
-    MessagePageCursor, MessagePageDirection, MessagePageParams, SaveRuntimeStateParams,
+    MessagePageCursor, MessagePageDirection, MessagePageParams, MessageRowUpdate, SaveRuntimeStateParams,
     UpsertConversationAssistantSnapshotParams, resolve_agent_binding_from_rows,
 };
 use aionui_extension::AssistantRuleDispatcher;
@@ -2893,6 +2894,10 @@ impl ConversationService {
             });
         };
 
+        if parent.r#type == AgentType::Acp.serde_name() {
+            self.repair_injected_rules(user_id, &parent).await?;
+        }
+
         // ── All checks passed: build the fork row ──────────────────────
         let new_id = generate_short_id();
         let now = now_ms();
@@ -3206,6 +3211,60 @@ fn message_locator_count(query: &ListMessagesQuery) -> usize {
 }
 
 impl ConversationService {
+    /// The rows that an earlier release stored from a replay with the Host's rules
+    /// still in front of the prompt: their indexes, and their content without the
+    /// rules. The next load of the session repairs such rows, but Studio can show
+    /// and fork the conversation before that.
+    async fn rows_with_injected_rules(
+        &self,
+        user_id: &str,
+        conversation: &ConversationRow,
+        rows: &[MessageRow],
+    ) -> Result<Vec<(usize, String)>, ConversationError> {
+        let extra: serde_json::Value = serde_json::from_str(&conversation.extra).unwrap_or_default();
+        let preset_context = extra["preset_context"].as_str().map(str::trim);
+        let repo = self.conversation_repo.as_ref();
+        let mut changed = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            if let Some(content) = without_injected_rules(repo, user_id, preset_context, row).await? {
+                changed.push((index, content));
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Repair the stored rows of a conversation as the next load of its session would.
+    ///
+    /// A fork needs this first. The copies become its own record, which cannot tell
+    /// the Host's rules from text that the user sent.
+    async fn repair_injected_rules(
+        &self,
+        user_id: &str,
+        conversation: &ConversationRow,
+    ) -> Result<(), ConversationError> {
+        let everything = MessagePageParams {
+            limit: u32::MAX,
+            direction: MessagePageDirection::InitialLatest,
+        };
+        let history = self
+            .conversation_repo
+            .list_messages_page(user_id, &conversation.id, &everything)
+            .await?;
+        for (index, content) in self
+            .rows_with_injected_rules(user_id, conversation, &history.items)
+            .await?
+        {
+            let repaired = MessageRowUpdate {
+                content: Some(content),
+                ..Default::default()
+            };
+            self.conversation_repo
+                .update_message(user_id, &conversation.id, &history.items[index].id, &repaired)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// List messages for a conversation with cursor-based pagination.
     pub async fn list_messages(
         &self,
@@ -3214,7 +3273,8 @@ impl ConversationService {
         query: ListMessagesQuery,
     ) -> Result<MessageListResponse, ConversationError> {
         // Verify conversation exists and belongs to user
-        self.conversation_repo
+        let conversation = self
+            .conversation_repo
             .get(user_id, conversation_id)
             .await?
             .ok_or_else(|| ConversationError::NotFound {
@@ -3243,10 +3303,18 @@ impl ConversationService {
         };
         let compact_content = matches!(query.content_mode.as_deref(), Some("compact"));
 
-        let page = self
+        let mut page = self
             .conversation_repo
             .list_messages_page(user_id, conversation_id, &MessagePageParams { limit, direction })
             .await?;
+        if conversation.r#type == AgentType::Acp.serde_name() {
+            for (index, content) in self
+                .rows_with_injected_rules(user_id, &conversation, &page.items)
+                .await?
+            {
+                page.items[index].content = content;
+            }
+        }
 
         let mut compacted_count = 0usize;
         let mut total_original_content_bytes = 0usize;

@@ -351,6 +351,10 @@ impl IConversationRepository for SqliteConversationRepository {
         acp_transcript::bind_hidden_input(&self.pool, user_id, conversation_id, message_id, native).await
     }
 
+    async fn acp_input_was_submitted(&self, user_id: &str, conversation_id: &str, text: &str) -> Result<bool, DbError> {
+        acp_transcript::input_was_submitted(&self.pool, user_id, conversation_id, text).await
+    }
+
     async fn apply_acp_transcript(
         &self,
         user_id: &str,
