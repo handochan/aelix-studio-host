@@ -169,6 +169,17 @@ mod tests {
         ));
     }
     #[test]
+    fn webui_guidance_names_the_studio_port_and_network_switch() {
+        for text in [
+            include_str!("../../aionui-app/assets/builtin-skills/aionui-webui-setup/SKILL.md"),
+            include_str!("../../aionui-app/assets/builtin-skills/aionui-webui-setup/references/aionui-webui.md"),
+        ] {
+            assert!(text.contains("25982") && !text.contains("25808"));
+            assert!(text.contains("允许局域网/VPN 访问") && !text.contains("允许远程访问"));
+        }
+    }
+
+    #[test]
     fn original_forbidden_instructions_still_apply_to_every_builtin() {
         for text in [
             "https://d.officecli.ai/install.sh",
