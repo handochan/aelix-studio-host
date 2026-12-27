@@ -14,7 +14,7 @@ use aionui_ai_agent::{
 use crate::message_cursor::{decode_message_cursor, encode_message_cursor};
 use crate::runtime_completion::RuntimeCompletionPublisher;
 use crate::runtime_persistence::{RuntimePersistenceCoordinator, RuntimeWriteKind};
-use crate::runtime_state::{ConversationRuntimeStateService, IdleOpening};
+use crate::runtime_state::{ActiveTurn, ConversationRuntimeStateService, IdleOpening, StopLease};
 use aionui_api_types::{
     ASSISTANT_MCP_BINDING_CHANGED_EVENT, AelixProfileRef, ApprovalCheckResponse, AssistantConversationOverridesRequest,
     AssistantMcpBindingChanged, BUILTIN_AELIX_AGENT_ID, CancelConversationResponse, CloneConversationRequest,
@@ -24,10 +24,10 @@ use aionui_api_types::{
     CreateConversationRequest, EnsureConversationRuntimeResponse, ForkCapabilityView, ForkConversationRequest,
     ListConversationsQuery, ListMessagesQuery, McpRuntimeSnapshot, MessageListResponse, MessageResponse,
     MessageSearchResponse, NativeForkPoint, PromptCapabilityView, RuntimeReleaseOutcome, SearchMessagesQuery,
-    SendMessageRequest, SendMessageResponse, SessionMcpServer, SessionMcpTransport, TEAM_MCP_SERVER_NAME,
-    TeamMcpSelection, TeamSessionBinding, UpdateConversationArtifactRequest, UpdateConversationRequest,
-    WebSocketMessage, assistant_avatar_response_value, assistant_avatar_response_value_with_version,
-    assistant_mcp_binding_fingerprint,
+    SendBlockedReason, SendMessageRequest, SendMessageResponse, SessionMcpServer, SessionMcpTransport,
+    TEAM_MCP_SERVER_NAME, TeamMcpSelection, TeamSessionBinding, UpdateConversationArtifactRequest,
+    UpdateConversationRequest, WebSocketMessage, assistant_avatar_response_value,
+    assistant_avatar_response_value_with_version, assistant_mcp_binding_fingerprint,
 };
 use aionui_api_types::{ChatFileRef, SessionRef};
 use aionui_common::{
@@ -673,17 +673,24 @@ impl ConversationService {
         }
     }
 
-    /// Snapshot the hook list, then drop the guard before awaiting:
-    /// `RwLockReadGuard` is not `Send`, so holding it across `.await` would
-    /// make the caller's future non-`Send`. Same pattern as `delete()`.
-    async fn notify_turn_cancelled(&self, user_id: &str, conversation_id: &str, turn_id: &str, cause: TurnCancelCause) {
+    /// Run the hooks of a Stop that took effect. They act on the conversation,
+    /// not on a turn, so they run while the Stop's lease still keeps a
+    /// successor turn out.
+    fn notify_turn_cancelled(
+        &self,
+        _successor_fence: &StopLease,
+        user_id: &str,
+        conversation_id: &str,
+        turn_id: &str,
+        cause: TurnCancelCause,
+    ) {
         let hooks: Vec<Arc<dyn OnConversationTurnCancelled>> = self
             .turn_cancelled_hooks
             .read()
             .map(|guard| guard.clone())
             .unwrap_or_default();
         for hook in hooks {
-            hook.on_turn_cancelled(user_id, conversation_id, turn_id, cause).await;
+            hook.on_turn_cancelled(user_id, conversation_id, turn_id, cause);
         }
     }
 
@@ -868,7 +875,7 @@ impl ConversationService {
         // After an unconfirmed protected Stop the binding refuses prompts
         // until Restart replaces it. Do not advertise a Send that would fail.
         if agent.as_ref().is_some_and(AgentInstance::refuses_prompts) {
-            summary.can_send_message = false;
+            summary.block_send(SendBlockedReason::StopUnconfirmed);
         }
         summary
     }
@@ -3857,8 +3864,9 @@ enum MidturnOutcome {
     /// The message rides the ACTIVE turn (or failed terminally and was
     /// surfaced as a failure tip — mirroring the normal path's build-failure
     /// contract; the tip response has `delivered_midturn=false`, so the route
-    /// returns the ordinary 202 for it, 200 only for a real delivery). The
-    /// caller returns this response.
+    /// returns the ordinary 202 for it, 200 only for a real delivery). Also
+    /// covers an input withheld by a user Stop. The caller returns this
+    /// response.
     Delivered(SendMessageResponse),
     /// codex rejected the steer with "no active turn to steer" (§6甲.1): the
     /// turn ended between our read and the write. The caller opens a NEW turn
@@ -3953,6 +3961,10 @@ impl ConversationService {
     /// without text/time guessing (spec §4.5). The receipt flip to
     /// [`MIDTURN_STATUS_RECEIVED`] arrives via `MessageLifecycle` echoes
     /// (background watcher) for both backends.
+    ///
+    /// Storing the message and reading its attachments take time. A user Stop
+    /// that arrives meanwhile covers this input: it is neither handed to the
+    /// agent nor given a turn of its own.
     #[allow(clippy::too_many_arguments)]
     async fn deliver_midturn_message(
         &self,
@@ -3961,9 +3973,10 @@ impl ConversationService {
         resolved: &ResolvedChatMessage,
         hidden: bool,
         agent: AgentInstance,
-        active_turn_id: String,
+        turn: &ActiveTurn,
         inject_skills: Vec<String>,
     ) -> Result<MidturnOutcome, ConversationError> {
+        let active_turn_id = turn.turn_id.clone();
         let user_msg_id = Self::mint_msg_id();
         let persisted = self
             .runtime_persistence()
@@ -4019,8 +4032,33 @@ impl ConversationService {
             attachments: resolved.attachments.clone(),
             inject_skills,
         };
-        match agent.deliver_midturn(data).await {
-            Ok(()) => {
+        let admit = || self.runtime_state.admits_input(conversation_id, turn);
+        let delivered = agent.deliver_midturn(data, &admit).await;
+        let withheld = match &delivered {
+            Ok(handed_over) => !handed_over,
+            // The Stop ended the turn, or took down the agent, that the input
+            // had been handed to.
+            Err(_) => !admit(),
+        };
+        if withheld {
+            if persisted {
+                apply_message_receipt(
+                    &self.conversation_repo,
+                    &self.broadcaster,
+                    user_id,
+                    conversation_id,
+                    &user_msg_id,
+                    MIDTURN_STATUS_RECEIVED,
+                    false,
+                )
+                .await;
+            }
+            return Ok(MidturnOutcome::Delivered(
+                self.stopped_input_response(conversation_id, user_msg_id, turn).await,
+            ));
+        }
+        match delivered {
+            Ok(_) => {
                 info!(
                     conversation_id = %conversation_id,
                     route = "midturn_delivery",
@@ -4092,6 +4130,27 @@ impl ConversationService {
             }
         }
     }
+
+    /// The response for an input withheld by a user Stop. The message stays in
+    /// the conversation, like any message whose turn was stopped before it
+    /// reached the agent.
+    async fn stopped_input_response(
+        &self,
+        conversation_id: &str,
+        user_msg_id: String,
+        turn: &ActiveTurn,
+    ) -> SendMessageResponse {
+        info!(
+            conversation_id = %conversation_id,
+            route = "withheld_by_stop",
+            active_turn_id = %turn.turn_id,
+            msg_id = %user_msg_id,
+            "mid-turn input withheld: the user stopped the turn first"
+        );
+        self.send_message_response(conversation_id, user_msg_id, turn.turn_id.clone())
+            .await
+    }
+
     /// Send a user message to the conversation.
     ///
     /// 1. Validates the conversation belongs to the user
@@ -4110,6 +4169,15 @@ impl ConversationService {
         if req.content.trim().is_empty() {
             return Err(ConversationError::BadRequest {
                 reason: "Message content must not be empty".into(),
+            });
+        }
+        if req
+            .expected_model
+            .as_deref()
+            .is_some_and(|model| model.trim().is_empty())
+        {
+            return Err(ConversationError::BadRequest {
+                reason: "expected_model must not be empty".into(),
             });
         }
         let send_started_at = now_ms();
@@ -4186,7 +4254,8 @@ impl ConversationService {
         // with the active turn's id. Every other case (including the 409 for
         // non-supporting backends) is unchanged and handled by the claim below.
         let mut fallback_user_msg: Option<String> = None;
-        if let Some(active_turn_id) = self.runtime_state.active_turn_id_for(conversation_id)
+        let mut ended_turn: Option<ActiveTurn> = None;
+        if let Some(active_turn) = self.runtime_state.active_turn_for_input(conversation_id)
             && let Some(agent) = task_manager.get_task(conversation_id)
             && agent.supports_midturn_delivery()
         {
@@ -4205,12 +4274,12 @@ impl ConversationService {
                 if self.runtime_state.should_log_once_for_turn(
                     crate::runtime_state::OncePerTurn::MidturnRefusal,
                     conversation_id,
-                    &active_turn_id,
+                    &active_turn.turn_id,
                 ) {
                     info!(
                         conversation_id = %conversation_id,
                         route = "rejected_requires_action",
-                        active_turn_id = %active_turn_id,
+                        active_turn_id = %active_turn.turn_id,
                         "mid-turn delivery refused: a confirmation is pending (spec §4.6)"
                     );
                 }
@@ -4222,7 +4291,7 @@ impl ConversationService {
                         &resolved,
                         req.hidden,
                         agent,
-                        active_turn_id,
+                        &active_turn,
                         req.inject_skills.clone(),
                     )
                     .await?
@@ -4230,7 +4299,10 @@ impl ConversationService {
                     MidturnOutcome::Delivered(response) => return Ok(response),
                     // codex rejected the steer because the turn just ended → fall
                     // through and open a NEW turn for the already-persisted message.
-                    MidturnOutcome::TurnEnded { user_msg_id } => fallback_user_msg = user_msg_id,
+                    MidturnOutcome::TurnEnded { user_msg_id } => {
+                        fallback_user_msg = user_msg_id;
+                        ended_turn = Some(active_turn);
+                    }
                 }
             }
         }
@@ -4238,10 +4310,20 @@ impl ConversationService {
         // Open a NEW turn: mint the id only on this branch. The mid-turn
         // delivery path above instead reuses the running turn's id — a
         // phantom turn id minted outside an actual claim must never exist.
-        let (turn_id, mut turn_claim) = {
-            let turn_id = Self::mint_turn_id();
-            let turn_claim = self.runtime_state.try_claim_turn(conversation_id, &turn_id)?;
-            (turn_id, turn_claim)
+        let turn_id = Self::mint_turn_id();
+        let mut turn_claim = if let Some(ended) = &ended_turn {
+            match self
+                .runtime_state
+                .try_claim_turn_for_input(conversation_id, &turn_id, ended)?
+            {
+                Some(claim) => claim,
+                None => {
+                    let user_msg_id = fallback_user_msg.unwrap_or_else(Self::mint_msg_id);
+                    return Ok(self.stopped_input_response(conversation_id, user_msg_id, ended).await);
+                }
+            }
+        } else {
+            self.runtime_state.try_claim_turn(conversation_id, &turn_id)?
         };
 
         // Store user message. `msg_id` is server-generated so the WebSocket
@@ -4334,6 +4416,7 @@ impl ConversationService {
         let stored_workspace = build_opts.context.workspace.stored_path.clone();
 
         let user_msg_id_ret = user_msg_id.clone();
+        let expected_model = req.expected_model.or_else(|| pending_initial_model(&row.extra));
         ConversationTurnOrchestrator::new(self.clone(), Arc::clone(task_manager)).spawn_user_turn(TurnStartInput {
             user_id: user_id.to_owned(),
             conversation: row,
@@ -4342,6 +4425,7 @@ impl ConversationService {
             attachments: resolved.attachments,
             inject_skills: req.inject_skills,
             required_runtime_mode: None,
+            expected_model,
             hidden_input_id: req.hidden.then_some(user_msg_id),
             build_options: build_opts,
             stored_workspace,
@@ -4471,6 +4555,7 @@ impl ConversationService {
                 attachments: Vec::new(),
                 inject_skills: request.inject_skills,
                 required_runtime_mode: request.required_runtime_mode,
+                expected_model: None,
                 hidden_input_id,
                 build_options: build_opts,
                 stored_workspace,
@@ -4704,9 +4789,9 @@ impl ConversationService {
         );
         let (agent, lease) = match action {
             StopAction::Ready(agent, lease) => (agent, lease),
-            StopAction::Deferred => {
-                self.notify_turn_cancelled(user_id, conversation_id, turn_id, cause)
-                    .await;
+            StopAction::Deferred(lease) => {
+                self.notify_turn_cancelled(&lease, user_id, conversation_id, turn_id, cause);
+                drop(lease);
                 return Ok(CancelConversationResponse {
                     runtime: self.runtime_summary_for(conversation_id).await,
                 });
@@ -4765,10 +4850,9 @@ impl ConversationService {
             });
         }
 
+        self.notify_turn_cancelled(&lease, user_id, conversation_id, turn_id, cause);
         drop(lease);
         info!(conversation_id, turn_id, "Stream cancel acknowledged");
-        self.notify_turn_cancelled(user_id, conversation_id, turn_id, cause)
-            .await;
         Ok(CancelConversationResponse {
             runtime: self.runtime_summary_for(conversation_id).await,
         })
@@ -5681,6 +5765,15 @@ fn strip_request_server_fields(extra: &mut serde_json::Value) {
 fn is_guarded_fork(extra: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(extra)
         .is_ok_and(|value| value["fork"]["expected_native_head"].is_string())
+}
+
+/// The model Studio recorded for a first prompt that is still outstanding.
+/// Studio replaces it when the user picks another model, and clears it once the
+/// Host accepts a prompt (aelix-studio aelixInitialModel.ts, studio_initial_model).
+fn pending_initial_model(extra: &str) -> Option<String> {
+    let extra: serde_json::Value = serde_json::from_str(extra).ok()?;
+    let model = extra.get("studio_initial_model")?.as_str()?.trim();
+    (!model.is_empty()).then(|| model.to_owned())
 }
 
 fn team_id_from_extra(extra: &str) -> Option<String> {

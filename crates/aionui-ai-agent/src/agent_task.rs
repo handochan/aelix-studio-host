@@ -306,14 +306,23 @@ impl AgentInstance {
     /// [`Self::supports_midturn_delivery`] is true — the conversation layer
     /// gates on that bit before routing here. Variants without the path reject
     /// (the caller must not have routed them here).
-    pub async fn deliver_midturn(&self, data: SendMessageData) -> Result<(), AgentSendError> {
+    ///
+    /// `admit` is asked right before the handoff to the backend. When it
+    /// refuses, the message goes nowhere and the result is `false`.
+    pub async fn deliver_midturn(
+        &self,
+        data: SendMessageData,
+        admit: &(dyn Fn() -> bool + Sync),
+    ) -> Result<bool, AgentSendError> {
         match self {
             Self::Acp(_) | Self::Aionrs(_) => Err(AgentSendError::from_agent_error(AgentError::BadRequest(
                 "mid-turn delivery is not supported by this agent".into(),
             ))),
-            Self::Session(m) => m.deliver_midturn(data).await,
+            Self::Session(m) => m.deliver_midturn(data, admit).await,
             #[cfg(any(test, feature = "test-support"))]
-            Self::Mock(m) => m.deliver_midturn(data).await,
+            Self::Mock(_) if !admit() => Ok(false),
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Mock(m) => m.deliver_midturn(data).await.map(|()| true),
         }
     }
 
@@ -499,6 +508,18 @@ impl AgentInstance {
         match self {
             Self::Acp(m) => Ok(Some(m.apply_required_full_auto_mode().await?)),
             _ => Ok(None),
+        }
+    }
+
+    /// Confirm that this agent runs the next prompt on `expected`. An agent
+    /// that cannot confirm it refuses, so the caller must not send the prompt.
+    pub async fn confirm_model(&self, expected: &str) -> Result<(), AgentError> {
+        match self {
+            Self::Acp(m) => m.confirm_model(expected).await,
+            // `AgentSendError` turns this wording into a refusal without a retry.
+            _ => Err(AgentError::bad_request(
+                "Method not supported: this agent cannot confirm an expected model",
+            )),
         }
     }
 

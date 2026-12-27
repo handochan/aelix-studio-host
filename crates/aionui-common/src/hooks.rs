@@ -53,7 +53,11 @@ pub enum TurnCancelCause {
 ///
 /// Hooks run sequentially in registration order; failures must be logged
 /// inside the hook and not propagated.
-#[async_trait]
+///
+/// Synchronous on purpose. A hook acts on everything aimed at the conversation,
+/// so it must be done before a successor turn can start and have work of its
+/// own queued. The caller keeps successors out until every hook has returned;
+/// a hook must therefore not block.
 pub trait OnConversationTurnCancelled: Send + Sync {
-    async fn on_turn_cancelled(&self, user_id: &str, conversation_id: &str, turn_id: &str, cause: TurnCancelCause);
+    fn on_turn_cancelled(&self, user_id: &str, conversation_id: &str, turn_id: &str, cause: TurnCancelCause);
 }

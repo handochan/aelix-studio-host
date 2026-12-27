@@ -192,8 +192,21 @@ pub fn read_template_env(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
-/// Remove reserved names and suppress inherited scoped credentials while
-/// preserving explicit credential injection on the command.
+/// Withhold the scoped credentials of a session from one child's configured
+/// environment. A blank entry overrides the session's value where the two are
+/// merged, and [`strip_from_command`] then drops it. A credential that the
+/// configuration names itself stays: that child is its recipient.
+pub fn withhold_scoped_credentials(env: &mut HashMap<String, String>) {
+    for setting in SCOPED_CREDENTIALS {
+        let name = setting.name();
+        if !env.keys().any(|key| matches_name(key.as_ref(), name)) {
+            env.insert(name.to_owned(), String::new());
+        }
+    }
+}
+
+/// Remove reserved names and suppress inherited or blank scoped credentials
+/// while preserving explicit credential injection on the command.
 pub fn strip_from_command(command: &mut Command) {
     for setting in HostEnv::ALL {
         command.env_remove(setting.name());
@@ -202,7 +215,7 @@ pub fn strip_from_command(command: &mut Command) {
         let name = setting.name();
         let explicitly_set = command
             .get_envs()
-            .any(|(key, value)| matches_name(key, name) && value.is_some());
+            .any(|(key, value)| matches_name(key, name) && value.is_some_and(|value| !value.is_empty()));
         if !explicitly_set {
             command.env_remove(name);
         }

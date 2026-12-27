@@ -31,7 +31,19 @@ struct Desired {
 struct Observed {
     mode_id: Option<ModeId>,
     model_id: Option<ModelId>,
+    reported_model: Option<ReportedModel>,
     config_current: HashMap<ConfigKey, ConfigValue>,
+}
+
+/// What this process itself last said about its model. `observed.model_id` and
+/// the advertised catalog can hold a stored, cached or desired model instead.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ReportedModel {
+    /// The option that selects a model.
+    pub(crate) option_id: String,
+    /// Empty when the process has no current model.
+    pub(crate) current: String,
+    pub(crate) available: Vec<String>,
 }
 
 /// What the CLI advertises as available options.
@@ -220,6 +232,7 @@ impl AcpSession {
     pub fn clear_session_id(&mut self) {
         self.session_id = None;
         self.opened = false;
+        self.observed.reported_model = None;
         // A rebuilt session must not inherit the prior turn's close reason —
         // otherwise the next user-facing error would surface stale context.
         self.last_close_reason = None;
@@ -531,6 +544,10 @@ impl AcpSession {
     pub fn observed_model_id(&self) -> Option<&ModelId> {
         self.observed.model_id.as_ref()
     }
+
+    pub(crate) fn reported_model(&self) -> Option<&ReportedModel> {
+        self.observed.reported_model.as_ref()
+    }
 }
 
 // ─── Getters advertised ───────────────────────────────────────────────────────
@@ -609,6 +626,9 @@ impl AcpSession {
     pub fn apply_observed_model(&mut self, model: ModelId) {
         let changed = self.observed.model_id.as_ref() != Some(&model);
         self.observed.model_id = Some(model.clone());
+        if let Some(reported) = &mut self.observed.reported_model {
+            reported.current = model.as_str().to_owned();
+        }
         let available = self
             .advertised
             .models
@@ -830,6 +850,19 @@ impl AcpSession {
     }
 
     pub fn apply_advertised_models(&mut self, models: LegacySessionModelState) {
+        self.observed.reported_model = Some(ReportedModel {
+            option_id: "model".to_owned(),
+            current: models.current_model_id.clone(),
+            available: models
+                .available_models
+                .iter()
+                .map(|model| model.model_id.clone())
+                .collect(),
+        });
+        self.adopt_model_catalog(models);
+    }
+
+    fn adopt_model_catalog(&mut self, models: LegacySessionModelState) {
         let incoming_model_catalog_count = models.available_models.len();
         let existing_model_catalog_count = self
             .advertised
@@ -897,6 +930,18 @@ impl AcpSession {
     }
 
     pub fn apply_advertised_config_options(&mut self, options: Vec<SessionConfigOption>) {
+        if let Some(option) = select_option_for_startup_seed(&options, &SessionConfigOptionCategory::Model)
+            && let Some(current) = extract_config_current_value(&option.kind)
+        {
+            self.observed.reported_model = Some(ReportedModel {
+                option_id: option.id.to_string(),
+                current,
+                available: select_option_values(&option.kind)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            });
+        }
         let options = merge_config_options(self.advertised.config_options.as_deref(), options);
         let supplement_summary = ConfigSnapshot::supplement_summary_for_real_options(
             &options,
@@ -926,7 +971,7 @@ impl AcpSession {
         }
 
         if let Some(models) = derive_models_from_config_options(&options) {
-            self.apply_advertised_models(self.preserve_desired_model_in_catalog(models));
+            self.adopt_model_catalog(self.preserve_desired_model_in_catalog(models));
         }
 
         let mut changed = false;

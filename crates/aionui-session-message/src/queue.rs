@@ -84,7 +84,9 @@ pub struct PendingDelivery {
 
 #[derive(Default)]
 struct QueueState {
-    by_target: HashMap<String, VecDeque<PendingDelivery>>,
+    /// Shared with the drainer, which identifies the item it attempted by
+    /// pointer.
+    by_target: HashMap<String, VecDeque<Arc<PendingDelivery>>>,
     total: usize,
 }
 
@@ -114,7 +116,7 @@ impl DeliveryQueue {
         if bucket.len() >= PER_TARGET_LIMIT {
             return Err(SessionMessageError::QueueFull);
         }
-        bucket.push_back(item);
+        bucket.push_back(Arc::new(item));
         state.total += 1;
         Ok(())
     }
@@ -138,7 +140,7 @@ impl DeliveryQueue {
     /// The head of each target's queue — one per target, never more. Delivery
     /// is per-message and one turn each; batching is deliberately not done
     /// (spec §6.4).
-    pub fn snapshot_heads(&self) -> Vec<PendingDelivery> {
+    pub fn snapshot_heads(&self) -> Vec<Arc<PendingDelivery>> {
         self.lock()
             .by_target
             .values()
@@ -146,27 +148,44 @@ impl DeliveryQueue {
             .collect()
     }
 
-    /// Remove the head after a successful delivery.
-    pub fn pop_head(&self, to: &str) {
-        self.remove_head(to);
+    /// Whether a snapshot's `head` is still queued. A Stop can clear its
+    /// target while the drainer is busy with another one.
+    pub fn is_head(&self, head: &Arc<PendingDelivery>) -> bool {
+        Self::head_is(&self.lock(), head)
     }
 
-    /// Remove the head after a hard (non-busy) failure.
-    pub fn drop_head(&self, to: &str) {
-        self.remove_head(to);
+    /// Remove the attempted `head` after a successful delivery.
+    pub fn pop_head(&self, head: &Arc<PendingDelivery>) {
+        self.remove_head(head);
     }
 
-    fn remove_head(&self, to: &str) {
+    /// Remove the attempted `head` after a hard (non-busy) failure.
+    pub fn drop_head(&self, head: &Arc<PendingDelivery>) {
+        self.remove_head(head);
+    }
+
+    /// Only the item that was attempted. A Stop can clear the target during the
+    /// attempt, and the head is then a delivery for the next turn.
+    fn remove_head(&self, head: &Arc<PendingDelivery>) {
         let mut state = self.lock();
-        let Some(bucket) = state.by_target.get_mut(to) else {
+        if !Self::head_is(&state, head) {
             return;
-        };
-        if bucket.pop_front().is_some() {
+        }
+        if let Some(bucket) = state.by_target.get_mut(&head.to) {
+            bucket.pop_front();
+            if bucket.is_empty() {
+                state.by_target.remove(&head.to);
+            }
             state.total -= 1;
         }
-        if state.by_target.get(to).is_some_and(VecDeque::is_empty) {
-            state.by_target.remove(to);
-        }
+    }
+
+    fn head_is(state: &QueueState, head: &Arc<PendingDelivery>) -> bool {
+        state
+            .by_target
+            .get(&head.to)
+            .and_then(VecDeque::front)
+            .is_some_and(|queued| Arc::ptr_eq(queued, head))
     }
 
     /// Drop everything queued FOR `to`. Used when that conversation's turn is

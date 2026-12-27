@@ -87,6 +87,25 @@ async fn settled(host: &StudioHost, root: &str, turn: &str) {
     .expect("the turn settled");
 }
 
+/// The runtime summary in the `turn.completed` event of `turn`.
+async fn completed_runtime<S>(events: &mut S, turn: &str) -> Value
+where
+    S: futures_util::Stream<Item = Result<tokio_tungstenite::tungstenite::Message, WebSocketError>> + Unpin,
+{
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let frame = events.next().await.unwrap().unwrap();
+            let Ok(text) = frame.to_text() else { continue };
+            let event: Value = serde_json::from_str(text).unwrap_or_default();
+            if event["name"] == "turn.completed" && event["data"]["turn_id"] == turn {
+                return event["data"]["runtime"].clone();
+            }
+        }
+    })
+    .await
+    .expect("the turn completed")
+}
+
 /// The structured errors of the conversation's persisted error tips.
 async fn error_tips(host: &StudioHost, root: &str) -> Vec<Value> {
     let history = host
@@ -147,11 +166,16 @@ async fn unconfirmed_idle_stop_refuses_writes_and_prompts_until_restart() {
             frames,
             "a refused write reached the peer"
         );
-        assert_eq!(runtime(&host, &root).await["can_send_message"], false, "{reply}");
+        let blocked = runtime(&host, &root).await;
+        assert_eq!(blocked["can_send_message"], false, "{reply}");
+        assert_eq!(blocked["state"], "idle", "{reply}");
+        assert_eq!(blocked["send_blocked_reason"], "stop_unconfirmed", "{reply}");
 
         // Restart replaces the binding. A fresh write and prompt are admitted.
         restart(&host, &root).await;
-        assert_eq!(runtime(&host, &root).await["can_send_message"], true);
+        let restarted = runtime(&host, &root).await;
+        assert_eq!(restarted["can_send_message"], true);
+        assert!(restarted.get("send_blocked_reason").is_none(), "{restarted}");
         let binding = discover(&host, &root).await;
         let write = h1(&host, &root, &binding, TOOLS, json!({}));
         assert_eq!(
@@ -210,6 +234,11 @@ async fn idle_stop_holds_a_prompt_until_it_settles() {
         };
         let stop = tokio::spawn(async move { read(stop.send().await.unwrap(), answer).await });
         wait_marker(&dir.path().join("cancel-entered")).await;
+        let mut upgrade = host.upgrade();
+        upgrade
+            .headers_mut()
+            .insert(PRIVATE_HEADER, FIXTURE_TOKEN.parse().unwrap());
+        let (mut events, _) = tokio_tungstenite::connect_async(upgrade).await.unwrap();
 
         let turn = prompt(&host, &root, "held prompt").await;
         // Unheld, the prompt would reach the peer well within this interval.
@@ -236,6 +265,17 @@ async fn idle_stop_holds_a_prompt_until_it_settles() {
             // The stopped turn ends quietly, even when the idle Stop fails.
             let errors = error_tips(&host, &root).await;
             assert!(errors.is_empty(), "{ending}: {errors:?}");
+        }
+        // The event that ends the turn says why Send stays blocked.
+        let completed = completed_runtime(&mut events, &turn).await;
+        let reason = completed.get("send_blocked_reason");
+        assert_eq!(completed["state"], "idle", "{completed}");
+        if ending == "cancel" {
+            assert_eq!(completed["can_send_message"], true, "{completed}");
+            assert_eq!(reason, None);
+        } else {
+            assert_eq!(completed["can_send_message"], false, "{completed}");
+            assert_eq!(reason, Some(&json!("stop_unconfirmed")));
         }
     }
 }

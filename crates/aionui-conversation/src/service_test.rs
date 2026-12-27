@@ -57,6 +57,9 @@ use crate::{ConversationAgentTurnRequest, ConversationAgentTurnStatus, Conversat
 #[path = "service_test/acp_error_recovery_test.rs"]
 mod acp_error_recovery_test;
 
+#[path = "service_test/expected_model.rs"]
+mod expected_model;
+
 #[path = "service_test/runtime_create_test.rs"]
 mod runtime_create_test;
 
@@ -234,6 +237,14 @@ struct MockRepo {
     messages: Mutex<Vec<MessageRow>>,
     artifacts: Mutex<Vec<ConversationArtifactRow>>,
     assistant_snapshots: Mutex<Vec<ConversationAssistantSnapshotRow>>,
+    /// Holds the next message insert until the test resumes it.
+    held_insert: Mutex<Option<Arc<HeldInsert>>>,
+}
+
+#[derive(Default)]
+struct HeldInsert {
+    entered: Notify,
+    resume: Notify,
 }
 
 impl MockRepo {
@@ -243,6 +254,7 @@ impl MockRepo {
             messages: Mutex::new(vec![]),
             artifacts: Mutex::new(vec![]),
             assistant_snapshots: Mutex::new(vec![]),
+            held_insert: Mutex::new(None),
         }
     }
 }
@@ -522,6 +534,11 @@ impl IConversationRepository for MockRepo {
     }
 
     async fn insert_message(&self, _user_id: &str, message: &MessageRow) -> Result<(), aionui_db::DbError> {
+        let held = self.held_insert.lock().unwrap().take();
+        if let Some(held) = held {
+            held.entered.notify_one();
+            held.resume.notified().await;
+        }
         let mut messages = self.messages.lock().unwrap();
         messages.push(message.clone());
         Ok(())
@@ -6067,6 +6084,7 @@ async fn send_message_persists_openclaw_gateway_unreachable_tip_when_turn_build_
                 files: vec![],
                 sessions: vec![],
                 inject_skills: vec![],
+                expected_model: None,
             },
             &task_mgr,
         )
@@ -10099,3 +10117,6 @@ mod stop_handoff;
 
 #[path = "service_test/stop_dispatch.rs"]
 mod stop_dispatch;
+
+#[path = "service_test/stop_midturn.rs"]
+mod stop_midturn;

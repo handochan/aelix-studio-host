@@ -40,6 +40,8 @@ pub(crate) struct TurnStartInput {
     pub attachments: Vec<aionui_common::chat_attachment::PromptAttachment>,
     pub inject_skills: Vec<String>,
     pub required_runtime_mode: Option<String>,
+    /// The model the user's prompt must run on, on every attempt.
+    pub expected_model: Option<String>,
     pub hidden_input_id: Option<String>,
     pub build_options: BuildTaskOptions,
     pub stored_workspace: String,
@@ -73,6 +75,7 @@ struct TurnAttemptInput {
     msg_id: String,
     allowed_skill_names: Vec<String>,
     required_runtime_mode: Option<String>,
+    expected_model: Option<String>,
     continuation_count: usize,
     defer_clean_terminal_errors: bool,
     /// Shared by every attempt of this turn — see the field's use in run_attempt.
@@ -347,6 +350,33 @@ impl ConversationTurnOrchestrator {
                     }
                 }
             }
+            // A replacement worker can come up on another model. Continuations
+            // follow a prompt that was already confirmed on this worker.
+            if let Some(model) = input.expected_model.take()
+                && let Err(err) = agent.confirm_model(&model).await
+            {
+                // A Stop can interrupt the check. It settles the turn first.
+                if dispatch.is_stopped() {
+                    return Err(self.settle_stopped(&input.user_id, &input.conv_id, &input.turn_id, &msg_id));
+                }
+                let send_error = AgentSendError::from_agent_error_ref_for_backend(&err, backend.as_deref());
+                let top_level_code = send_error
+                    .protocol_error_code()
+                    .unwrap_or_else(|| agent_error_top_level_code(&err));
+                self.service
+                    .persist_and_broadcast_send_failure_tip(
+                        &input.user_id,
+                        &input.conv_id,
+                        &input.turn_id,
+                        &send_error,
+                        Some(top_level_code),
+                    )
+                    .await;
+                return Err(ConversationTurnResult {
+                    status: ConversationTurnStatus::Failed,
+                    error_message: Some(send_error_display_message(&send_error)),
+                });
+            }
             if !runtime_state.register_sender(&input.conv_id, &dispatch, &agent) {
                 return Err(self.settle_stopped(&input.user_id, &input.conv_id, &input.turn_id, &msg_id));
             }
@@ -495,6 +525,7 @@ impl ConversationTurnOrchestrator {
                     msg_id: first_turn_msg_id.clone(),
                     allowed_skill_names: allowed_skill_names.clone(),
                     required_runtime_mode: input.required_runtime_mode.clone(),
+                    expected_model: input.expected_model.clone(),
                     continuation_count: 0,
                     defer_clean_terminal_errors: !replayed,
                     superseding_tips: superseding_tips.clone(),

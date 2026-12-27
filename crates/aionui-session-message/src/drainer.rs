@@ -89,10 +89,15 @@ impl Drainer {
                 );
                 continue;
             }
+            // An earlier target's attempt can take a while; a Stop meanwhile
+            // clears this one, and it must not be delivered from the snapshot.
+            if !self.queue.is_head(&item) {
+                continue;
+            }
 
             match self.sink.deliver(&item).await {
                 DeliveryOutcome::Delivered => {
-                    self.queue.pop_head(&item.to);
+                    self.queue.pop_head(&item);
                     info!(
                         from_conversation_id = %item.from_conversation_id,
                         to_conversation_id = %item.to,
@@ -104,7 +109,7 @@ impl Drainer {
                     // Stays at the head; retried on the next tick.
                 }
                 DeliveryOutcome::HardError(reason) => {
-                    self.queue.drop_head(&item.to);
+                    self.queue.drop_head(&item);
                     warn!(
                         from_conversation_id = %item.from_conversation_id,
                         to_conversation_id = %item.to,

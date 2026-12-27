@@ -337,3 +337,68 @@ async fn a_message_queued_after_re_enabling_is_delivered_normally() {
 
     assert_eq!(*sink.delivered.lock().unwrap(), vec!["fresh"]);
 }
+
+/// A Stop that lands while the drainer attempts a delivery, as the cancel hook
+/// performs it. `next` is then queued for the turn that follows.
+struct StoppedDuringAttempt {
+    queue: Arc<DeliveryQueue>,
+    stopped: &'static str,
+    next: Option<PendingDelivery>,
+    outcome: fn() -> DeliveryOutcome,
+    attempts: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl DeliverySink for StoppedDuringAttempt {
+    async fn deliver(&self, item: &PendingDelivery) -> DeliveryOutcome {
+        self.attempts.lock().unwrap().push(item.message.clone());
+        self.queue.clear_for(self.stopped);
+        if let Some(next) = &self.next {
+            self.queue.push(next.clone()).unwrap();
+        }
+        (self.outcome)()
+    }
+}
+
+#[tokio::test]
+async fn a_stop_during_an_attempt_keeps_the_next_turns_delivery() {
+    for outcome in [(|| DeliveryOutcome::Delivered) as fn() -> DeliveryOutcome, || {
+        DeliveryOutcome::HardError("boom".to_owned())
+    }] {
+        let queue = Arc::new(DeliveryQueue::new(Arc::new(TestClock::new(1_000))));
+        queue.push(delivery("b", "for the stopped turn")).unwrap();
+        let sink = Arc::new(StoppedDuringAttempt {
+            queue: queue.clone(),
+            stopped: "b",
+            next: Some(delivery("b", "for the next turn")),
+            outcome,
+            attempts: Default::default(),
+        });
+        Drainer::new(queue.clone(), sink, Arc::new(AlwaysEnabled))
+            .tick_once()
+            .await;
+        assert_eq!(queue.snapshot_heads()[0].message, "for the next turn");
+        assert_eq!(queue.total_len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_target_stopped_during_another_attempt_is_not_delivered_from_the_snapshot() {
+    let queue = Arc::new(DeliveryQueue::new(Arc::new(TestClock::new(1_000))));
+    queue.push(delivery("b", "to b")).unwrap();
+    queue.push(delivery("c", "to c")).unwrap();
+    // The snapshot has no fixed order: stop whichever target comes second.
+    let first = queue.snapshot_heads()[0].to.clone();
+    let sink = Arc::new(StoppedDuringAttempt {
+        queue: queue.clone(),
+        stopped: if first == "b" { "c" } else { "b" },
+        next: None,
+        outcome: || DeliveryOutcome::Delivered,
+        attempts: Default::default(),
+    });
+    Drainer::new(queue.clone(), sink.clone(), Arc::new(AlwaysEnabled))
+        .tick_once()
+        .await;
+    assert_eq!(*sink.attempts.lock().unwrap(), [format!("to {first}")]);
+    assert!(queue.is_empty());
+}

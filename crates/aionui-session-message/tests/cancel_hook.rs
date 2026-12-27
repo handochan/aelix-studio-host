@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex};
 
 use aionui_api_types::{SessionDeliveryStatus, SessionSendMessageRequest};
 use aionui_common::{OnConversationTurnCancelled, TurnCancelCause};
+use aionui_conversation::runtime_state::{ConversationRuntimeStateService, TurnClaim};
 use aionui_session_message::QueueClearingCancelHook;
+use aionui_session_message::queue::PendingDelivery;
 use common::{USER, setup};
 
 fn request(to: &str, message: &str) -> SessionSendMessageRequest {
@@ -30,9 +32,8 @@ struct RecordingCancelHook {
     causes: Mutex<Vec<TurnCancelCause>>,
 }
 
-#[async_trait::async_trait]
 impl OnConversationTurnCancelled for RecordingCancelHook {
-    async fn on_turn_cancelled(&self, _user_id: &str, _conversation_id: &str, _turn_id: &str, cause: TurnCancelCause) {
+    fn on_turn_cancelled(&self, _user_id: &str, _conversation_id: &str, _turn_id: &str, cause: TurnCancelCause) {
         self.causes.lock().unwrap().push(cause);
     }
 }
@@ -276,4 +277,80 @@ async fn restarting_the_runtime_keeps_the_pending_deliveries() {
         1,
         "a runtime restart must not silently discard work aimed at the conversation"
     );
+}
+
+// ── A Stop never reaches the next turn's queue (host #84) ────────────
+
+/// Registered before the queue hook: ends the stopped turn and tries to start
+/// the next one while the queue hook is still to run.
+struct ImpatientSuccessor {
+    state: Arc<ConversationRuntimeStateService>,
+    stopped: Mutex<Option<TurnClaim>>,
+    refusal: Mutex<Option<String>>,
+}
+
+impl OnConversationTurnCancelled for ImpatientSuccessor {
+    fn on_turn_cancelled(&self, _user_id: &str, conversation_id: &str, _turn_id: &str, _cause: TurnCancelCause) {
+        drop(self.stopped.lock().unwrap().take());
+        let early = self.state.try_claim_turn(conversation_id, "turn_early");
+        *self.refusal.lock().unwrap() = early.err().map(|error| error.to_string());
+    }
+}
+
+fn queued(message: &str) -> PendingDelivery {
+    PendingDelivery {
+        to: "conv_target".to_owned(),
+        user_id: USER.to_owned(),
+        from_conversation_id: "conv_from".to_owned(),
+        message: message.to_owned(),
+        expires_at_ms: 10_000_000,
+    }
+}
+
+async fn stop_then_start_the_next_turn(running: bool) {
+    let ctx = setup().await;
+    ctx.create_conversation("conv_target", "B", "/w/a").await;
+    let state = ctx.conversation_service.runtime_state();
+    let stopped = if running {
+        ctx.make_busy("conv_target", false).0
+    } else {
+        // Claimed, but its agent is still opening.
+        state.try_claim_turn("conv_target", "turn_active").unwrap()
+    };
+    let successor = Arc::new(ImpatientSuccessor {
+        state: state.clone(),
+        stopped: Mutex::new(Some(stopped)),
+        refusal: Mutex::default(),
+    });
+    ctx.conversation_service.with_turn_cancelled_hook(successor.clone());
+    ctx.conversation_service
+        .with_turn_cancelled_hook(Arc::new(QueueClearingCancelHook::new(ctx.queue.clone())));
+    ctx.queue.push(queued("for the stopped turn")).unwrap();
+
+    ctx.conversation_service
+        .cancel(USER, "conv_target", "turn_active", &ctx.task_manager)
+        .await
+        .unwrap();
+    let refusal = successor.refusal.lock().unwrap().clone();
+    assert!(
+        refusal.is_some_and(|reason| reason.contains("Stop handoff")),
+        "a successor started before the Stop's hooks were done"
+    );
+    assert_eq!(ctx.queue.len_for("conv_target"), 0);
+
+    let _next = state
+        .try_claim_turn("conv_target", "turn_next")
+        .expect("the settled Stop lets the next turn start");
+    ctx.queue.push(queued("for the next turn")).unwrap();
+    assert_eq!(ctx.queue.snapshot_heads()[0].message, "for the next turn");
+}
+
+#[tokio::test]
+async fn a_stop_settles_its_hooks_before_the_next_turn_with_a_running_agent() {
+    stop_then_start_the_next_turn(true).await;
+}
+
+#[tokio::test]
+async fn a_stop_settles_its_hooks_before_the_next_turn_with_an_opening_agent() {
+    stop_then_start_the_next_turn(false).await;
 }

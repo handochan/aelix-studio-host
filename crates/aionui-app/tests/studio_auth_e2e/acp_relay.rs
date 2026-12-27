@@ -1197,3 +1197,6 @@ mod bound_approval;
 
 #[path = "s3/mod.rs"]
 mod s3;
+
+#[path = "expected_model.rs"]
+mod expected_model;

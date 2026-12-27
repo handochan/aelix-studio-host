@@ -620,7 +620,14 @@ impl SessionAgentTask {
     /// no status flip — the message folds into the ACTIVE turn, whose relay and
     /// status are already live (a stray Start would open a phantom turn
     /// boundary mid-stream).
-    pub async fn deliver_midturn(&self, data: SendMessageData) -> Result<(), AgentSendError> {
+    ///
+    /// `admit` is asked at the backend's writer, after the attachments are
+    /// read. When it refuses, nothing is written and the result is `false`.
+    pub async fn deliver_midturn(
+        &self,
+        data: SendMessageData,
+        admit: &(dyn Fn() -> bool + Sync),
+    ) -> Result<bool, AgentSendError> {
         self.runtime.touch();
         let content = self.build_prompt_blocks(&data).await?;
         self.dump_session_cli_final_input(&content, Some(data.msg_id.as_str()));
@@ -629,9 +636,9 @@ impl SessionAgentTask {
             client_msg_id: Some(data.msg_id),
         };
         self.backend
-            .dispatch(cmd)
+            .dispatch_with_admission(cmd, admit)
             .await
-            .map(|_| ())
+            .map(|receipt| receipt.accepted)
             // Preserve the backend's message text: the conversation layer
             // classifies codex's "no active turn to steer" rejection to fall
             // back to the normal new-turn path.

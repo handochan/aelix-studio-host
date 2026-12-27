@@ -45,9 +45,9 @@ fn pop_head_advances_fifo_order() {
     q.push(delivery("b", "2", 99_999)).unwrap();
 
     assert_eq!(q.snapshot_heads()[0].message, "1");
-    q.pop_head("b");
+    q.pop_head(&q.snapshot_heads()[0]);
     assert_eq!(q.snapshot_heads()[0].message, "2");
-    q.pop_head("b");
+    q.pop_head(&q.snapshot_heads()[0]);
     assert!(q.is_empty());
 }
 
@@ -129,15 +129,23 @@ fn clear_for_an_unknown_target_is_a_no_op() {
 fn a_target_that_drains_completely_frees_its_slot_for_the_global_budget() {
     let (q, _clock) = queue();
     q.push(delivery("b", "1", 99_999)).unwrap();
-    q.pop_head("b");
+    q.pop_head(&q.snapshot_heads()[0]);
     assert_eq!(q.total_len(), 0);
     assert_eq!(q.len_for("b"), 0);
 }
 
 #[test]
-fn pop_head_on_an_unknown_target_does_not_corrupt_the_counter() {
+fn pop_head_of_an_item_that_is_not_queued_removes_nothing() {
     let (q, _clock) = queue();
-    q.push(delivery("b", "1", 99_999)).unwrap();
-    q.pop_head("nobody");
+    q.push(delivery("b", "attempted", 99_999)).unwrap();
+    let attempted = q.snapshot_heads().remove(0);
+    assert!(q.is_head(&attempted));
+    q.clear_for("b");
+    assert!(!q.is_head(&attempted));
+    q.push(delivery("b", "for the next turn", 99_999)).unwrap();
+    q.pop_head(&attempted);
+    q.drop_head(&attempted);
+    q.pop_head(&Arc::new(delivery("nobody", "m", 99_999)));
+    assert_eq!(q.snapshot_heads()[0].message, "for the next turn");
     assert_eq!(q.total_len(), 1, "a miss must not decrement the total");
 }
