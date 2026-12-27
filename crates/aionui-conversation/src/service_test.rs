@@ -6602,6 +6602,12 @@ async fn only_a_failure_and_never_a_refused_session_marks_the_agent_unavailable(
         message: "ACP request failed".into(),
         data: Some(json!({ "kind": "session_locked" })),
     };
+    let without_model = || AcpError::ApplicationError {
+        code: -32004,
+        message: "ACP request failed".into(),
+        data: Some(json!({ "kind": "model_selection_required", "configId": "model",
+                           "availableModels": 2, "retryable": false })),
+    };
     let failed = || AcpError::ApplicationError {
         code: -33002,
         message: "ACP request failed".into(),
@@ -6612,6 +6618,8 @@ async fn only_a_failure_and_never_a_refused_session_marks_the_agent_unavailable(
         (refused(), true, None),
         (locked(), false, None),
         (locked(), true, None),
+        (without_model(), false, None),
+        (without_model(), true, None),
         (failed(), false, Some("session_build_failed")),
         (failed(), true, Some("session_send_failed")),
     ] {

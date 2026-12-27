@@ -222,15 +222,20 @@ impl AgentSendError {
     }
 
     pub fn is_acp_session_open_refusal(&self) -> bool {
-        self.code() == Some(AgentErrorCode::UserAgentOperationRefused)
-            && self.stream_error.protocol_code == Some(-32004)
-            && self
-                .stream_error
-                .data
-                .as_ref()
-                .and_then(|data| data.get("kind"))
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(super::acp_session_refusal::is_kind)
+        self.refusal_kind().is_some_and(super::acp_session_refusal::is_kind)
+    }
+
+    /// ACP refuses a prompt in this form until the session has a model.
+    pub fn is_model_selection_required(&self) -> bool {
+        self.refusal_kind() == Some(super::error::MODEL_SELECTION_REQUIRED)
+    }
+
+    /// The `kind` of an ACP refusal with `-32004`.
+    fn refusal_kind(&self) -> Option<&str> {
+        let refused = self.code() == Some(AgentErrorCode::UserAgentOperationRefused)
+            && self.stream_error.protocol_code == Some(-32004);
+        let data = self.stream_error.data.as_ref().filter(|_| refused)?;
+        data.get("kind")?.as_str()
     }
 
     pub fn ownership(&self) -> Option<AgentErrorOwnership> {
