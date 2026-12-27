@@ -9,6 +9,7 @@ pub mod cron;
 pub mod diagnostics;
 mod diagnostics_sanitizer;
 pub mod mcp_server;
+pub mod native_fork_point;
 pub mod oauth_token;
 pub mod project;
 pub mod provider;
