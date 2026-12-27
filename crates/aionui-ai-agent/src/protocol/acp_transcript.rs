@@ -164,6 +164,7 @@ impl ReplayStage {
             .filter(|count| *count <= MAX_FRAMES && (*count > 0 || marker.first_sequence == 1));
         if marker.version != 1
             || marker.native_session_id.is_empty()
+            || marker.first_sequence == 0
             || replayed.is_none()
             || (marker.total_messages > 0 && marker.leaf_id.as_deref().is_none_or(str::is_empty))
         {
