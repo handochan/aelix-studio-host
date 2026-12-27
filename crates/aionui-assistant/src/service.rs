@@ -785,7 +785,7 @@ impl AssistantService {
                 None => self.resolve_default_agent_id_for_user(user_id).await?,
             },
         };
-        self.resolve_runtime_backend_for_agent_id(user_id, &agent_id).await?;
+        let agent_id = self.resolve_requested_agent_id(user_id, &agent_id).await?;
 
         let params = UpsertAssistantDefinitionParams {
             id: &definition_id,
@@ -1047,11 +1047,9 @@ impl AssistantService {
         }
     }
 
-    async fn resolve_runtime_backend_for_agent_id(
-        &self,
-        user_id: &str,
-        agent_id: &str,
-    ) -> Result<String, AssistantError> {
+    /// The catalog ID of a requested agent. A request can also name an agent by
+    /// its label, such as `aelix` for [`BUILTIN_AELIX_AGENT_ID`].
+    async fn resolve_requested_agent_id(&self, user_id: &str, agent_id: &str) -> Result<String, AssistantError> {
         let trimmed = agent_id.trim();
         if trimmed.is_empty() {
             return Err(AssistantError::BadRequest("agent_id is required".into()));
@@ -1062,7 +1060,7 @@ impl AssistantService {
         else {
             return Err(AssistantError::BadRequest(format!("Unknown agent_id '{trimmed}'")));
         };
-        Ok(binding.runtime_backend)
+        Ok(binding.agent_id)
     }
 
     async fn resolve_agent_id_for_agent_ref(&self, user_id: &str, agent_ref: &str) -> Result<String, AssistantError> {
@@ -1190,11 +1188,9 @@ impl AssistantService {
         // `"gemini"` fallback that 400'd within 1 ms on machines without
         // the Gemini CLI (ELECTRON-1J1, ELECTRON-1KV).
         let resolved_agent_id = match req.agent_id.as_deref() {
-            Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+            Some(s) if !s.trim().is_empty() => self.resolve_requested_agent_id(user_id, s).await?,
             _ => self.resolve_default_agent_id_for_user(user_id).await?,
         };
-        self.resolve_runtime_backend_for_agent_id(user_id, &resolved_agent_id)
-            .await?;
         let aelix_profile = encode_aelix_profile(req.aelix_profile.as_ref(), &resolved_agent_id)?;
         let avatar = self.normalize_user_avatar_input(user_id, &id, req.avatar.as_deref())?;
         let params = CreateAssistantParams {
@@ -1295,8 +1291,7 @@ impl AssistantService {
                     .as_deref()
                     .is_some_and(|agent_id| agent_id != current_agent_id);
                 if let Some(requested_agent_id) = requested_agent_id.as_deref() {
-                    self.resolve_runtime_backend_for_agent_id(user_id, requested_agent_id)
-                        .await?;
+                    self.resolve_requested_agent_id(user_id, requested_agent_id).await?;
                 }
                 self.apply_detail_overrides_for_user(user_id, id, detail_overrides, reset_model_and_permission)
                     .await?;
@@ -1402,19 +1397,16 @@ impl AssistantService {
             .await?
             .ok_or_else(|| AssistantError::NotFound(format!("assistant '{id}' not found")))?;
         let requested_agent_id = match req.agent_id.as_deref() {
-            Some(agent_id) if !agent_id.trim().is_empty() => Some(agent_id.trim().to_string()),
-            Some(_) => return Err(AssistantError::BadRequest("agent_id is required".into())),
+            Some(agent_id) => Some(self.resolve_requested_agent_id(user_id, agent_id).await?),
             None => None,
         };
-        if let Some(agent_id) = requested_agent_id.as_deref() {
-            self.resolve_runtime_backend_for_agent_id(user_id, agent_id).await?;
-        }
-        let reset_model_and_permission = requested_agent_id
-            .as_deref()
-            .is_some_and(|agent_id| agent_id != current_definition.agent_id);
-        let agent_id = requested_agent_id
-            .as_deref()
-            .unwrap_or(current_definition.agent_id.as_str());
+        // Earlier releases stored a label as it was sent.
+        let current_agent_id = resolve_agent_binding_for_user(&self.pool, user_id, &current_definition.agent_id)
+            .await
+            .map_err(|e| AssistantError::Internal(format!("resolve agent binding: {e}")))?
+            .map_or_else(|| current_definition.agent_id.clone(), |binding| binding.agent_id);
+        let agent_id = requested_agent_id.as_deref().unwrap_or(&current_agent_id);
+        let reset_model_and_permission = agent_id != current_agent_id;
         let aelix_profile = match req.aelix_profile.as_ref() {
             Some(profile) => Some(encode_aelix_profile(profile.as_ref(), agent_id)?),
             // No other agent can apply the profile.
@@ -1823,7 +1815,7 @@ impl AssistantService {
 
             // Mirror the create() path: prefer the caller-supplied agent id;
             // otherwise infer from the configured provider list.
-            let resolved_agent_id = match entry.agent_id.as_deref() {
+            let requested_agent_id = match entry.agent_id.as_deref() {
                 Some(s) if !s.trim().is_empty() => s.trim().to_string(),
                 Some(_) => {
                     result.failed += 1;
@@ -1851,17 +1843,17 @@ impl AssistantService {
                     },
                 },
             };
-            if let Err(e) = self
-                .resolve_runtime_backend_for_agent_id(user_id, &resolved_agent_id)
-                .await
-            {
-                result.failed += 1;
-                result.errors.push(ImportError {
-                    id,
-                    error: e.to_string(),
-                });
-                continue;
-            }
+            let resolved_agent_id = match self.resolve_requested_agent_id(user_id, &requested_agent_id).await {
+                Ok(value) => value,
+                Err(e) => {
+                    result.failed += 1;
+                    result.errors.push(ImportError {
+                        id,
+                        error: e.to_string(),
+                    });
+                    continue;
+                }
+            };
 
             let aelix_profile = match encode_aelix_profile(entry.aelix_profile.as_ref(), &resolved_agent_id) {
                 Ok(value) => value,
@@ -6154,6 +6146,11 @@ mod tests {
                 agent_id: Some(BUILTIN_AELIX_AGENT_ID.into()),
                 ..Default::default()
             },
+            // The same agent by its label, as the in-chat helper can send it.
+            UpdateAssistantRequest {
+                agent_id: Some("aelix".into()),
+                ..Default::default()
+            },
             UpdateAssistantRequest {
                 defaults: Some(AssistantDefaultsRequest {
                     model: Some(AssistantDefaultScalarRequest {
@@ -6167,6 +6164,7 @@ mod tests {
         ] {
             let edited = fx.service.update("u1", edit).await.unwrap();
             assert_eq!(edited.aelix_profile, Some(quiet_profile()));
+            assert_eq!(edited.agent_id, BUILTIN_AELIX_AGENT_ID);
         }
         fx.service
             .set_state(
@@ -6185,6 +6183,58 @@ mod tests {
         assert_eq!(listed.aelix_profile, Some(quiet_profile()));
         let detail = fx.service.get_detail("u1", None).await.unwrap();
         assert_eq!(detail.aelix_profile, Some(quiet_profile()));
+    }
+
+    #[tokio::test]
+    async fn an_agent_label_stands_for_the_agent_it_names() {
+        let fx = fixture().await;
+        let labelled = |id: &str| CreateAssistantRequest {
+            id: Some(id.into()),
+            agent_id: Some("aelix".into()),
+            ..quiet_assistant()
+        };
+        fx.service.create(labelled("u1")).await.unwrap();
+        let assistants = vec![labelled("u2")];
+        let imported = fx.service.import(ImportAssistantsRequest { assistants }).await.unwrap();
+        assert_eq!(imported.imported, 1);
+        for id in ["u1", "u2"] {
+            let stored = fx.service.get(id).await.unwrap();
+            assert_eq!(stored.agent_id, BUILTIN_AELIX_AGENT_ID);
+            assert_eq!(stored.aelix_profile, Some(quiet_profile()));
+        }
+
+        let fixed_model = AssistantDefaultScalarRequest {
+            mode: "fixed".into(),
+            value: Some("openai/gpt-5".into()),
+        };
+        let defaults = AssistantDefaultsRequest {
+            model: Some(fixed_model),
+            ..Default::default()
+        };
+        let edit = |agent_id: Option<&str>| UpdateAssistantRequest {
+            agent_id: agent_id.map(Into::into),
+            ..Default::default()
+        };
+        let with_fixed_model = UpdateAssistantRequest {
+            defaults: Some(defaults),
+            ..edit(None)
+        };
+        fx.service.update("u1", with_fixed_model).await.unwrap();
+        // Earlier releases stored the label itself. No edit changes the agent
+        // here, so the profile and the fixed model stay.
+        for agent_id in [None, Some("aelix"), Some(BUILTIN_AELIX_AGENT_ID)] {
+            let mut stored = fx.definition_repo.get_by_assistant_id("u1").await.unwrap().unwrap();
+            stored.agent_id = "aelix".into();
+            fx.definition_repo
+                .upsert_for_user(DEFAULT_USER_ID, &upsert_params_from_definition(&stored))
+                .await
+                .unwrap();
+            fx.service.update("u1", edit(agent_id)).await.unwrap();
+            let detail = fx.service.get_detail("u1", None).await.unwrap();
+            assert_eq!(detail.engine.agent_id, BUILTIN_AELIX_AGENT_ID);
+            assert_eq!(detail.aelix_profile, Some(quiet_profile()));
+            assert_eq!(detail.defaults.model.value.as_deref(), Some("openai/gpt-5"));
+        }
     }
 
     #[tokio::test]
