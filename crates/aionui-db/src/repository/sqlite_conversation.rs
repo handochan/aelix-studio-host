@@ -95,9 +95,10 @@ impl SqliteConversationRepository {
         // BEGIN IMMEDIATE claims the writer lock up front (same pattern as
         // `claim_run`) so concurrent inserters queue on SQLite's busy handler
         // instead of a read-then-write transaction failing with "database is
-        // locked" when it tries to upgrade to the write lock.
-        let mut connection = self.pool.acquire().await?;
-        sqlx::query("BEGIN IMMEDIATE").execute(&mut *connection).await?;
+        // locked" when it tries to upgrade to the write lock. sqlx has to open
+        // the transaction: then an error, a failed commit or a dropped request
+        // rolls it back before the connection is used again.
+        let mut connection = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let result: Result<TimestampMs, DbError> = async {
             // Ownership check inside the same transaction as the insert +
@@ -146,22 +147,15 @@ impl SqliteConversationRepository {
         }
         .await;
 
-        match result {
-            Ok(created_at) => {
-                sqlx::query("COMMIT").execute(&mut *connection).await?;
-                Ok(created_at)
-            }
-            Err(error) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
-                Err(error)
-            }
+        if result.is_ok() {
+            connection.commit().await?;
         }
+        result
     }
 
     async fn upsert_message_once(&self, user_id: &str, message: &MessageRow) -> Result<(), DbError> {
         // Writer-lock-first transaction; see `insert_message_once` for why.
-        let mut connection = self.pool.acquire().await?;
-        sqlx::query("BEGIN IMMEDIATE").execute(&mut *connection).await?;
+        let mut connection = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let result: Result<(), DbError> = async {
             let (created_at, activity_at) = Self::live_message_times(&mut connection, message).await?;
@@ -216,8 +210,8 @@ impl SqliteConversationRepository {
             .await?;
 
             // 0 rows: either the id exists under another conversation, or the
-            // user-scope EXISTS guard rejected a foreign owner. The rollback
-            // below means the timestamp bump never applies either way.
+            // user-scope EXISTS guard rejected a foreign owner. The error rolls
+            // back, so the timestamp bump never applies either way.
             if result.rows_affected() == 0 {
                 return Err(DbError::Conflict(format!(
                     "Message with id '{}' already exists outside the requested conversation",
@@ -234,16 +228,10 @@ impl SqliteConversationRepository {
         }
         .await;
 
-        match result {
-            Ok(()) => {
-                sqlx::query("COMMIT").execute(&mut *connection).await?;
-                Ok(())
-            }
-            Err(error) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
-                Err(error)
-            }
+        if result.is_ok() {
+            connection.commit().await?;
         }
+        result
     }
 
     async fn visible_message_exists_before(
@@ -1213,8 +1201,7 @@ impl IConversationRepository for SqliteConversationRepository {
         let (cursor_created_at, cursor_id) = cursor;
 
         // Writer-lock-first transaction; see `insert_message_once` for why.
-        let mut connection = self.pool.acquire().await?;
-        sqlx::query("BEGIN IMMEDIATE").execute(&mut *connection).await?;
+        let mut connection = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let result: Result<u64, DbError> = async {
             // Both endpoints must belong to the caller; checked inside the
@@ -1292,16 +1279,10 @@ impl IConversationRepository for SqliteConversationRepository {
         }
         .await;
 
-        match result {
-            Ok(copied) => {
-                sqlx::query("COMMIT").execute(&mut *connection).await?;
-                Ok(copied)
-            }
-            Err(error) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
-                Err(error)
-            }
+        if result.is_ok() {
+            connection.commit().await?;
         }
+        result
     }
 
     async fn resolve_backend_turn_anchor(
