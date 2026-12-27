@@ -44,11 +44,11 @@ mod websocket;
 
 pub use acp::{
     AcpConfigOptionDto, AcpConfigSelectOptionDto, AcpEnvResponse, AcpExtensionDiscovery, AcpExtensionRequest,
-    AcpExtensionResult, AgentModeResponse, ByteGrantDescriptor, ByteGrantPrepare, ByteGrantPrepared,
-    ConfigOptionConfirmation, DetectCliRequest, DetectCliResponse, GetConfigOptionsResponse, GetModelInfoResponse,
-    ModelInfoEntry, ModelInfoPayload, ProbeModelRequest, SetConfigOptionRequest, SetConfigOptionResponse,
-    SetModeRequest, SetModelRequest, SideQuestionRequest, SideQuestionResponse, TryConnectCustomAgentRequest,
-    TryConnectCustomAgentResponse, WorkspaceBrowseQuery, WorkspaceEntry,
+    AcpExtensionResult, AcpExtensionTarget, AgentModeResponse, ByteGrantDescriptor, ByteGrantPrepare,
+    ByteGrantPrepared, ConfigOptionConfirmation, DetectCliRequest, DetectCliResponse, GetConfigOptionsResponse,
+    GetModelInfoResponse, ModelInfoEntry, ModelInfoPayload, ProbeModelRequest, SetConfigOptionRequest,
+    SetConfigOptionResponse, SetModeRequest, SetModelRequest, SideQuestionRequest, SideQuestionResponse,
+    TryConnectCustomAgentRequest, TryConnectCustomAgentResponse, WorkspaceBrowseQuery, WorkspaceEntry,
 };
 pub use acp_prompt_hook::AcpPromptHookWarningPayload;
 pub use aelix_profile::{AelixProfileRef, BUILTIN_AELIX_AGENT_ID};

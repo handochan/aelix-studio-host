@@ -269,7 +269,7 @@ impl ConversationTurnOrchestrator {
                 input.turn_id.clone(),
                 input.user_id.clone(),
                 self.service.conversation_repo().clone(),
-                self.service.broadcaster().clone(),
+                crate::bound_stream::for_agent(self.service.broadcaster(), &agent),
             )
             .with_skill_resolver(self.service.skill_resolver())
             .with_allowed_skill_names(input.allowed_skill_names.clone())

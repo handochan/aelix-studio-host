@@ -120,7 +120,9 @@ async fn admit(
                     .or_else(|| path.strip_suffix("/byte-grants"))
             })
             .is_some_and(|id| !id.is_empty() && !id.contains('/'));
-    if acp_relay
+    let realtime = path == "/ws";
+    // Subscriptions use the socket, so it refuses the same mix of identities.
+    if (acp_relay || realtime)
         && (request.headers().contains_key(RUNTIME_TOKEN_HEADER)
             || request.headers().contains_key(RUNTIME_USER_ID_HEADER)
             || request.headers().contains_key(RUNTIME_CONVERSATION_ID_HEADER)
@@ -129,7 +131,6 @@ async fn admit(
     {
         return Err(forbidden());
     }
-    let realtime = path == "/ws";
     let websocket = realtime || request.headers().contains_key(header::UPGRADE);
     if desktop {
         let headers = request.headers();
@@ -223,6 +224,7 @@ async fn admit(
     }
     if acp_relay || matches!(path, "/ws" | "/api/stt/stream") {
         let jwt = Arc::clone(&state.jwt);
+        let fence = Arc::clone(&state.jwt);
         let users = Arc::clone(&state.users);
         let expires = claims.exp;
         let generation = claims.session_generation;
@@ -235,10 +237,9 @@ async fn admit(
                         Ok(Some(user)) if user.session_generation == generation)
                 }
             },
-        );
+        )
+        .with_revocation_fence(move |write| fence.with_revocation_fence(write));
         if acp_relay {
-            let jwt = state.jwt.clone();
-            let guard = guard.with_revocation_fence(move |write| jwt.with_revocation_fence(write));
             request.extensions_mut().insert(AcpExtensionAdmission {
                 owner: OPERATOR.into(),
                 browser_session: Some((guard, generation)),

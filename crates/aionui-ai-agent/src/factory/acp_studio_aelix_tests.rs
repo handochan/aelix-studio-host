@@ -36,10 +36,11 @@ for line in sys.stdin:
     req = json.loads(line)
     if req['method'] == 'initialize':
         meta = req['params'].get('clientCapabilities', {}).get('_meta', {})
-        managed = case in ('original', 'moved', 'wrong-name', 'stopped-load', 'control-load', 'stopped-before-publish')
-        assert bool(meta.get('aelix/sessionRelay')) == managed
+        standalone = case in ('original', 'moved', 'wrong-name', 'stopped-load', 'control-load', 'stopped-before-publish')
+        managed = standalone or case == 'team-member'
+        assert meta.get('aelix/sessionRelay') == ({'version': 1, 'notifications': standalone} if managed else None)
         assert meta.get('aelix/sessionLockHolder') == (1 if managed else None)
-        assert meta.get('aelix/manualApproval') == ({'version': 1} if managed else None)
+        assert meta.get('aelix/manualApproval') == ({'version': 1} if standalone else None)
         result = {
             'protocolVersion': 1,
             'agentInfo': {'name': 'other-acp' if case == 'wrong-name' else 'aelix-acp', 'version': '0.0.0'},
@@ -80,6 +81,7 @@ async fn studio_launch_and_relay_use_the_seeded_catalog_entry() {
         "control-load",
         "stopped-before-publish",
         "moved",
+        "team-member",
         "manual",
         "command-override",
         "env-override",
@@ -253,7 +255,13 @@ async fn studio_launch_child() {
     let provenance = descriptor_path && case != "unproven";
     let candidate = matches!(
         case.as_str(),
-        "original" | "moved" | "wrong-name" | "stopped-load" | "control-load" | "stopped-before-publish"
+        "original"
+            | "moved"
+            | "team-member"
+            | "wrong-name"
+            | "stopped-load"
+            | "control-load"
+            | "stopped-before-publish"
     );
     assert_eq!(is_builtin_aelix(&meta, provenance), candidate);
     if candidate {
@@ -290,7 +298,8 @@ async fn studio_launch_child() {
     params.studio_launch = provenance;
     let bus = Arc::new(BroadcastEventBus::new(16));
     let mut cards = bus.subscribe();
-    if candidate {
+    // A team member has no conversation of its own to ask or to notify.
+    if candidate && case != "team-member" {
         params.approval_context = Some(crate::protocol::bound_approval::ApprovalContext::new(
             USER,
             &params.conversation_id,
@@ -354,7 +363,7 @@ async fn studio_launch_child() {
     }
     let discovery = manager.relay_discovery();
     manager.kill_and_wait(None).await;
-    if matches!(case.as_str(), "original" | "moved") {
+    if matches!(case.as_str(), "original" | "moved" | "team-member") {
         assert_eq!(discovery.unwrap().requests, ["_aelix/session/state"]);
     } else {
         assert_eq!(discovery.err(), Some(RelayError::Unavailable));

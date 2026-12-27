@@ -391,7 +391,7 @@ mod tests {
     }
 }
 
-/// Negotiated request-only ACP session extension surface.
+/// The ACP session extensions that one live binding may use.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpExtensionDiscovery {
@@ -401,6 +401,15 @@ pub struct AcpExtensionDiscovery {
     pub notifications: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub host_bytes: bool,
+}
+
+/// Data of `conversation.subscribeAcpExtensions` and
+/// `conversation.unsubscribeAcpExtensions`.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AcpExtensionTarget {
+    pub conversation_id: String,
+    pub binding_id: String,
 }
 
 #[derive(serde::Deserialize)]

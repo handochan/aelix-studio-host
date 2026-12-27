@@ -202,6 +202,8 @@ async fn every_path_opens_its_first_session_under_the_assistants_profile() {
     assert_eq!(opens(), expected);
 
     // A Team, and a member that its leader adds.
+    let team_launches = dir.join("relay-calls.team-launches");
+    std::fs::write(&team_launches, "").unwrap();
     let member =
         |name: &str, role: &str| json!({ "name": name, "role": role, "model": "default", "assistant_id": "quiet" });
     let body = json!({ "name": "Reviewers", "workspace": dir, "agents": [member("Lead", "lead"), member("Second", "teammate")] });
@@ -233,6 +235,7 @@ async fn every_path_opens_its_first_session_under_the_assistants_profile() {
     expected.push(opened_under_quiet());
     wait_until(|| opens().len() >= expected.len()).await;
     assert_eq!(opens(), expected);
+    std::fs::remove_file(team_launches).unwrap();
     let roster = get(&host, &root).await["data"]["assistants"].clone();
     let spawned = roster
         .as_array()

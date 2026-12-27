@@ -186,10 +186,16 @@ async fn build_router(
     // Source control shares the connection but owns its own envelope name, so the
     // two inbound routers are composed behind the realtime layer's single slot.
     let scm_router = spawn_scm_monitor(Arc::new(services.project_service.clone()), services.ws_manager.clone());
-    let inbound_router: Arc<dyn aionui_realtime::MessageRouter> = match scm_router {
-        Some(scm) => Arc::new(CompositeMessageRouter::new(vec![fs_router, scm])),
-        None => fs_router,
-    };
+    let mut inbound_routers = vec![fs_router];
+    inbound_routers.extend(scm_router);
+    if studio_auth.is_some() {
+        // Agent extensions exist behind Studio admission only, on HTTP and here.
+        inbound_routers.push(Arc::new(aionui_conversation::AcpSubscriptionRouter::new(
+            states.conversation.service.clone(),
+            services.ws_manager.clone(),
+        )));
+    }
+    let inbound_router = Arc::new(CompositeMessageRouter::new(inbound_routers));
     let ws_state = if studio_auth.is_some() {
         super::state::build_session_ws_state(services, inbound_router)
     } else {

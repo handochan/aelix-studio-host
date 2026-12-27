@@ -144,7 +144,7 @@ impl RelayConnection {
         if let Some(receipt) = session.idle_stop.as_ref().and_then(IdleStop::receipt) {
             return Some(receipt);
         }
-        let (sid, _) = session.binding.as_ref()?;
+        let sid = &session.binding.as_ref()?.session;
         let mut writes = HashSet::new();
         for (id, request) in self.wire.lock().unwrap().iter() {
             if request.manual_generation == Some(session.open_generation) {
@@ -207,13 +207,13 @@ impl RelayConnection {
 
     pub(crate) fn manual_write_wait(&self, request: &AcpExtensionRequest) -> Option<ManualStopWait> {
         let session = self.session.lock().unwrap();
-        session.binding.as_ref().filter(|(_, id)| *id == request.binding_id)?;
+        session.binding.as_ref().filter(|live| live.id == request.binding_id)?;
         session.write_wait(&request.method)
     }
 
     pub(crate) fn prompt_stop_wait(&self, sid: &SessionId) -> Option<ManualStopWait> {
         let session = self.session.lock().unwrap();
-        session.binding.as_ref().filter(|(bound, _)| bound == sid)?;
+        session.binding.as_ref().filter(|live| live.session == *sid)?;
         session.idle_stop.as_ref()?.receipt()
     }
 

@@ -24,6 +24,8 @@ struct StudioHost {
     projects: aionui_project::ProjectService,
     #[cfg(unix)]
     tasks: std::sync::Arc<dyn aionui_ai_agent::IWorkerTaskManager>,
+    #[cfg(unix)]
+    connections: std::sync::Arc<aionui_realtime::WebSocketManager>,
 }
 
 impl StudioHost {
@@ -99,6 +101,8 @@ impl StudioHost {
             projects: services.project_service,
             #[cfg(unix)]
             tasks: services.worker_task_manager,
+            #[cfg(unix)]
+            connections: services.ws_manager,
         }
     }
 

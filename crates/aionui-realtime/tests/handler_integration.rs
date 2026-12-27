@@ -488,7 +488,8 @@ async fn a_due_session_check_comes_before_the_next_queued_frame() {
     }
 
     // The first frame is larger than the socket buffers, so it is still being
-    // written when the session ends and the next check falls due.
+    // written when the session ends and the next check falls due. That closes
+    // the socket in the middle of the frame.
     manager.broadcast_all(WebSocketMessage::new("test.large", json!("x".repeat(12 * 1024 * 1024))));
     tokio::time::sleep(Duration::from_millis(200)).await;
     manager.broadcast_all(WebSocketMessage::new("test.queued", json!({})));
@@ -501,8 +502,7 @@ async fn a_due_session_check_comes_before_the_next_queued_frame() {
             let frame: Value = serde_json::from_str(&text).unwrap();
             names.push(frame["name"].as_str().unwrap().to_owned());
         }
-        names.retain(|name| name != "test.large");
-        assert_eq!(names, ["realtime.error"]);
+        assert!(names.is_empty(), "{names:?}");
     }
 }
 
