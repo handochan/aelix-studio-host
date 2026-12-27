@@ -1900,6 +1900,23 @@ impl AcpAgentManager {
         cards
     }
 
+    /// The subscribers of the live binding, if it can have any.
+    pub fn relay_subscribers(&self) -> Option<crate::protocol::acp_relay::Subscribers> {
+        self.protocol.relay_subscribers()
+    }
+
+    /// The turns that extension requests start. Only the first caller gets
+    /// them.
+    pub fn take_notice_turns(&self) -> Option<mpsc::UnboundedReceiver<crate::protocol::acp_relay::NoticeTurn>> {
+        self.protocol.take_notice_turns()
+    }
+
+    /// End the turn that an extension request started, or any if `turn_id` is
+    /// empty, with the questions of the session.
+    pub fn stop_notice_turn(&self, turn_id: &str) -> bool {
+        self.protocol.stop_notice_turn(turn_id)
+    }
+
     /// Questions of the live binding for its subscribers, and whether the
     /// running prompt waits for each of them.
     pub fn questions(&self) -> Vec<(aionui_api_types::PendingConfirmation, bool)> {

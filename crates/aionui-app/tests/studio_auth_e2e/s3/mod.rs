@@ -13,6 +13,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 
 mod approvals;
 mod delivery;
+mod output;
 mod replay;
 mod trace;
 
@@ -64,16 +65,39 @@ impl Rig {
 
     /// Send a user message and return its host turn with the agent's prompt.
     async fn prompt(&self, conversation: &Conversation, agent: &mut Agent) -> (String, Value) {
+        self.prompt_with(conversation, agent, "Fixture prompt").await
+    }
+
+    async fn prompt_with(&self, conversation: &Conversation, agent: &mut Agent, text: &str) -> (String, Value) {
         let url = format!("{}/messages", conversation.root);
-        let request = self
-            .desktop(reqwest::Method::POST, &url)
-            .json(&json!({"content":"Fixture prompt"}));
+        let request = self.desktop(reqwest::Method::POST, &url).json(&json!({"content":text}));
         let response = request.send().await.unwrap();
         let status = response.status();
         let body: Value = response.json().await.unwrap();
         assert!(status.is_success(), "{status}: {body}");
         let prompt = agent.call("session/prompt").await;
         (body["data"]["turn_id"].as_str().unwrap().to_owned(), prompt)
+    }
+
+    /// Returns once no user turn holds the conversation.
+    async fn idle(&self, conversation: &Conversation) {
+        let state = self.host.conversations.runtime_state();
+        wait_until(|| state.active_turn_id_for(&conversation.id).is_none()).await;
+    }
+
+    async fn stop(&self, conversation: &Conversation, turn: &str) {
+        let url = format!("{}/cancel", conversation.root);
+        let request = self.desktop(reqwest::Method::POST, &url);
+        let response = request.json(&json!({"turn_id":turn})).send().await.unwrap();
+        read(response, StatusCode::OK).await;
+    }
+
+    /// The stored messages, oldest first.
+    async fn messages(&self, conversation: &Conversation) -> Vec<Value> {
+        let url = format!("{}/messages", conversation.root);
+        let response = self.desktop(reqwest::Method::GET, &url).send().await.unwrap();
+        let mut body = read(response, StatusCode::OK).await;
+        serde_json::from_value(body["data"]["items"].take()).unwrap()
     }
 
     /// The agent process the Host starts next.
@@ -410,8 +434,28 @@ impl Socket {
         }
     }
 
+    /// Everything up to the end of a turn, with its `finish`.
+    async fn until_finish(&mut self) -> Vec<Value> {
+        let mut frames = Vec::new();
+        loop {
+            let frame = self.any().await.expect("the socket closed");
+            let finish = frame["name"] == "message.stream" && frame["data"]["type"] == "finish";
+            frames.push(frame);
+            if finish {
+                return frames;
+            }
+        }
+    }
+
     /// Every extension frame the Host sent up to now.
     async fn sent(&mut self) -> Vec<Value> {
+        let mut frames = self.all().await;
+        frames.retain(scoped);
+        frames
+    }
+
+    /// Every frame the Host sent up to now.
+    async fn all(&mut self) -> Vec<Value> {
         self.barriers += 1;
         let barrier = format!("barrier-{}", self.barriers);
         let mut frames = Vec::new();
@@ -428,7 +472,6 @@ impl Socket {
         self.read_to(&mut frames, |frame| frame["name"] == barrier.as_str())
             .await;
         mark.close();
-        frames.retain(scoped);
         frames
     }
 

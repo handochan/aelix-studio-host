@@ -67,6 +67,10 @@ pub(super) fn project(snapshot: Snapshot, conversation_id: &str) -> Result<Vec<A
     let mut tools = HashMap::new();
     let mut contiguous_text = false;
     for frame in snapshot.frames {
+        // A child's own calls are live records, not messages of the parent.
+        if crate::protocol::acp_relay::is_nested_call(&frame.notification) {
+            continue;
+        }
         let (native, role, identity) = match &frame.coord {
             Coordinate::Replay { entry, part } => (
                 Some(entry.key()),
@@ -205,18 +209,30 @@ mod tests {
         let text = |text| json!({"sessionUpdate":"agent_message_chunk", "content":{"type":"text","text":text}});
         let frames = vec![
             replay("assistant", 1, 0, "assistant", text("a")),
-            replay("assistant", 1, 1, "assistant", text("b")),
+            // A child's own call neither becomes a card nor splits the text,
+            // whether or not its start was recorded.
             replay(
                 "assistant",
                 1,
-                2,
+                1,
+                "assistant",
+                json!({
+                    "sessionUpdate":"tool_call_update", "toolCallId":"sub-a:t1", "status":"completed",
+                    "_meta":{"parentToolCallId":"tool","aelix/child":{"id":"sub-a"}},
+                }),
+            ),
+            replay("assistant", 1, 2, "assistant", text("b")),
+            replay(
+                "assistant",
+                1,
+                3,
                 "assistant",
                 json!({
                     "sessionUpdate":"tool_call", "toolCallId":"tool", "title":"agent", "status":"in_progress",
                     "_meta":{"aelix/subagents":{"children":[{"id":"fixture","currentTool":"read"}]}},
                 }),
             ),
-            replay("assistant", 1, 3, "assistant", text("c")),
+            replay("assistant", 1, 4, "assistant", text("c")),
             replay(
                 "result",
                 2,

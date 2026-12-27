@@ -175,9 +175,7 @@ async fn stop_cancels_every_question_of_the_session() {
     assert_eq!(turns, [json!(turn), json!("")]);
     let pending = rig.pending(&conversation).await;
 
-    let stop = rig.desktop(Method::POST, &format!("{}/cancel", conversation.root));
-    let stop = stop.json(&json!({"turn_id":turn})).send().await.unwrap();
-    read(stop, StatusCode::OK).await;
+    rig.stop(&conversation, &turn).await;
     let mut replies = Vec::new();
     let mut cancels = 0;
     while replies.len() < 2 || cancels < 1 {

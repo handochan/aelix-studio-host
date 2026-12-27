@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use aionui_realtime::{ConnectionId, ScopedFeed, ScopedQueue, SubscribeError};
+use aionui_api_types::WebSocketMessage;
+use aionui_realtime::{ConnectionId, EventBroadcaster, ScopedFeed, ScopedQueue, SubscribeError};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
@@ -15,11 +16,34 @@ use super::{EXT_FRAME_LIMIT, RelayConnection, RelayError, valid_json_bounds};
 const PER_SECOND: f64 = 30.0;
 const BURST: f64 = 60.0;
 
-pub(super) struct ExtensionFeed {
-    owner: String,
+/// The subscribers of one binding as an event sink. They receive nothing more
+/// once the binding has retired.
+#[derive(Clone)]
+pub struct Subscribers {
     conversation: String,
     binding: String,
     sockets: Arc<ScopedFeed>,
+}
+
+impl Subscribers {
+    /// Frames that wait for the slowest subscriber.
+    pub fn backlog(&self) -> usize {
+        self.sockets.backlog()
+    }
+}
+
+impl EventBroadcaster for Subscribers {
+    fn broadcast(&self, mut event: WebSocketMessage<Value>) {
+        event.data["conversation_id"] = json!(self.conversation);
+        event.data["bindingId"] = json!(self.binding);
+        self.sockets
+            .publish(json!({"name":event.name,"data":event.data}).to_string());
+    }
+}
+
+pub(super) struct ExtensionFeed {
+    owner: String,
+    subscribers: Subscribers,
     /// Remaining frames and when they were last counted.
     budget: Mutex<(f64, Instant)>,
 }
@@ -31,17 +55,20 @@ impl ExtensionFeed {
         }});
         Self {
             owner: owner.into(),
-            conversation: conversation.into(),
-            binding: binding.into(),
-            sockets: ScopedFeed::new(conversation, resync.to_string()),
+            subscribers: Subscribers {
+                conversation: conversation.into(),
+                binding: binding.into(),
+                sockets: ScopedFeed::new(conversation, resync.to_string()),
+            },
             budget: Mutex::new((BURST, Instant::now())),
         }
     }
 
     fn subscribe(&self, conn: ConnectionId, queue: &Arc<ScopedQueue>) -> Result<(), SubscribeError> {
-        self.sockets.subscribe(conn, queue, |sequence| {
+        let to = &self.subscribers;
+        to.sockets.subscribe(conn, queue, |sequence| {
             json!({"name":"conversation.acpExtensionsSubscribed","data":{
-                "conversationId":self.conversation, "bindingId":self.binding, "relaySeq":sequence
+                "conversationId":to.conversation, "bindingId":to.binding, "relaySeq":sequence
             }})
             .to_string()
         })
@@ -50,13 +77,14 @@ impl ExtensionFeed {
     /// Relay one frame. `false` when the binding exceeded its rate: the frame
     /// is lost, so every subscription has to resynchronize.
     fn relay(&self, method: &str, payload: Value) -> bool {
+        let to = &self.subscribers;
         if !self.charge() {
-            self.sockets.resync("rate");
+            to.sockets.resync("rate");
             return false;
         }
-        self.sockets.publish_next(|sequence| {
+        to.sockets.publish_next(|sequence| {
             json!({"name":"conversation.acpExtension","data":{
-                "conversationId":self.conversation, "bindingId":self.binding, "relaySeq":sequence,
+                "conversationId":to.conversation, "bindingId":to.binding, "relaySeq":sequence,
                 "method":method, "payload":payload
             }})
             .to_string()
@@ -73,12 +101,14 @@ impl ExtensionFeed {
         admitted
     }
 
+    pub(super) fn subscribers(&self) -> Subscribers {
+        self.subscribers.clone()
+    }
+
     /// Deliver a frame of the ordinary conversation surface. It takes no
     /// number of the relayed sequence.
-    pub(super) fn publish(&self, name: &str, mut data: Value) {
-        data["conversation_id"] = json!(self.conversation);
-        data["bindingId"] = json!(self.binding);
-        self.sockets.publish(json!({"name":name,"data":data}).to_string());
+    pub(super) fn publish(&self, name: &str, data: Value) {
+        self.subscribers.broadcast(WebSocketMessage::new(name, data));
     }
 
     /// Deliver a `message.stream` frame.
@@ -90,11 +120,17 @@ impl ExtensionFeed {
     }
 
     pub(super) fn close(&self) {
-        self.sockets.close();
+        self.subscribers.sockets.close();
     }
 }
 
 impl RelayConnection {
+    /// The subscribers of the live binding, if it can have any.
+    pub(crate) fn subscribers(&self) -> Option<Subscribers> {
+        let session = self.session.lock().unwrap();
+        Some(session.binding.as_ref()?.feed.as_ref()?.subscribers())
+    }
+
     /// Register one socket under the live binding and queue its ACK.
     pub(crate) fn subscribe(
         &self,
@@ -123,7 +159,7 @@ impl RelayConnection {
         if let Some(live) = session.binding.as_ref().filter(|live| live.id == binding)
             && let Some(feed) = &live.feed
         {
-            feed.sockets.unsubscribe(conn);
+            feed.subscribers.sockets.unsubscribe(conn);
         }
     }
 
@@ -178,7 +214,7 @@ impl RelayConnection {
                 feed.relay(method, payload)
             }
             None => {
-                feed.sockets.resync("frame not relayed whole");
+                feed.subscribers.sockets.resync("frame not relayed whole");
                 false
             }
         }
@@ -200,7 +236,7 @@ impl RelayConnection {
             && let Some(feed) = &live.feed
             && method.is_none_or(|method| live.methods.notifications.iter().any(|known| known == method))
         {
-            feed.sockets.resync("unreadable input");
+            feed.subscribers.sockets.resync("unreadable input");
         }
     }
 }

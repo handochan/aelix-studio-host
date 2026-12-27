@@ -17,12 +17,13 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use super::{LiveBinding, RelayConnection, RelayError, RelayWriteAdmission, STDIO_LINE_LIMIT, StandardFrame};
+use super::{LiveBinding, RelayConnection, RelayError, RelayWriteAdmission, STDIO_LINE_LIMIT, StandardFrame, output};
 use crate::protocol::bound_approval::{AnswerTable, Delivery};
 use crate::protocol::events::permission_request_to_event_data;
 
-/// The opt-in to children's questions as standard permission requests.
-pub(crate) const CHILD_APPROVALS: &str = "aelix/childApprovals";
+/// Children's questions, their own tool calls, and notices that wait for the
+/// next turn. Only a subscribed scope has a place for them.
+pub(crate) const SUBSCRIBER_OPT_INS: [&str; 3] = ["aelix/childApprovals", "aelix/nestedToolCalls", "aelix/notices"];
 const PREFIX: &str = "studio-question-";
 const MAX_WAITING: usize = 128;
 const CHILD: &str = "aelix/child";
@@ -34,8 +35,9 @@ pub fn is_question_id(id: &str) -> bool {
 
 pub(super) struct Question {
     rpc_id: RequestId,
-    /// Host turn that asks, or empty when no prompt does.
-    turn_id: String,
+    /// The user's prompt waits for the answer. A background child or a notice
+    /// turn does not keep the user from writing.
+    in_prompt: bool,
     confirmation: Confirmation,
     tool_call: Value,
     /// Size of the request, which bounds what the table keeps.
@@ -94,18 +96,17 @@ impl RelayConnection {
     /// subscribe to its questions. A child's question has no other route, and
     /// neither has one that precedes the open reply. Both are cancelled.
     pub(super) fn admit_question(&self, rpc_id: &RequestId, params: &Value, bytes: usize) -> bool {
-        let Ok(request) = serde_json::from_value::<RequestPermissionRequest>(params.clone()) else {
+        let Ok(mut request) = serde_json::from_value::<RequestPermissionRequest>(params.clone()) else {
             return false;
         };
+        // The Host reads this mark. It is no part of the question.
+        let mark = output::take_mark(&mut request.meta);
         let child = request.tool_call.meta.as_ref().and_then(|meta| meta.get(CHILD));
         let background = child.is_some_and(|child| child["background"] == true);
         let mut session = self.session.lock().unwrap();
-        let turn_id = session
-            .prompt
-            .as_ref()
-            .filter(|prompt| prompt.receiving_on_wire && !background)
-            .map(|prompt| prompt.turn_id.clone())
-            .unwrap_or_default();
+        let prompt = session.prompt_on_wire().filter(|_| !background);
+        let mut in_prompt = prompt.is_some();
+        let mut turn_id = prompt.unwrap_or_default().to_owned();
         let early = !session.open
             && self
                 .methods
@@ -113,7 +114,7 @@ impl RelayConnection {
                 .is_some_and(|methods| !methods.notifications.is_empty());
         let writer = self.approvals.weak_writer();
         let Some(live) = session.binding.as_mut().filter(|live| live.feed.is_some()) else {
-            if child.is_none() && !early {
+            if child.is_none() && mark.is_none() && !early {
                 return false;
             }
             reply_cancelled(writer.as_ref(), rpc_id);
@@ -124,9 +125,18 @@ impl RelayConnection {
         if live.withdraw_questions(|question| question.rpc_id == *rpc_id) {
             return true;
         }
+        // The turn of an extension request asks, as long as it runs.
+        let mut known = true;
+        if let Some(mark) = mark {
+            match live.notice_turn(&mark, &self.notice_turns) {
+                Some((notice, _)) => (turn_id, in_prompt) = (notice, false),
+                None => known = false,
+            }
+        }
         let options: HashSet<_> = request.options.iter().map(|option| &option.option_id).collect();
         let waiting: usize = live.questions.iter().map(|question| question.bytes).sum();
-        if request.session_id != live.session
+        if !known
+            || request.session_id != live.session
             || options.is_empty()
             || options.len() != request.options.len()
             || live.questions.len() >= MAX_WAITING
@@ -147,7 +157,7 @@ impl RelayConnection {
         self.note_activity();
         live.questions.push(Question {
             rpc_id: rpc_id.clone(),
-            turn_id,
+            in_prompt,
             confirmation,
             tool_call,
             bytes,
@@ -174,7 +184,7 @@ impl RelayConnection {
     }
 
     /// Questions without an answer on its way, in the order they arrived, and
-    /// whether the running prompt waits for them.
+    /// whether the user's prompt waits for them.
     pub(crate) fn questions(&self) -> Vec<(PendingConfirmation, bool)> {
         let session = self.session.lock().unwrap();
         let live = session.binding.iter();
@@ -186,7 +196,7 @@ impl RelayConnection {
                     binding_id: Some(live.id.clone()),
                     tool_call: Some(question.tool_call.clone()),
                 };
-                (row, !question.turn_id.is_empty())
+                (row, question.in_prompt)
             })
             .collect()
     }

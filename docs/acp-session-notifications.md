@@ -1,10 +1,10 @@
-# ACP session notifications and questions
+# ACP session notifications, questions and notice turns
 
-How the protected Studio listener relays agent notifications to the sockets that subscribed to one conversation, and how it asks the operator the questions of a parent and its children. This is the Host side (H2) of the frozen S3 contract, on top of the [H1 request relay](host-32/README.md). [Contract](https://github.com/handochan/aelix-acp/blob/2fca8d21b7b02635164274da3bb7e0aa159dc5cc/docs/studio-93-s3-contract.md) · [Issue](https://github.com/handochan/aelix-studio-host/issues/73)
+How the protected Studio listener relays agent notifications to the sockets that subscribed to one conversation, how it asks the operator the questions of a parent and its children, and where output goes that belongs to no user turn. This is the Host side (H2) of the frozen S3 contract, on top of the [H1 request relay](host-32/README.md). [Contract](https://github.com/handochan/aelix-acp/blob/2fca8d21b7b02635164274da3bb7e0aa159dc5cc/docs/studio-93-s3-contract.md) · [Issue](https://github.com/handochan/aelix-studio-host/issues/73)
 
 ## Negotiation
 
-The Host offers `"aelix/sessionRelay":{"version":1,"notifications":true}` and `"aelix/childApprovals":true` to the standalone built-in Aelix task of a conversation on the protected listener. A team member keeps the H1 offer (`notifications:false`), because it has no conversation of its own to deliver to.
+The Host offers `"aelix/sessionRelay":{"version":1,"notifications":true}`, `"aelix/childApprovals":true`, `"aelix/nestedToolCalls":true` and `"aelix/notices":true` to the standalone built-in Aelix task of a conversation on the protected listener. A team member keeps the H1 offer (`notifications:false`), because it has no conversation of its own to deliver to.
 
 The lists in the initialize response are upper bounds by direction. Every `session/new`, `session/load` and `session/fork` reply narrows them again for its own session:
 
@@ -60,7 +60,7 @@ A question is one opaque instance. The Host shows it to subscribed sockets only:
 | `POST /api/conversations/{id}/confirmations/{callId}/confirm` | `{msg_id, data}` with the instance and one offered `option_id` |
 | `confirmation.remove` | `{conversation_id, bindingId, id}` |
 
-`msg_id` and the row's `id` are the instance. `turn_id` is the running prompt's host turn. It is empty for a background child and while no prompt runs. Such a question counts in the runtime's `pending_confirmations`, but the conversation stays idle and the operator can send the next message.
+`msg_id` and the row's `id` are the instance. `turn_id` is the running prompt's host turn, or that of a notice turn (below). It is empty for a background child and while no prompt runs. Only a question of the user's prompt sets the runtime to `waiting_confirmation`. The others count in `pending_confirmations`, but the conversation stays idle and the operator can send the next message.
 
 - **Answer.** The confirmation needs the protected admission, and a browser also needs its double-submit token (403 `CSRF_INVALID`). It does not use up the budget for extension calls. The Host checks the owner, instance, call, offered option and live binding, and writes the reply under the same lock that retires the question. The first answer wins across all tabs. If the reply cannot be written, for example after a logout, the question waits again.
 - **End.** `$/cancel_request` ends the named question. Stop ends all questions of the session, and a retired binding takes its own along. ACP gets `cancelled` for each of them exactly once. A late, repeated or unknown answer gets 400 `Pending permission expired`, even if a new question about the same call waits in the ordinary router.
@@ -69,6 +69,25 @@ A question is one opaque instance. The Host shows it to subscribed sockets only:
 
 Losing a socket does not end a question. A new subscription does not repeat it either: a client reads the confirmations after each ACK.
 
+## Output outside a user turn
+
+The output of a user turn goes to every socket of the owner, as before. The rest belongs to the subscribers of the binding. Without a binding that relays notifications, it takes the old route or none.
+
+| Output | Shown to | Stored |
+| --- | --- | --- |
+| A child's own tool call (`_meta.parentToolCallId`) | Subscribers. Dropped if there can be none. | No. It is a live record of the child. |
+| An update of a card between turns | Subscribers, with an empty `turn_id` | In the card's row |
+| The card of a child without a launching call (`aelix-child:<id>`) | As the turn it arrives in, or subscribers between turns | In a row of its own |
+| A turn that an extension request started | Subscribers, under a host turn of its own | As assistant messages and tool rows, without a user message |
+
+ACP marks each update of such a notice turn with the JSON-RPC ID of the request that started it, in the outer `_meta["aelix/noticeTurn"].requestId`. The Host reserves the ID of every dispatched extension request, without looking at its method. The first marked update gives the request a host turn. Marked output never reaches the stream of a user turn, even if one waits behind it at the agent. Output that names an unknown or answered request, or one of a retired binding, is dropped.
+
+- **End.** The reply to the request ends the turn. The HTTP answer follows once the rows are stored, so a client that reads the messages afterwards finds them. Subscribers get one `finish`, unless a user turn is running.
+- **HTTP deadline.** After 120 seconds the HTTP request answers 504. The ID stays reserved until ACP replies or the binding retires, so late output still has its turn.
+- **Loss.** If the binding retires first, the stored rows keep their last confirmed state, and no `finish` follows.
+- **Stop.** `POST /api/conversations/{id}/cancel` accepts the notice turn's `turn_id`, or an empty one, since the turn has no name before its first frame. The Host sends one `session/cancel` and cancels the questions of the session. While a user turn is running, only the Stop of that turn has an effect. It ends both.
+- **Pace.** The writer slows down when a reading socket falls behind, for at most a quarter of a second. After that the limits below decide.
+
 ## Limits and pressure
 
 | Limit | Value |
@@ -76,6 +95,7 @@ Losing a socket does not end a question. A new subscription does not repeat it e
 | Discovery, calls and subscription changes per principal | 10 per second, burst 20. A release is never refused, and answers do not count. |
 | Relayed notifications per binding | 30 per second, burst 60 |
 | Subscriptions per socket | 8 |
+| Reserved extension requests per binding | 256 |
 | Waiting frames per socket, over all its subscriptions | 32 frames or 512 KiB |
 
 These frames wait in a queue of their own, apart from the ordinary channel of the socket. On a slow link the two take turns. When a frame does not fit, the Host removes the waiting frames of that subscription, queues one `EXT_RESYNC_REQUIRED` and ends the subscription. Other sockets keep receiving. A socket that has not even taken its previous notice cannot be told, so the Host closes it.
@@ -86,7 +106,7 @@ These frames wait in a queue of their own, apart from the ordinary channel of th
 | --- | --- |
 | Unsubscribe, disconnect | The subscriptions of that socket |
 | Logout, session expiry, a newer session generation | The sockets of that login |
-| Restart, replacement, deletion, another open request, loss of the agent | The binding with its questions |
+| Restart, replacement, deletion, another open request, loss of the agent | The binding with its questions and notice turns |
 
 Each of these withdraws the frames that still wait. The send loop hands a frame to the socket under the lock of its queue and, for a browser, under the token issuer's revocation fence. A revocation therefore comes before the hand-off, and the frame is never sent, or after it.
 
@@ -97,3 +117,5 @@ Logs carry conversation, connection, phase and, for a lost subscription, one of 
 ## Tests
 
 `crates/aionui-app/tests/studio_auth_e2e/s3` replays the contract's examples through the protected router, real sockets and a real agent process whose stdio the test controls. The fixture is a byte-for-byte copy, and the test pins its SHA-256.
+
+One example differs on purpose. `new-worker-saved-history` expects the stored card to take the state that a load without transcript v1 replays. The Host leaves stored messages as they are in that case ([transcript synchronization](acp-transcript.md)), so the card keeps its last confirmed state.

@@ -2,6 +2,7 @@
 mod feed;
 mod inbound;
 mod methods;
+mod output;
 mod pending;
 mod questions;
 #[cfg(test)]
@@ -37,7 +38,10 @@ pub use idle_stop::ManualStopWait;
 use idle_stop::{IdleCancelFrame, IdleStop};
 
 pub use super::bound_approval::is_manual_card_id;
-pub(super) use questions::CHILD_APPROVALS;
+pub use feed::Subscribers;
+pub use output::NoticeTurn;
+pub(crate) use output::is_nested_call;
+pub(super) use questions::SUBSCRIBER_OPT_INS;
 pub use questions::is_question_id;
 
 pub const DEADLINE: Duration = Duration::from_secs(120);
@@ -113,8 +117,9 @@ pub(crate) struct RelayConnection {
     pub(super) local_incoming: OnceLock<tokio::sync::mpsc::UnboundedSender<std::io::Result<String>>>,
     input_history: Arc<AcpInputHistory>,
     rejections: inbound::Rejections,
-    /// Wall clock of the last notification or question of a subscribed scope.
+    /// Wall clock of the last delivery to a subscribed scope.
     relayed_at: AtomicI64,
+    notice_turns: output::NoticeTurns,
 }
 
 struct RelaySession {
@@ -148,6 +153,8 @@ struct LiveBinding {
     feed: Option<ExtensionFeed>,
     /// In the order they arrived. Only a binding with a feed has any.
     questions: Vec<Question>,
+    /// Dispatched extension requests without an answer.
+    origins: HashMap<RequestId, output::Origin>,
 }
 
 pub(crate) struct OpenAttempt {
@@ -184,6 +191,14 @@ impl RelaySession {
         self.open = false;
         self.opening = None;
         self.prompt = None;
+    }
+}
+
+impl RelaySession {
+    /// Host turn of the prompt that the peer is working on.
+    fn prompt_on_wire(&self) -> Option<&str> {
+        let prompt = self.prompt.as_ref().filter(|prompt| prompt.receiving_on_wire)?;
+        Some(&prompt.turn_id)
     }
 }
 
@@ -319,6 +334,7 @@ struct WireRequest {
     frame: Option<(Value, u64, RelayWriteAdmission)>,
     started: Arc<AtomicBool>,
     reply: oneshot::Sender<Result<Value, RelayError>>,
+    stored: output::Stored,
 }
 
 /// The raw actor line is intercepted outside the ACP SDK's payload tracing.
@@ -342,6 +358,9 @@ pub struct RelayCall {
     pub reply: oneshot::Receiver<Result<Value, RelayError>>,
     pub binding_generation: watch::Receiver<Option<RelayError>>,
     pub started: Arc<AtomicBool>,
+    /// Closes when the output of a turn that this request started is stored,
+    /// or with the reply if it started none.
+    pub output: tokio::sync::mpsc::Receiver<std::convert::Infallible>,
 }
 
 impl RelayConnection {
@@ -371,6 +390,7 @@ impl RelayConnection {
             input_history: Arc::default(),
             rejections: Default::default(),
             relayed_at: AtomicI64::new(0),
+            notice_turns: Default::default(),
         }
     }
 
@@ -509,6 +529,7 @@ impl RelayConnection {
             methods,
             feed,
             questions: Vec::new(),
+            origins: HashMap::new(),
         });
     }
 
@@ -622,6 +643,7 @@ impl RelayConnection {
         let mut wire = self.wire.lock().unwrap();
         // The transport sink takes the same lock before it writes the SDK frame.
         let id = send(&request.method);
+        let (stored, output) = tokio::sync::mpsc::channel(1);
         let manual = self
             .approvals
             .begin_operation(&id, &request.method, &mut params, admission.deadline);
@@ -634,6 +656,7 @@ impl RelayConnection {
                 frame: Some((params, session.open_generation, admission)),
                 started: started.clone(),
                 reply,
+                stored: Some(stored),
             },
         );
         self.pending_changed.notify_one();
@@ -641,6 +664,7 @@ impl RelayConnection {
             reply: receiver,
             binding_generation: session.binding_generation.subscribe(),
             started,
+            output,
         })
     }
 
@@ -762,10 +786,11 @@ impl RelayConnection {
         generation: u64,
         write: impl FnOnce() -> std::task::Poll<std::io::Result<usize>>,
     ) -> Option<std::task::Poll<std::io::Result<usize>>> {
-        let session = self.session.lock().unwrap();
-        if session.open_generation != generation || session.binding.is_none() {
+        let mut session = self.session.lock().unwrap();
+        if session.open_generation != generation {
             return None;
         }
+        let live = session.binding.as_mut()?;
         let mut wire = self.wire.lock().unwrap();
         let request = wire.get_mut(id)?;
         if request.revoked.is_cancelled() {
@@ -774,6 +799,7 @@ impl RelayConnection {
         let result = write();
         if matches!(result, std::task::Poll::Ready(Ok(bytes)) if bytes > 0) {
             request.started.store(true, Ordering::Release);
+            Self::reserve_origin(&mut live.origins, id, request.stored.take());
         }
         Some(result)
     }

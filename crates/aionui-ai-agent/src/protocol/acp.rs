@@ -686,6 +686,23 @@ impl AcpProtocol {
         self.relay.unsubscribe(binding, conn);
     }
 
+    pub(crate) fn relay_subscribers(&self) -> Option<acp_relay::Subscribers> {
+        self.relay.subscribers()
+    }
+
+    pub(crate) fn take_notice_turns(&self) -> Option<mpsc::UnboundedReceiver<acp_relay::NoticeTurn>> {
+        self.relay.take_notice_turns()
+    }
+
+    pub(crate) fn stop_notice_turn(&self, turn_id: &str) -> bool {
+        let Some(session) = self.relay.notice_session(turn_id) else {
+            return false;
+        };
+        self.cancel(CancelNotification::new(session));
+        self.relay.cancel_questions();
+        true
+    }
+
     pub(crate) fn questions(&self) -> Vec<(aionui_api_types::PendingConfirmation, bool)> {
         self.relay.questions()
     }
@@ -1282,8 +1299,11 @@ async fn run_sdk_background(
                         }),
                     );
                     if handshake_relay.offers_notifications() {
-                        // Subscribers can answer children's questions.
-                        meta.insert(acp_relay::CHILD_APPROVALS.into(), serde_json::json!(true));
+                        // Subscribers see and answer what has no place in the
+                        // ordinary stream.
+                        for opt_in in acp_relay::SUBSCRIBER_OPT_INS {
+                            meta.insert(opt_in.into(), serde_json::json!(true));
+                        }
                     }
                     if handshake_relay.approvals.offered() {
                         meta.insert(super::bound_approval::META.into(), serde_json::json!({"version":1}));

@@ -595,6 +595,7 @@ fn unreadable_extension_results_settle_with_an_unknown_outcome() {
                 frame: None,
                 started: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 reply,
+                stored: None,
             },
         );
         let capture = TranscriptCapture::default();
@@ -623,6 +624,7 @@ fn a_wrong_version_error_for_a_live_extension_is_an_invalid_envelope() {
             frame: None,
             started: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             reply,
+            stored: None,
         },
     );
     let capture = TranscriptCapture::default();

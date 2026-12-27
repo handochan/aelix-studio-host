@@ -732,14 +732,33 @@ impl ConversationService {
             conversation_id: conversation_id.to_owned(),
             user_id: user_id.to_owned(),
             repo: self.conversation_repo.clone(),
-            broadcaster: crate::bound_stream::for_agent(&self.broadcaster, agent),
+            broadcaster: crate::bound_stream::between_turns(&self.broadcaster, agent),
             persistence: self.runtime_persistence(),
             runtime_state: Arc::clone(&self.runtime_state),
             title_only,
             pending_started_ttl: crate::background_stream::PENDING_STARTED_TTL,
         };
+        let notices = match agent {
+            AgentInstance::Acp(acp) => acp.take_notice_turns(),
+            _ => None,
+        };
+        let writer = crate::notice_turns::NoticeWriter {
+            conversation_id: conversation_id.to_owned(),
+            user_id: user_id.to_owned(),
+            repo: self.conversation_repo.clone(),
+            broadcaster: self.broadcaster.clone(),
+            persistence: self.runtime_persistence(),
+            runtime_state: Arc::clone(&self.runtime_state),
+        };
         let rx = agent.subscribe();
-        let join = tokio::spawn(watcher.run(rx));
+        let join = tokio::spawn(async move {
+            let notices = async {
+                if let Some(notices) = notices {
+                    writer.run(notices).await;
+                }
+            };
+            tokio::join!(watcher.run(rx), notices);
+        });
         map.insert(
             conversation_id.to_owned(),
             crate::background_stream::BackgroundWatcherHandle { instance_ptr, join },
@@ -4570,6 +4589,9 @@ impl ConversationService {
                 });
             }
             StopAction::Idle | StopAction::Unmatched => {
+                if idle_wait.is_none() && cause == TurnCancelCause::UserRequested {
+                    self.stop_notice_turn(user_id, conversation_id, turn_id);
+                }
                 if let Some(receipt) = idle_wait {
                     receipt.wait().await.map_err(|reason| {
                         warn!(
@@ -4630,6 +4652,22 @@ impl ConversationService {
         Ok(CancelConversationResponse {
             runtime: self.runtime_summary_for(conversation_id).await,
         })
+    }
+
+    /// A turn that an extension request started has no claim, so Stop reaches
+    /// it here. A user turn waiting behind it has one, and its own Stop ends
+    /// both. The lock keeps a new claim from getting this cancel.
+    fn stop_notice_turn(&self, user_id: &str, conversation_id: &str, turn_id: &str) {
+        self.runtime_state.while_unclaimed(conversation_id, || {
+            self.task_manager.visit_task(conversation_id, &mut |agent| {
+                if let AgentInstance::Acp(agent) = agent
+                    && agent.relay_owned_by(user_id)
+                    && agent.stop_notice_turn(turn_id)
+                {
+                    info!(conversation_id, turn_id, "Stop sent for a turn without a user message");
+                }
+            });
+        });
     }
 
     pub async fn renew_active_lease(

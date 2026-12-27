@@ -13,6 +13,8 @@ use tokio::time::Instant;
 
 use crate::{ConversationError, ConversationService};
 
+/// How long a result waits for the output of its turn to be stored.
+const STORE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long the operator's answer may wait for the pipe.
 const ANSWER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(45);
 
@@ -467,6 +469,9 @@ async fn settle_call(
     tokio::select! {
         biased;
         result = &mut call.reply => {
+            // Whoever reads the messages after this answer finds the output
+            // of the turn that the request started.
+            let _ = tokio::time::timeout(STORE_DEADLINE, call.output.recv()).await;
             report_result(result_tx.take(), response(&call, result));
             return;
         }
@@ -560,6 +565,7 @@ mod tests {
                 reply,
                 binding_generation,
                 started: Arc::default(),
+                output: tokio::sync::mpsc::channel(1).1,
             },
             reservation,
             Instant::now() + DEADLINE,

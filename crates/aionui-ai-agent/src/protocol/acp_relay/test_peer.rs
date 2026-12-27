@@ -11,6 +11,7 @@ use crate::protocol::acp_transcript::TranscriptCapture;
 use crate::protocol::bound_approval::{ApprovalContext, BoundApprovals};
 
 pub(super) const NOTIFY: &str = "_aelix/session/fixture/changed";
+pub(super) const CALL: &str = "_aelix/session/fixture/wake";
 
 pub(super) struct Peer {
     pub relay: RelayConnection,
@@ -34,7 +35,7 @@ impl Peer {
         relay.negotiate(
             &serde_json::from_value(
                 json!({"protocolVersion":1,"agentInfo":{"name":"aelix-acp","version":"1"},
-                "agentCapabilities":{"_meta":{(META_KEY):{"version":1,"requests":[],"notifications":notifications}}}}),
+                "agentCapabilities":{"_meta":{(META_KEY):{"version":1,"requests":[CALL],"notifications":notifications}}}}),
             )
             .unwrap(),
         );
@@ -62,7 +63,7 @@ impl Peer {
         let attempt = self.relay.prepare_open(&mut meta, Some(&SessionId::new("s")));
         let mut echo = meta.unwrap()[META_KEY].clone();
         let binding = echo["bindingId"].as_str().unwrap().to_owned();
-        echo["requests"] = json!([]);
+        echo["requests"] = json!([CALL]);
         echo["notifications"] = json!(notifications);
         let meta = json!({(META_KEY):echo});
         self.relay.opened(SessionId::new("s"), attempt, meta.as_object());
