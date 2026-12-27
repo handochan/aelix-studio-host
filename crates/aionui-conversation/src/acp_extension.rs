@@ -127,7 +127,7 @@ impl Drop for Reservation {
 }
 
 impl ConversationService {
-    fn with_extension_agent<T>(
+    pub(crate) fn with_extension_agent<T>(
         &self,
         owner: &str,
         conversation: &str,

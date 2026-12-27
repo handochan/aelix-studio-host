@@ -1191,3 +1191,6 @@ mod attachment_provenance;
 
 #[path = "bound_approval.rs"]
 mod bound_approval;
+
+#[path = "s3/mod.rs"]
+mod s3;

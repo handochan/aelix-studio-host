@@ -646,6 +646,11 @@ impl AcpAgentManager {
         self.protocol.relay_discovery()
     }
 
+    /// The live extension binding of this session, if it negotiated one.
+    pub fn relay_binding(&self) -> Option<String> {
+        self.protocol.relay_binding()
+    }
+
     pub fn byte_grants(
         &self,
         binding: &str,
@@ -666,6 +671,20 @@ impl AcpAgentManager {
 
     pub fn relay_input_history(&self) -> Arc<crate::protocol::acp_relay::AcpInputHistory> {
         self.protocol.relay_input_history()
+    }
+
+    /// Deliver the notifications of the live `binding` to one socket.
+    pub fn relay_subscribe(
+        &self,
+        binding: &str,
+        conn: aionui_realtime::ConnectionId,
+        queue: &Arc<aionui_realtime::ScopedQueue>,
+    ) -> Result<(), crate::protocol::acp_relay::RelayError> {
+        self.protocol.relay_subscribe(binding, conn, queue)
+    }
+
+    pub fn relay_unsubscribe(&self, binding: &str, conn: aionui_realtime::ConnectionId) {
+        self.protocol.relay_unsubscribe(binding, conn);
     }
 
     pub fn with_session_repository(mut self, repo: Arc<dyn aionui_db::IAcpSessionRepository>) -> Self {

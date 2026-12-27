@@ -128,6 +128,10 @@ impl BoundApprovals {
         self.context.is_some()
     }
 
+    pub(super) fn conversation(&self) -> Option<&str> {
+        self.context.as_ref().map(|context| context.conversation.as_str())
+    }
+
     pub(super) fn attach_writer(&self, writer: mpsc::WeakSender<StandardFrame>) {
         let _ = self.writer.set(writer);
     }

@@ -1,6 +1,9 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
+
+use crate::scoped::ScopedQueue;
 
 /// Unique identifier for a WebSocket connection.
 ///
@@ -146,6 +149,8 @@ pub struct ClientInfo {
     pub last_ping: Instant,
     /// Sender for outbound messages to this connection.
     pub tx: mpsc::Sender<WsOutbound>,
+    /// Frames of the conversation bindings this connection subscribed to.
+    pub scoped: Arc<ScopedQueue>,
 }
 
 /// Server sends ping every 30 seconds.

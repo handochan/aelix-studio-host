@@ -1,5 +1,8 @@
 use std::sync::Arc;
-use std::{future::Future, pin::Pin};
+use std::{
+    future::{Future, poll_fn},
+    pin::Pin,
+};
 
 use aionui_api_types::WebSocketMessage;
 use aionui_common::WsSessionGuard;
@@ -7,13 +10,14 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use axum::extract::{Extension, WebSocketUpgrade};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::manager::{TokenValidator, WebSocketManager};
 use crate::router::MessageRouter;
+use crate::scoped::ScopedQueue;
 use crate::types::{ConnectionId, PER_CONNECTION_BUFFER, RealtimeError, WebSocketCloseCode, WsOutbound};
 
 /// Extracts a JWT token from WebSocket upgrade request headers.
@@ -94,12 +98,13 @@ async fn handle_socket(
 
     let (tx, rx) = mpsc::channel::<WsOutbound>(PER_CONNECTION_BUFFER);
     let conn_id = state.manager.add_client_for_user(user_id.clone(), token, tx);
+    let scoped = state.manager.scoped_queue(conn_id).unwrap_or_default();
 
     info!(%conn_id, user_id = %user_id, "websocket connection established");
 
     let (ws_sender, ws_receiver) = socket.split();
 
-    let mut send_handle = tokio::spawn(send_loop(conn_id, rx, ws_sender, session.clone()));
+    let mut send_handle = tokio::spawn(send_loop(conn_id, rx, scoped, ws_sender, session.clone()));
     tokio::select! {
         _ = &mut send_handle => {},
         _ = recv_loop(conn_id, &user_id, ws_receiver, &state, session.as_ref()) => {
@@ -128,19 +133,28 @@ async fn send_realtime_error_and_close(mut socket: WebSocket, error: RealtimeErr
 // Send loop
 // -------------------------------------------------------------------
 
-/// Reads `WsOutbound` from the per-connection channel and forwards
-/// them to the WebSocket sink.
+type WsSender = futures_util::stream::SplitSink<WebSocket, Message>;
+
+/// Reads `WsOutbound` from the per-connection channel and frames from the
+/// scoped queue, and forwards them to the WebSocket sink.
 async fn send_loop(
     conn_id: ConnectionId,
     mut rx: mpsc::Receiver<WsOutbound>,
-    mut sender: futures_util::stream::SplitSink<WebSocket, Message>,
+    scoped: Arc<ScopedQueue>,
+    mut sender: WsSender,
     session: Option<WsSessionGuard>,
 ) {
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let aborted = scoped.aborted();
+    tokio::pin!(aborted);
     loop {
         let outgoing = tokio::select! {
-            msg = rx.recv() => msg,
+            biased;
+            () = &mut aborted => {
+                warn!(%conn_id, "closing a socket that cannot take a resync notice");
+                break;
+            }
             _ = interval.tick(), if session.is_some() => {
                 if let Some(guard) = &session
                     && !guard.recheck().await
@@ -150,31 +164,32 @@ async fn send_loop(
                 }
                 continue;
             },
+            () = scoped.ready() => None,
+            msg = rx.recv() => match msg {
+                Some(outbound) => Some(outbound),
+                None => break,
+            },
         };
-        let Some(outbound) = outgoing else { break };
         if session.as_ref().is_some_and(|guard| !guard.valid()) {
             close_expired_session(&mut sender).await;
             break;
         }
-        let close = matches!(outbound, WsOutbound::Close(..) | WsOutbound::TextThenClose(..));
-        let msg = match outbound {
-            WsOutbound::Text(text) => Message::Text(text.into()),
-            WsOutbound::Close(code, reason) => Message::Close(Some(CloseFrame {
-                code: code.as_u16(),
-                reason: reason.into(),
-            })),
-            WsOutbound::TextThenClose(text, code, reason) => {
-                if sender.send(Message::Text(text.into())).await.is_err() {
-                    debug!(%conn_id, "send loop: socket write failed, exiting");
-                    break;
-                }
-                Message::Close(Some(CloseFrame {
-                    code: code.as_u16(),
-                    reason: reason.into(),
-                }))
+        let close = matches!(outgoing, Some(WsOutbound::Close(..) | WsOutbound::TextThenClose(..)));
+        // A stalled socket must not hold back the end of its connection.
+        let sent = tokio::select! {
+            biased;
+            () = &mut aborted => {
+                warn!(%conn_id, "closing a stalled socket that cannot take a resync notice");
+                break;
             }
+            sent = async {
+                match outgoing {
+                    Some(outbound) => send_outbound(&mut sender, outbound).await,
+                    None => send_scoped(&mut sender, &scoped, session.as_ref()).await,
+                }
+            } => sent,
         };
-        if sender.send(msg).await.is_err() {
+        if sent.is_err() {
             debug!(%conn_id, "send loop: socket write failed, exiting");
             break;
         }
@@ -184,7 +199,44 @@ async fn send_loop(
     }
 }
 
-async fn close_expired_session(sender: &mut futures_util::stream::SplitSink<WebSocket, Message>) {
+async fn send_outbound(sender: &mut WsSender, outbound: WsOutbound) -> Result<(), axum::Error> {
+    let close = |code: WebSocketCloseCode, reason: String| {
+        Message::Close(Some(CloseFrame {
+            code: code.as_u16(),
+            reason: reason.into(),
+        }))
+    };
+    match outbound {
+        WsOutbound::Text(text) => sender.send(Message::Text(text.into())).await,
+        WsOutbound::Close(code, reason) => sender.send(close(code, reason)).await,
+        WsOutbound::TextThenClose(text, code, reason) => {
+            sender.send(Message::Text(text.into())).await?;
+            sender.send(close(code, reason)).await
+        }
+    }
+}
+
+/// Hand one scoped frame to the socket. The hand-off runs under the token
+/// issuer's revocation fence and the queue's lock, so a logout, a closed
+/// binding or an unsubscribe comes either before it, and the frame is never
+/// sent, or after it.
+async fn send_scoped(
+    sender: &mut WsSender,
+    scoped: &ScopedQueue,
+    session: Option<&WsSessionGuard>,
+) -> Result<(), axum::Error> {
+    poll_fn(|cx| Pin::new(&mut *sender).poll_ready(cx)).await?;
+    let mut handed = Ok(());
+    let mut hand_off = || scoped.take(|text| handed = Pin::new(&mut *sender).start_send(Message::Text(text)));
+    match session {
+        Some(guard) => guard.while_current(&mut hand_off),
+        None => hand_off(),
+    }
+    handed?;
+    sender.flush().await
+}
+
+async fn close_expired_session(sender: &mut WsSender) {
     if let Ok(text) = serde_json::to_string(&RealtimeError::AuthExpired.into_event()) {
         let _ = sender.send(Message::Text(text.into())).await;
     }

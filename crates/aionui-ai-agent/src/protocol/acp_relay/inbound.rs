@@ -251,10 +251,17 @@ impl RelayConnection {
         }
     }
 
+    /// Input that no consumer can read may have been part of a staged replay
+    /// or of the notification sequence.
+    fn unreadable(&self, transcript: &TranscriptCapture) {
+        transcript.unreadable_input();
+        self.notification_gap(None);
+        self.rejections.note(Rejection::Unreadable, "line", "other", None);
+    }
+
     pub(in crate::protocol) fn admit_aelix(&self, line: &str, transcript: &TranscriptCapture) -> Option<IncomingFrame> {
         if line.len() > STDIO_LINE_LIMIT {
-            transcript.unreadable_input();
-            self.rejections.note(Rejection::Unreadable, "line", "other", None);
+            self.unreadable(transcript);
             return None;
         }
         if line.trim_start().starts_with('[') {
@@ -262,12 +269,12 @@ impl RelayConnection {
                 // ACP stdio carries one message per line. A batch could hide
                 // replay frames, so a staged transcript cannot complete.
                 transcript.unreadable_input();
+                self.notification_gap(None);
                 self.rejections.note(Rejection::Batch, "line", "other", None);
                 return None;
             }
             let Some(entries) = json::batch(line) else {
-                transcript.unreadable_input();
-                self.rejections.note(Rejection::Unreadable, "line", "other", None);
+                self.unreadable(transcript);
                 return None;
             };
             let mut accepted = Vec::new();
@@ -283,8 +290,7 @@ impl RelayConnection {
 
     fn admit_member(&self, raw: &str, transcript: &TranscriptCapture) -> Option<IncomingFrame> {
         let Some(fields) = json::fields(raw) else {
-            transcript.unreadable_input();
-            self.rejections.note(Rejection::Unreadable, "line", "other", None);
+            self.unreadable(transcript);
             return None;
         };
         let version = fields
@@ -460,6 +466,20 @@ impl RelayConnection {
         {
             return call;
         }
+        if self.candidate
+            && let Some(method) = method.filter(|method| method.starts_with(super::METHOD_PREFIX))
+        {
+            if !matches!(id, Some(Some(_))) {
+                return if self.relay_notification(raw, fields, version, method) {
+                    Call::Consumed
+                } else {
+                    Call::Rejected { reply: None }
+                };
+            }
+            // The relay carries no peer requests; the checks below refuse
+            // this one. It still took the place of a notification.
+            self.notification_gap(Some(method));
+        }
         // Only an unambiguous request envelope can be answered. A hybrid or
         // wrong-version frame may share an ID with a pending Host request.
         let (Some(method), Some("2.0"), false, false) = (
@@ -489,9 +509,7 @@ impl RelayConnection {
             };
         }
         if self.candidate && method.starts_with(super::METHOD_PREFIX) {
-            // The relay negotiates Host requests only. Refuse peer requests
-            // in its namespace and ignore notifications.
-            return id.map_or(Call::Consumed, |id| Call::Rejected { reply: Some(id) });
+            return rejected();
         }
         let Some(params) = json::value(params) else {
             return rejected();
@@ -586,9 +604,12 @@ impl RelayConnection {
     }
 
     fn publish_standard(&self, id: &RequestId, value: Value, transcript: &TranscriptCapture) -> Option<IncomingFrame> {
-        self.retire_standard_if(id, |request| {
+        let request = self.retire_standard_if(id, |request| {
             request.written && request.deadline > tokio::time::Instant::now()
         })?;
+        if let (Some(generation), Some(result)) = (request.open, value.get("result")) {
+            self.open_reply(generation, result);
+        }
         let line = value.to_string();
         transcript.observe(&line);
         Some(IncomingFrame::Sdk(line))

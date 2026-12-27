@@ -1,5 +1,7 @@
 //! Host-side ACP session relay. Feature payloads stay opaque at this boundary.
+mod feed;
 mod inbound;
+mod methods;
 mod pending;
 pub(super) use inbound::INVALID_PARAMS_STUB;
 pub(crate) use inbound::PeerLines;
@@ -8,13 +10,15 @@ pub(super) use pending::LOCAL_TIMEOUT;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use agent_client_protocol::schema::v1::{
     ContentBlock, InitializeResponse, Meta, RequestId, SessionId, SessionNotification, SessionUpdate,
 };
 use aionui_api_types::{AcpExtensionDiscovery, AcpExtensionRequest, AgentMetadata};
+use feed::ExtensionFeed;
+use methods::Methods;
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use tokio::sync::{oneshot, watch};
@@ -74,31 +78,6 @@ pub fn valid_method(method: &str) -> bool {
         })
 }
 
-#[derive(Deserialize)]
-struct Advertisement {
-    version: u32,
-    requests: Vec<String>,
-    notifications: Vec<String>,
-}
-
-fn advertisement(response: &InitializeResponse) -> Option<Vec<String>> {
-    if response.agent_info.as_ref()?.name != "aelix-acp" {
-        return None;
-    }
-    let raw = response.agent_capabilities.meta.as_ref()?.get(META_KEY)?;
-    if serde_json::to_vec(raw).ok()?.len() > 8 * 1024 {
-        return None;
-    }
-    let ad: Advertisement = serde_json::from_value(raw.clone()).ok()?;
-    let unique = ad.requests.iter().collect::<HashSet<_>>().len() == ad.requests.len();
-    (ad.version == 1
-        && ad.notifications.is_empty()
-        && ad.requests.len() <= 32
-        && unique
-        && ad.requests.iter().all(|method| valid_method(method)))
-    .then_some(ad.requests)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayError {
     NoLiveTask,
@@ -116,7 +95,7 @@ pub enum RelayError {
 pub(crate) struct RelayConnection {
     pub(crate) candidate: bool,
     pub(super) offer_host_bytes: bool,
-    requests: OnceLock<Vec<String>>,
+    methods: OnceLock<Methods>,
     aelix_peer: OnceLock<bool>,
     bootstrap_prelude: Mutex<Vec<String>>,
     host_bytes: AtomicBool,
@@ -134,14 +113,34 @@ struct RelaySession {
     idle_stop: Option<IdleStop>,
     open: bool,
     open_generation: u64,
-    binding: Option<(SessionId, String)>,
+    opening: Option<Opening>,
+    binding: Option<LiveBinding>,
     binding_generation: watch::Sender<Option<RelayError>>,
     byte_grants: Option<Arc<ByteGrantBinding>>,
     prompt: Option<ActivePrompt>,
 }
 
+/// What the current open request carries, until its reply is admitted.
+struct Opening {
+    /// Gone once nobody waits for the reply any more.
+    waiting: Weak<()>,
+    /// The nonce the reply must echo. `None` without a negotiated relay.
+    binding_id: Option<String>,
+    /// The session a load names; its reply does not repeat it.
+    session: Option<SessionId>,
+}
+
+struct LiveBinding {
+    session: SessionId,
+    id: String,
+    methods: Methods,
+    /// Present when this binding relays agent notifications.
+    feed: Option<ExtensionFeed>,
+}
+
 pub(crate) struct OpenAttempt {
     generation: u64,
+    _waiting: Arc<()>,
     binding_id: Option<String>,
     approvals: Arc<super::bound_approval::BoundApprovals>,
 }
@@ -159,7 +158,10 @@ impl RelaySession {
         if let Some(stop) = self.idle_stop.take() {
             stop.fail(reason);
         }
-        if self.binding.take().is_some() {
+        if let Some(binding) = self.binding.take() {
+            if let Some(feed) = binding.feed {
+                feed.close();
+            }
             self.binding_generation.send_replace(Some(reason));
             tracing::info!("ACP session extension binding closed");
         }
@@ -168,6 +170,7 @@ impl RelaySession {
         }
         self.open_generation += 1;
         self.open = false;
+        self.opening = None;
         self.prompt = None;
     }
 }
@@ -334,7 +337,7 @@ impl RelayConnection {
         Self {
             candidate,
             offer_host_bytes: candidate && standalone,
-            requests: OnceLock::new(),
+            methods: OnceLock::new(),
             aelix_peer: OnceLock::new(),
             bootstrap_prelude: Mutex::new(Vec::new()),
             host_bytes: AtomicBool::new(false),
@@ -343,6 +346,7 @@ impl RelayConnection {
                 idle_stop: None,
                 open: false,
                 open_generation: 0,
+                opening: None,
                 binding: None,
                 binding_generation: watch::channel(None).0,
                 prompt: None,
@@ -357,6 +361,12 @@ impl RelayConnection {
         }
     }
 
+    /// Notifications need a conversation to deliver to. Only a protected
+    /// standalone task has one.
+    pub(super) fn offers_notifications(&self) -> bool {
+        self.candidate && self.approvals.offered()
+    }
+
     pub(crate) fn negotiate(&self, response: &InitializeResponse) {
         self.identify_peer(
             response
@@ -368,7 +378,7 @@ impl RelayConnection {
             self.standard_pending.lock().unwrap().clear();
         }
         if self.candidate
-            && let Some(requests) = advertisement(response)
+            && let Some(methods) = Methods::advertised(response, self.offers_notifications())
         {
             self.approvals.negotiate(
                 response
@@ -377,7 +387,7 @@ impl RelayConnection {
                     .as_ref()
                     .and_then(|meta| meta.get(super::bound_approval::META)),
             );
-            let _ = self.requests.set(requests);
+            let _ = self.methods.set(methods);
             self.host_bytes.store(
                 self.offer_host_bytes
                     && response
@@ -388,7 +398,7 @@ impl RelayConnection {
                         .is_some_and(|offer| offer == &json!({"version": 1})),
                 Ordering::Release,
             );
-            tracing::info!("ACP session extension requests negotiated");
+            tracing::info!("ACP session extensions negotiated");
         }
     }
 
@@ -413,43 +423,77 @@ impl RelayConnection {
         let mut session = self.session.lock().unwrap();
         self.approvals.retire();
         session.close(RelayError::BindingUnknown);
-        let id = self.requests.get().map(|_| {
+        let id = self.methods.get().map(|_| {
             let id = uuid::Uuid::new_v4().to_string();
             meta.get_or_insert_with(Meta::new)
                 .insert(META_KEY.into(), json!({ "bindingId": id }));
             self.approvals.opening(&id, load);
             id
         });
+        let waiting = Arc::new(());
+        session.opening = Some(Opening {
+            waiting: Arc::downgrade(&waiting),
+            binding_id: id.clone(),
+            session: load.cloned(),
+        });
         OpenAttempt {
             generation: session.open_generation,
+            _waiting: waiting,
             binding_id: id,
             approvals: self.approvals.clone(),
         }
     }
 
     pub(crate) fn opened(&self, session_id: SessionId, attempt: OpenAttempt, meta: Option<&Meta>) {
-        let echo = meta
-            .and_then(|m| m.get(META_KEY))
-            .and_then(|v| v.get("bindingId"))
-            .and_then(Value::as_str);
+        self.bind(attempt.generation, Some(session_id), meta.and_then(|m| m.get(META_KEY)));
+    }
+
+    /// Apply an admitted open reply before the next line of stdout, which may
+    /// already belong to the new binding.
+    fn open_reply(&self, generation: u64, result: &Value) {
+        let session = result["sessionId"].as_str().map(SessionId::new);
+        self.bind(generation, session, result["_meta"].get(META_KEY));
+    }
+
+    /// Bind the session of one open attempt. Only its first call has effect.
+    fn bind(&self, generation: u64, session_id: Option<SessionId>, echo: Option<&Value>) {
         let mut session = self.session.lock().unwrap();
-        if session.open_generation != attempt.generation {
+        if session.open_generation != generation {
             return;
         }
+        let Some(opening) = session
+            .opening
+            .take()
+            .filter(|opening| opening.waiting.strong_count() > 0)
+        else {
+            return;
+        };
         session.open = true;
-        if let Some(id) = &attempt.binding_id {
-            if echo == Some(id.as_str()) {
-                session.binding_generation = watch::channel(None).0;
-                self.approvals.opened(id, &session_id);
-                session.binding = Some((session_id, id.clone()));
-                if self.host_bytes.load(Ordering::Acquire) {
-                    session.byte_grants = Some(Arc::default());
-                }
-                tracing::info!("ACP session extension binding opened");
-            } else {
-                tracing::warn!("ACP session extension binding echo did not match");
-            }
+        let Some(id) = opening.binding_id else { return };
+        let methods = echo
+            .filter(|echo| echo["bindingId"] == id.as_str())
+            .and_then(|echo| self.methods.get()?.narrowed(echo));
+        let (Some(session_id), Some(methods)) = (opening.session.or(session_id), methods) else {
+            tracing::warn!("ACP session extension binding echo was refused");
+            return;
+        };
+        session.binding_generation = watch::channel(None).0;
+        self.approvals.opened(&id, &session_id);
+        let feed = self
+            .approvals
+            .conversation()
+            .filter(|_| !methods.notifications.is_empty())
+            .map(|conversation| ExtensionFeed::new(conversation, &id));
+        if self.host_bytes.load(Ordering::Acquire) {
+            session.byte_grants = Some(Arc::default());
         }
+        tracing::info!(notifications = feed.is_some(), "ACP session extension binding opened");
+        session.binding = Some(LiveBinding {
+            session: session_id,
+            id,
+            methods,
+            feed,
+        });
     }
 
     pub(crate) fn stop_approvals(&self) {
@@ -468,20 +512,25 @@ impl RelayConnection {
         if !session.open {
             return Err(RelayError::NoLiveTask);
         }
-        let requests = self.requests.get().ok_or(RelayError::Unavailable)?;
+        let live = session.binding.as_ref().ok_or(RelayError::Unavailable)?;
         Ok(AcpExtensionDiscovery {
             version: 1,
-            binding_id: session.binding.as_ref().ok_or(RelayError::Unavailable)?.1.clone(),
-            requests: requests.clone(),
-            notifications: Vec::new(),
+            binding_id: live.id.clone(),
+            requests: live.methods.requests.clone(),
+            notifications: live.methods.notifications.clone(),
             host_bytes: session.byte_grants.is_some(),
         })
     }
 
+    pub(crate) fn binding_id(&self) -> Option<String> {
+        let session = self.session.lock().unwrap();
+        session.binding.as_ref().map(|live| live.id.clone())
+    }
+
     pub(crate) fn byte_grants(&self, binding_id: &str) -> Result<Arc<ByteGrantBinding>, RelayError> {
         let session = self.session.lock().unwrap();
-        let (_, current) = session.binding.as_ref().ok_or(RelayError::Unavailable)?;
-        if binding_id != current {
+        let live = session.binding.as_ref().ok_or(RelayError::Unavailable)?;
+        if binding_id != live.id {
             return Err(RelayError::StaleBinding);
         }
         session.byte_grants.clone().ok_or(RelayError::Unavailable)
@@ -525,8 +574,8 @@ impl RelayConnection {
 
     pub(super) fn reverse_binding(&self, request: &ReadRequest) -> Option<Arc<ByteGrantBinding>> {
         let session = self.session.lock().unwrap();
-        let (session_id, binding_id) = session.binding.as_ref()?;
-        if session_id.0.as_ref() != request.session_id || *binding_id != request.binding_id {
+        let live = session.binding.as_ref()?;
+        if live.session.0.as_ref() != request.session_id || live.id != request.binding_id {
             return None;
         }
         session.byte_grants.clone()
@@ -539,16 +588,11 @@ impl RelayConnection {
         send: impl FnOnce(&str) -> RequestId,
     ) -> Result<RelayCall, RelayError> {
         let session = self.session.lock().unwrap();
-        let (session_id, binding_id) = session.binding.as_ref().ok_or(RelayError::StaleBinding)?;
-        if binding_id != &request.binding_id {
+        let live = session.binding.as_ref().ok_or(RelayError::StaleBinding)?;
+        if live.id != request.binding_id {
             return Err(RelayError::StaleBinding);
         }
-        if !valid_method(&request.method)
-            || !self
-                .requests
-                .get()
-                .is_some_and(|methods| methods.contains(&request.method))
-        {
+        if !valid_method(&request.method) || !live.methods.requests.contains(&request.method) {
             return Err(RelayError::MethodDenied);
         }
         // The HTTP caller waits outside all locks and retries its authorized
@@ -556,7 +600,7 @@ impl RelayConnection {
         if session.write_wait(&request.method).is_some() {
             return Err(RelayError::Unavailable);
         }
-        let mut params = json!({ "sessionId": session_id, "bindingId": binding_id, "payload": request.payload });
+        let mut params = json!({ "sessionId": live.session, "bindingId": live.id, "payload": request.payload });
         let (reply, receiver) = oneshot::channel();
         let started = Arc::new(AtomicBool::new(false));
         let mut wire = self.wire.lock().unwrap();
@@ -760,7 +804,7 @@ impl RelayConnection {
     pub(crate) fn begin_prompt<T>(&self, sid: &SessionId, turn_id: &str, send: impl FnOnce() -> (RequestId, T)) -> T {
         let mut session = self.session.lock().unwrap();
         let (request_id, result) = send();
-        if session.binding.as_ref().is_some_and(|(bound, _)| bound == sid) {
+        if session.binding.as_ref().is_some_and(|live| live.session == *sid) {
             *self.input_history.latest.lock().unwrap() = Some((turn_id.to_owned(), 0));
             session.prompt = Some(ActivePrompt {
                 turn_id: turn_id.to_owned(),
@@ -792,7 +836,7 @@ impl RelayConnection {
             return None;
         }
         let mut session = self.session.lock().unwrap();
-        if session.binding.as_ref()?.0 != notification.session_id {
+        if session.binding.as_ref()?.session != notification.session_id {
             return None;
         }
         let prompt = session.prompt.as_mut().filter(|prompt| prompt.written)?;

@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::Instant;
 
-use super::{DEADLINE, RelayConnection, RelayError, sdk_ack};
+use super::{DEADLINE, OpenAttempt, RelayConnection, RelayError, sdk_ack};
 
 pub(crate) const LOCAL_TIMEOUT: &str = "hostRequestDeadline";
 
@@ -11,6 +11,8 @@ pub(super) struct PendingStandard {
     pub method: String,
     pub written: bool,
     pub deadline: Instant,
+    /// The open attempt this request belongs to.
+    pub open: Option<u64>,
     session_id: Option<String>,
 }
 
@@ -29,6 +31,7 @@ impl PendingStandard {
             method: method.to_owned(),
             written: false,
             deadline,
+            open: None,
             session_id: None,
         }
     }
@@ -46,18 +49,39 @@ impl RelayConnection {
         self.start_before(method, PendingStandard::deadline_for(method), send)
     }
 
+    /// Start `session/new`, `load` or `fork` for one open attempt. Admitting
+    /// its reply binds the session before the next line is read.
+    pub(in crate::protocol) fn start_open<T>(
+        &self,
+        method: &str,
+        attempt: &OpenAttempt,
+        send: impl FnOnce() -> agent_client_protocol::SentRequest<T>,
+    ) -> agent_client_protocol::SentRequest<T> {
+        let mut request = PendingStandard::new(method, PendingStandard::deadline_for(method));
+        request.open = Some(attempt.generation);
+        self.start(request, send)
+    }
+
     pub(in crate::protocol) fn start_before<T>(
         &self,
         method: &str,
         deadline: Instant,
         send: impl FnOnce() -> agent_client_protocol::SentRequest<T>,
     ) -> agent_client_protocol::SentRequest<T> {
-        if !self.aelix_admission() && method != "initialize" {
+        self.start(PendingStandard::new(method, deadline), send)
+    }
+
+    fn start<T>(
+        &self,
+        request: PendingStandard,
+        send: impl FnOnce() -> agent_client_protocol::SentRequest<T>,
+    ) -> agent_client_protocol::SentRequest<T> {
+        if !self.aelix_admission() && request.method != "initialize" {
             return send();
         }
         let mut pending = self.standard_pending.lock().unwrap();
         let sent = send();
-        pending.insert(sent.id().clone(), PendingStandard::new(method, deadline));
+        pending.insert(sent.id().clone(), request);
         self.pending_changed.notify_one();
         sent
     }
@@ -99,6 +123,15 @@ impl RelayConnection {
             .lock()
             .unwrap()
             .insert(id, PendingStandard::new(method, PendingStandard::deadline_for(method)));
+    }
+
+    /// One written open request of `attempt`, as `start_open` registers it.
+    #[cfg(test)]
+    pub(in crate::protocol) fn register_test_open(&self, id: RequestId, method: &str, attempt: &OpenAttempt) {
+        let mut request = PendingStandard::new(method, PendingStandard::deadline_for(method));
+        request.open = Some(attempt.generation);
+        request.written = true;
+        self.standard_pending.lock().unwrap().insert(id, request);
     }
 
     pub(in crate::protocol) fn pending_method(&self, id: &RequestId) -> Option<String> {

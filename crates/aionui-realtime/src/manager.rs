@@ -10,6 +10,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::broadcaster::EventBroadcaster;
+use crate::scoped::ScopedQueue;
 use crate::types::{
     ClientInfo, ConnectionId, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, RealtimeError, WebSocketCloseCode, WsOutbound,
 };
@@ -46,17 +47,24 @@ impl WebSocketManager {
             token,
             last_ping: Instant::now(),
             tx,
+            scoped: Arc::default(),
         };
         self.connections.insert(id, info);
         debug!(%id, "client added");
         id
     }
 
-    /// Remove a client connection by ID.
+    /// Remove a client connection by ID and withdraw its scoped frames.
     pub fn remove_client(&self, conn_id: ConnectionId) {
-        if self.connections.remove(&conn_id).is_some() {
+        if let Some((_, client)) = self.connections.remove(&conn_id) {
+            client.scoped.disconnect(conn_id);
             debug!(%conn_id, "client removed");
         }
+    }
+
+    /// The queue that carries scoped frames to a live connection.
+    pub fn scoped_queue(&self, conn_id: ConnectionId) -> Option<Arc<ScopedQueue>> {
+        self.connections.get(&conn_id).map(|client| client.scoped.clone())
     }
 
     /// Update the last heartbeat timestamp for a connection.
@@ -382,7 +390,9 @@ fn heartbeat_tick(connections: &DashMap<ConnectionId, ClientInfo>, token_validat
     }
 
     for conn_id in to_remove {
-        connections.remove(&conn_id);
+        if let Some((_, client)) = connections.remove(&conn_id) {
+            client.scoped.disconnect(conn_id);
+        }
         debug!(%conn_id, "connection removed by heartbeat");
     }
 }
@@ -700,6 +710,7 @@ mod tests {
                 token: "valid".into(),
                 last_ping: Instant::now(),
                 tx,
+                scoped: Arc::default(),
             },
         );
 
@@ -735,6 +746,7 @@ mod tests {
                 token: "valid".into(),
                 last_ping: old_ping,
                 tx,
+                scoped: Arc::default(),
             },
         );
 
@@ -767,6 +779,7 @@ mod tests {
                 token: "expired-token".into(),
                 last_ping: Instant::now(),
                 tx,
+                scoped: Arc::default(),
             },
         );
 
@@ -801,6 +814,7 @@ mod tests {
                 token: "expired-token".into(),
                 last_ping: Instant::now(),
                 tx,
+                scoped: Arc::default(),
             },
         );
 
@@ -825,6 +839,7 @@ mod tests {
                 token: "expired".into(),
                 last_ping: old_ping,
                 tx,
+                scoped: Arc::default(),
             },
         );
 
@@ -859,6 +874,7 @@ mod tests {
                 token: "good".into(),
                 last_ping: Instant::now(),
                 tx: tx1,
+                scoped: Arc::default(),
             },
         );
 
@@ -871,6 +887,7 @@ mod tests {
                 token: "good".into(),
                 last_ping: Instant::now() - (HEARTBEAT_TIMEOUT * 2),
                 tx: tx2,
+                scoped: Arc::default(),
             },
         );
 

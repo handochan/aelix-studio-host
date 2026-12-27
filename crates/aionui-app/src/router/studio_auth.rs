@@ -223,6 +223,7 @@ async fn admit(
     }
     if acp_relay || matches!(path, "/ws" | "/api/stt/stream") {
         let jwt = Arc::clone(&state.jwt);
+        let fence = Arc::clone(&state.jwt);
         let users = Arc::clone(&state.users);
         let expires = claims.exp;
         let generation = claims.session_generation;
@@ -235,10 +236,9 @@ async fn admit(
                         Ok(Some(user)) if user.session_generation == generation)
                 }
             },
-        );
+        )
+        .with_revocation_fence(move |write| fence.with_revocation_fence(write));
         if acp_relay {
-            let jwt = state.jwt.clone();
-            let guard = guard.with_revocation_fence(move |write| jwt.with_revocation_fence(write));
             request.extensions_mut().insert(AcpExtensionAdmission {
                 owner: OPERATOR.into(),
                 browser_session: Some((guard, generation)),

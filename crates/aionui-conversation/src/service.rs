@@ -730,7 +730,7 @@ impl ConversationService {
             conversation_id: conversation_id.to_owned(),
             user_id: user_id.to_owned(),
             repo: self.conversation_repo.clone(),
-            broadcaster: self.broadcaster.clone(),
+            broadcaster: crate::bound_stream::for_agent(&self.broadcaster, agent),
             persistence: self.runtime_persistence(),
             runtime_state: Arc::clone(&self.runtime_state),
             title_only,

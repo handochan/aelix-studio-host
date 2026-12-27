@@ -349,7 +349,7 @@ impl AcpProtocol {
     ) -> Result<(NewSessionResponse, Option<serde_json::Value>), AcpError> {
         let nonce = self.relay.prepare_open(&mut req.meta, None);
         let (response, models) = self
-            .send_request_capturing_legacy_models(req, AGENT_METHOD_NAMES.session_new, None)
+            .send_request_capturing_legacy_models(req, AGENT_METHOD_NAMES.session_new, &nonce, None)
             .await?;
         let response: NewSessionResponse = response;
         self.transcript.set_session(
@@ -376,7 +376,7 @@ impl AcpProtocol {
             None
         };
         let (response, models) = self
-            .send_request_capturing_legacy_models(req, AGENT_METHOD_NAMES.session_load, replay.as_ref())
+            .send_request_capturing_legacy_models(req, AGENT_METHOD_NAMES.session_load, &nonce, replay.as_ref())
             .await?;
         let response: LoadSessionResponse = response;
         let capable = self.supports_session_transcript(response.meta.as_ref());
@@ -413,7 +413,10 @@ impl AcpProtocol {
     /// Fork an existing ACP session into a new session.
     pub async fn fork_session(&self, mut req: ForkSessionRequest) -> Result<ForkSessionResponse, AcpError> {
         let nonce = self.relay.prepare_open(&mut req.meta, None);
-        let response = self.send_request(req, AGENT_METHOD_NAMES.session_fork).await?;
+        let method = AGENT_METHOD_NAMES.session_fork;
+        let response = self
+            .send_registered(req, method, |send| self.relay.start_open(method, &nonce, send))
+            .await?;
         self.transcript.set_session(
             response.session_id.clone(),
             self.supports_session_transcript(response.meta.as_ref()),
@@ -663,6 +666,26 @@ impl AcpProtocol {
         self.relay.input_history()
     }
 
+    pub(crate) fn relay_binding(&self) -> Option<String> {
+        self.relay.binding_id()
+    }
+
+    pub(crate) fn relay_subscribe(
+        &self,
+        binding: &str,
+        conn: aionui_realtime::ConnectionId,
+        queue: &Arc<aionui_realtime::ScopedQueue>,
+    ) -> Result<(), RelayError> {
+        if !self.is_connected() {
+            return Err(RelayError::NoLiveTask);
+        }
+        self.relay.subscribe(binding, conn, queue)
+    }
+
+    pub(crate) fn relay_unsubscribe(&self, binding: &str, conn: aionui_realtime::ConnectionId) {
+        self.relay.unsubscribe(binding, conn);
+    }
+
     pub(crate) fn stop_idle_approvals(&self) -> Option<acp_relay::ManualStopWait> {
         self.relay.stop_idle_approvals()
     }
@@ -835,15 +858,34 @@ impl AcpProtocol {
         Req: agent_client_protocol::JsonRpcRequest + serde::Serialize + std::fmt::Debug,
         Req::Response: serde::Serialize + std::fmt::Debug + Send,
     {
+        self.send_registered(req, method, |send| self.relay.start_standard(method, send))
+            .await
+    }
+
+    /// [`Self::send_request`] with the relay's bookkeeping for the request
+    /// chosen by `register`, which must call the given SDK send once.
+    async fn send_registered<Req>(
+        &self,
+        req: Req,
+        method: &str,
+        register: impl FnOnce(
+            &mut dyn FnMut() -> agent_client_protocol::SentRequest<Req::Response>,
+        ) -> agent_client_protocol::SentRequest<Req::Response>,
+    ) -> Result<Req::Response, AcpError>
+    where
+        Req: agent_client_protocol::JsonRpcRequest + serde::Serialize + std::fmt::Debug,
+        Req::Response: serde::Serialize + std::fmt::Debug + Send,
+    {
         self.ensure_connected()?;
         if !self.private_peer_diagnostics() {
             log_client_request(method, &json_str(&req));
         }
-        let rsp = self
-            .relay
-            .start_standard(method, || without_sdk_diagnostics(|| self.connection.send_request(req)))
-            .block_task()
-            .await;
+        let mut req = Some(req);
+        let mut send = || {
+            let req = req.take().expect("a request is sent once");
+            without_sdk_diagnostics(|| self.connection.send_request(req))
+        };
+        let rsp = register(&mut send).block_task().await;
         self.relay.log_settlement(method);
         if !self.private_peer_diagnostics() {
             log_agent_response(method, &json_or_err(&rsp));
@@ -858,6 +900,7 @@ impl AcpProtocol {
         &self,
         req: Req,
         method: &'static str,
+        attempt: &acp_relay::OpenAttempt,
         replay: Option<&CaptureGuard<'_, ReplayStage>>,
     ) -> Result<(Req::Response, Option<serde_json::Value>), AcpError>
     where
@@ -869,17 +912,18 @@ impl AcpProtocol {
             log_client_request(method, &json_str(&req));
         }
         let untyped = UntypedMessage::new(method, &req).map_err(|e| self.map_sdk_error(e, method))?;
+        let send = || {
+            self.relay.start_open(method, attempt, || {
+                without_sdk_diagnostics(|| self.connection.send_request(untyped))
+            })
+        };
         let sent = if let Some(replay) = replay {
             replay.register(|| {
-                let sent = self.relay.start_standard(method, || {
-                    without_sdk_diagnostics(|| self.connection.send_request(untyped))
-                });
+                let sent = send();
                 (sent.id().clone(), sent)
             })
         } else {
-            self.relay.start_standard(method, || {
-                without_sdk_diagnostics(|| self.connection.send_request(untyped))
-            })
+            send()
         };
         let raw = sent.block_task().await;
         self.relay.log_settlement(method);
@@ -1208,7 +1252,10 @@ async fn run_sdk_background(
                     let meta = req.client_capabilities.meta.get_or_insert_with(Default::default);
                     meta.insert(
                         acp_relay::META_KEY.into(),
-                        serde_json::json!({ "version": 1, "notifications": false }),
+                        serde_json::json!({
+                            "version": 1,
+                            "notifications": handshake_relay.offers_notifications(),
+                        }),
                     );
                     if handshake_relay.approvals.offered() {
                         meta.insert(super::bound_approval::META.into(), serde_json::json!({"version":1}));
