@@ -25,9 +25,10 @@ impl StreamableHttpTransport {
         let mut header_map = HeaderMap::new();
         for (k, v) in headers {
             let name = reqwest::header::HeaderName::from_bytes(k.as_bytes())
-                .map_err(|e| McpError::Transport(format!("Invalid header name '{}': {}", k, e)))?;
-            let value = HeaderValue::from_str(v)
-                .map_err(|e| McpError::Transport(format!("Invalid header value '{}': {}", v, e)))?;
+                .map_err(|e| McpError::connection("invalid_header", format!("Invalid header name '{}': {}", k, e)))?;
+            let value = HeaderValue::from_str(v).map_err(|e| {
+                McpError::connection("invalid_header", format!("Invalid value of header '{}': {}", k, e))
+            })?;
             header_map.insert(name, value);
         }
 
@@ -85,11 +86,10 @@ impl StreamableHttpTransport {
             let text = String::from_utf8_lossy(&body);
             serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text)).map_err(|e| {
                 // Name the place, not the content: serde quotes values.
-                McpError::Transport(format!(
-                    "Parse JSON response failed at line {} column {}",
-                    e.line(),
-                    e.column()
-                ))
+                McpError::connection(
+                    "malformed_reply",
+                    format!("Parse JSON response failed at line {} column {}", e.line(), e.column()),
+                )
             })
         }
     }
@@ -147,13 +147,10 @@ impl McpTransport for StreamableHttpTransport {
         let response = http_req
             .send()
             .await
-            .map_err(|e| McpError::Transport(format!("HTTP request failed: {}", e)))?;
+            .map_err(|e| McpError::connection("request_failed", format!("HTTP request failed: {}", e)))?;
 
         if !response.status().is_success() {
-            return Err(McpError::Transport(format!(
-                "HTTP request returned status: {}",
-                response.status()
-            )));
+            return Err(McpError::http_status("HTTP request", response.status()));
         }
 
         let rpc_response = self.parse_response(response).await?;

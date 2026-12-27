@@ -22,6 +22,13 @@ pub enum McpError {
     #[error("Transport error: {0}")]
     Transport(String),
 
+    /// A transport error with a cause that the log can name.
+    #[error("Transport error: {message}")]
+    Connection { kind: &'static str, message: String },
+
+    #[error("Transport error: {message}")]
+    HttpStatus { status: u16, message: String },
+
     #[error(transparent)]
     ResponseRead(#[from] ResponseReadError),
 
@@ -39,4 +46,33 @@ pub enum McpError {
 
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl McpError {
+    pub(crate) fn connection(kind: &'static str, message: String) -> Self {
+        Self::Connection { kind, message }
+    }
+
+    pub(crate) fn http_status(what: &str, status: reqwest::StatusCode) -> Self {
+        Self::HttpStatus {
+            status: status.as_u16(),
+            message: format!("{what} returned status: {status}"),
+        }
+    }
+
+    /// The cause without its text, for logs. The text can hold a URL with its
+    /// query, a command, or what the server sent.
+    pub fn kind(&self) -> String {
+        match self {
+            Self::Transport(_) => "transport".into(),
+            Self::Connection { kind, .. } => (*kind).into(),
+            Self::HttpStatus { status, .. } => format!("http_status_{status}"),
+            Self::ResponseRead(_) => "response_read".into(),
+            Self::JsonRpc { code, .. } => format!("json_rpc_{code}"),
+            Self::ServerNotFound(_) => "server_not_found".into(),
+            Self::ToolNotFound { .. } => "tool_not_found".into(),
+            Self::InitFailed(_) => "init_failed".into(),
+            Self::Io(_) => "io".into(),
+        }
+    }
 }
