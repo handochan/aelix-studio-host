@@ -11,7 +11,9 @@ use std::{
 };
 
 use chrono::Datelike;
-use tracing_subscriber::{EnvFilter, Layer, fmt, layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::{
+    EnvFilter, Layer, Registry, filter::filter_fn, fmt, layer::SubscriberExt, util::SubscriberInitExt,
+};
 
 use super::{BootstrapError, BootstrapErrorCode};
 
@@ -44,6 +46,18 @@ const AIONRS_TARGETS: &[&str] = &[
 ];
 
 const RAW_AIONRS_PAYLOAD_TARGETS: &[&str] = &["aion_agent", "aion_providers"];
+
+/// Target prefix of the ACP SDK and its schema crate.
+const ACP_SDK_TARGETS: &str = "agent_client_protocol";
+
+/// Drops the ACP SDK's own spans and events from every Host log. They can
+/// quote peer frames: the schema crate warns with the serde error of a list
+/// entry it skips (agent-client-protocol-schema-1.5.0/src/serde_util.rs:45-51),
+/// and the Host decodes other agents' replies outside the SDK connection. A
+/// global filter, unlike [`NOISE_SUPPRESSIONS`], holds for any `--log-level`.
+fn acp_sdk_filter() -> impl Layer<Registry> {
+    filter_fn(|metadata| !metadata.target().starts_with(ACP_SDK_TARGETS))
+}
 
 fn build_env_filter(log_level: Option<&str>) -> EnvFilter {
     let user_directives = log_level.unwrap_or("info");
@@ -211,6 +225,7 @@ pub fn init_tracing(
         .with_filter(aionrs_filter);
 
     tracing_subscriber::registry()
+        .with(acp_sdk_filter())
         .with(console_layer)
         .with(backend_file_layer)
         .with(aionrs_layer)
@@ -370,6 +385,28 @@ mod tests {
             assert!(
                 tracing::enabled!(target: "aionui_ai_agent::protocol::acp", Level::DEBUG),
                 "AionUi ACP sanitized debug summaries should still be available"
+            );
+        });
+    }
+
+    #[test]
+    fn no_log_level_directive_enables_acp_sdk_diagnostics() {
+        let directives = "trace,agent_client_protocol=trace,agent_client_protocol_schema::serde_util=trace";
+        let subscriber = tracing_subscriber::registry()
+            .with(acp_sdk_filter())
+            .with(fmt::layer().with_filter(build_env_filter(Some(directives))));
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(
+                !tracing::enabled!(target: "agent_client_protocol_schema::serde_util", Level::WARN),
+                "a skipped list entry's serde error can quote the peer's value"
+            );
+            assert!(
+                !tracing::enabled!(target: "agent_client_protocol::jsonrpc::incoming_actor", Level::WARN),
+                "the SDK's parse-error warning includes the peer's line"
+            );
+            assert!(
+                tracing::enabled!(target: "aionui_ai_agent::protocol::acp", Level::TRACE),
+                "the Host's own ACP events keep their routing"
             );
         });
     }
