@@ -593,6 +593,12 @@ user logs out, or the account or session generation is revoked. Conversation
 helpers retain access to their config and diagnose routes and dedicated
 runtime capabilities.
 
+Changing or resetting the operator password from the desktop app ends every
+browser session in the same database write, and withdraws QR codes that were
+not used yet. Other devices sign in again with the new password. The desktop
+app stays connected, because it uses the launch credential instead of a
+session, and running agents continue.
+
 Stop the standalone WebUI before running the offline password command.
 The command acquires the server's data-directory lock before reading a new
 password. A successful reset replaces the password and revokes old sessions

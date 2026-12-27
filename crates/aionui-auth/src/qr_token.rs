@@ -92,6 +92,11 @@ impl QrTokenStore {
         Ok(())
     }
 
+    /// Withdraw every token, so that only tokens generated later are accepted.
+    pub fn clear(&self) {
+        self.tokens.clear();
+    }
+
     /// Remove expired tokens to prevent unbounded memory growth.
     pub fn cleanup(&self) {
         let now = aionui_common::now_ms();
@@ -185,6 +190,18 @@ mod tests {
 
         let err = store.validate_and_consume("expired_token").unwrap_err();
         assert!(matches!(err, AuthError::TokenInvalid(_)));
+    }
+
+    #[test]
+    fn clear_withdraws_earlier_tokens_only() {
+        let store = QrTokenStore::new();
+        let earlier = store.generate();
+        store.clear();
+        let later = store.generate();
+
+        let err = store.validate_and_consume(&earlier).unwrap_err();
+        assert!(matches!(err, AuthError::TokenInvalid(_)));
+        assert!(store.validate_and_consume(&later).is_ok());
     }
 
     #[test]

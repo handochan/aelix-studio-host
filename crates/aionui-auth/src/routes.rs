@@ -972,16 +972,17 @@ async fn qr_login_handler(
 
     let Json(req) = body.map_err(ApiError::from)?;
 
-    // Validate and consume QR token (one-time use)
-    state.qr_token_store.validate_and_consume(&req.qr_token)?;
-
-    // Get primary WebUI user for QR login
+    // Get primary WebUI user for QR login. Read it before the token is spent, so
+    // that a password replaced in between ends this sign-in too.
     let user = state
         .user_repo
         .get_primary_webui_user()
         .await
         .map_err(|e| ApiError::Internal(format!("Database error: {e}")))?
         .ok_or_else(|| ApiError::Internal("No primary user configured".into()))?;
+
+    // Validate and consume QR token (one-time use)
+    state.qr_token_store.validate_and_consume(&req.qr_token)?;
 
     let token = state
         .jwt_service
@@ -1105,6 +1106,33 @@ async fn resolve_webui_admin(user_repo: &dyn IUserRepository) -> Result<User, Ap
         .ok_or_else(|| ApiError::NotFound("No WebUI admin user configured".into()))
 }
 
+/// Replace the operator's password and end every sign-in that came before it.
+///
+/// The password and the session generation change in one write, so an earlier
+/// session is refused at its next request, refresh or socket check. Unused QR
+/// tokens are withdrawn first, so none of them outlives the old password.
+///
+/// The caller stays connected: it is the desktop app, which is admitted by its
+/// launch credential and not by a session. `session_revoked_hook` is not run,
+/// because it would also close the app's own socket and stop running agents.
+async fn replace_operator_password(state: &AuthRouterState, password: String) -> Result<(), ApiError> {
+    let user = resolve_webui_admin(&*state.user_repo).await?;
+
+    let new_hash = tokio::task::spawn_blocking(move || hash_password(&password))
+        .await
+        .map_err(|e| ApiError::Internal(format!("Task join error: {e}")))??;
+
+    state.qr_token_store.clear();
+    state
+        .user_repo
+        .reset_password(&user.id, &new_hash)
+        .await
+        .map_err(|e| ApiError::Internal(format!("Database error: {e}")))?;
+
+    tracing::info!(user_id = %user.id, "operator password replaced; earlier sign-ins ended");
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // POST /api/webui/change-password
 // ---------------------------------------------------------------------------
@@ -1117,19 +1145,7 @@ async fn webui_change_password_handler(
     let Json(req) = body.map_err(ApiError::from)?;
 
     validate_password(&req.new_password)?;
-
-    let user = resolve_webui_admin(&*state.user_repo).await?;
-
-    let password = req.new_password;
-    let new_hash = tokio::task::spawn_blocking(move || hash_password(&password))
-        .await
-        .map_err(|e| ApiError::Internal(format!("Task join error: {e}")))??;
-
-    state
-        .user_repo
-        .update_password(&user.id, &new_hash)
-        .await
-        .map_err(|e| ApiError::Internal(format!("Database error: {e}")))?;
+    replace_operator_password(&state, req.new_password).await?;
 
     Ok(Json(ApiResponse::message("Password changed successfully")))
 }
@@ -1170,19 +1186,8 @@ async fn webui_reset_password_handler(
 ) -> Result<Json<ApiResponse<WebuiResetPasswordResponse>>, ApiError> {
     ensure_local_mode(state.local)?;
 
-    let user = resolve_webui_admin(&*state.user_repo).await?;
-
     let new_password = generate_password(RESET_PASSWORD_LEN);
-    let password_for_hash = new_password.clone();
-    let new_hash = tokio::task::spawn_blocking(move || hash_password(&password_for_hash))
-        .await
-        .map_err(|e| ApiError::Internal(format!("Task join error: {e}")))??;
-
-    state
-        .user_repo
-        .update_password(&user.id, &new_hash)
-        .await
-        .map_err(|e| ApiError::Internal(format!("Database error: {e}")))?;
+    replace_operator_password(&state, new_password.clone()).await?;
 
     Ok(Json(ApiResponse::ok(WebuiResetPasswordResponse { new_password })))
 }

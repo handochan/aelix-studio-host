@@ -1,8 +1,11 @@
-//! Signing in as the operator.
+//! Signing in as the operator, and what a new operator password ends.
 use super::*;
+use futures_util::future::join_all;
 use serde_json::{Value, json};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode};
 
+const FIRST_PASSWORD: &str = "Synthetic-operator-password-1";
+const PASSWORD_ROUTES: [&str; 2] = ["change-password", "reset-password"];
 const WAIT: Duration = Duration::from_secs(10);
 
 type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -17,6 +20,18 @@ impl StudioHost {
             .send()
             .await
             .unwrap()
+    }
+
+    /// Replace the operator password the way Studio's settings do, and return the new one.
+    async fn replace_password(&self, route: &str) -> String {
+        let chosen = "Synthetic-new-password-2";
+        let response = self
+            .desktop_post(&format!("/api/webui/{route}"), json!({"new_password": chosen}))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK, "{route}");
+        let reply: Value = response.json().await.unwrap();
+        // A reset generates the password itself.
+        reply["data"]["new_password"].as_str().unwrap_or(chosen).to_owned()
     }
 
     async fn new_qr_code(&self) -> String {
@@ -85,6 +100,15 @@ async fn frames_until<T>(socket: &mut Socket, mut pick: impl FnMut(Message) -> O
     tokio::time::timeout(WAIT, search).await.ok().flatten()
 }
 
+/// The code the host closes the socket with, or `None` while it stays open.
+async fn close_code(socket: &mut Socket) -> Option<CloseCode> {
+    frames_until(socket, |frame| match frame {
+        Message::Close(Some(close)) => Some(close.code),
+        _ => None,
+    })
+    .await
+}
+
 #[tokio::test]
 async fn the_served_qr_page_signs_a_phone_in() {
     let host = StudioHost::start().await;
@@ -114,4 +138,133 @@ async fn the_served_qr_page_signs_a_phone_in() {
 
     assert_eq!(between("<title>", "</title>"), "QR Login - Aelix Studio");
     assert!(!page.contains("AionUI"));
+}
+
+#[tokio::test]
+async fn changing_the_operator_password_ends_other_sessions() {
+    other_sessions_end("change-password").await;
+}
+
+#[tokio::test]
+async fn resetting_the_operator_password_ends_other_sessions() {
+    other_sessions_end("reset-password").await;
+}
+
+async fn other_sessions_end(route: &str) {
+    let host = StudioHost::start().await;
+    let (access, refresh) = host.login_cookies(FIRST_PASSWORD).await;
+    let mut browser = host.socket("cookie", &access).await;
+    let mut desktop = host.socket(PRIVATE_HEADER, FIXTURE_TOKEN).await;
+
+    let password = host.replace_password(route).await;
+    let ended = (
+        host.api_status(&access).await,
+        host.refresh_status(&refresh).await,
+        close_code(&mut browser).await,
+    );
+    assert_eq!(
+        ended,
+        (
+            StatusCode::UNAUTHORIZED,
+            StatusCode::UNAUTHORIZED,
+            Some(CloseCode::Policy)
+        ),
+        "API, refresh and open socket"
+    );
+
+    // The desktop app made the change. Its requests and its open socket keep working.
+    let created = host
+        .desktop_post(
+            "/api/conversations",
+            json!({"type": "aionrs", "name": "After", "extra": {}}),
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let event = frames_until(&mut desktop, |frame| match frame {
+        Message::Text(text) => text.contains("conversation.listChanged").then_some(()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(event, Some(()), "the open desktop socket still receives events");
+    host.socket(PRIVATE_HEADER, FIXTURE_TOKEN).await;
+
+    // Other devices sign in again with the new password.
+    let (access, refresh) = host.login_cookies(&password).await;
+    assert_eq!(host.api_status(&access).await, StatusCode::OK);
+    assert_eq!(host.refresh_status(&refresh).await, StatusCode::OK);
+    host.socket("cookie", &access).await;
+}
+
+#[tokio::test]
+async fn sessions_ended_by_a_new_operator_password_stay_ended_after_a_restart() {
+    let after_restart = |route| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("aionui-backend.db");
+        let mut first = StudioHost::start_with_db(dir.path(), init_database(&db_path).await.unwrap(), true).await;
+        let (access, refresh) = first.login_cookies(FIRST_PASSWORD).await;
+        let password = first.replace_password(route).await;
+        first.task.abort();
+        let _ = (&mut first.task).await;
+        drop(first);
+
+        let second = StudioHost::start_with_db(dir.path(), init_database(&db_path).await.unwrap(), false).await;
+        second.login_cookies(&password).await;
+        (second.api_status(&access).await, second.refresh_status(&refresh).await)
+    };
+    let refused = (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED);
+    assert_eq!(join_all(PASSWORD_ROUTES.map(after_restart)).await, [refused; 2]);
+}
+
+#[tokio::test]
+async fn a_new_operator_password_withdraws_unused_qr_codes() {
+    let shown_before_and_after = |route| async move {
+        let host = StudioHost::start().await;
+        let sign_in = async |code: String| {
+            host.browser_post("/api/auth/qr-login", json!({"qr_token": code}))
+                .await
+                .status()
+        };
+        let shown_before = host.new_qr_code().await;
+        host.replace_password(route).await;
+        (sign_in(shown_before).await, sign_in(host.new_qr_code().await).await)
+    };
+    let only_the_new_code = (StatusCode::UNAUTHORIZED, StatusCode::OK);
+    assert_eq!(
+        join_all(PASSWORD_ROUTES.map(shown_before_and_after)).await,
+        [only_the_new_code; 2]
+    );
+}
+
+#[tokio::test]
+async fn a_refused_operator_password_change_keeps_every_session() {
+    let host = StudioHost::start().await;
+    let (access, refresh) = host.login_cookies(FIRST_PASSWORD).await;
+
+    let weak = host
+        .desktop_post("/api/webui/change-password", json!({"new_password": "short"}))
+        .await;
+    assert_eq!(weak.status(), StatusCode::BAD_REQUEST);
+    let reply: Value = weak.json().await.unwrap();
+    assert_eq!(reply["code"], "BAD_REQUEST");
+    assert_eq!(reply["error"], "Password must be at least 8 characters");
+
+    // Only the desktop app can replace the password, so no session ever makes the change.
+    for route in PASSWORD_ROUTES {
+        let browser = host
+            .client
+            .post(format!("{}/api/webui/{route}", host.url))
+            .header(header::ORIGIN, &host.url)
+            .header(header::COOKIE, &access)
+            .json(&json!({"new_password": "Synthetic-new-password-2"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(browser.status(), StatusCode::FORBIDDEN, "{route}");
+        let reply: Value = browser.json().await.unwrap();
+        assert_eq!(reply["code"], "SOURCE_FORBIDDEN", "{route}");
+    }
+
+    assert_eq!(host.api_status(&access).await, StatusCode::OK);
+    assert_eq!(host.refresh_status(&refresh).await, StatusCode::OK);
+    host.login_cookies(FIRST_PASSWORD).await;
 }
