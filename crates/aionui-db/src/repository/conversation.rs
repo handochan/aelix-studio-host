@@ -2,6 +2,7 @@ use aionui_common::{PaginatedResult, TimestampMs};
 use serde::{Deserialize, Serialize};
 
 use super::acp_transcript::{AcpTranscriptApply, AcpTranscriptInputGuard, AcpTranscriptRow, NativeMessageKey};
+use super::native_fork_point::NativeForkPoint;
 use crate::error::DbError;
 use crate::models::{
     ConversationArtifactRow, ConversationAssistantSnapshotRow, ConversationRow, MessageRow,
@@ -315,6 +316,27 @@ pub trait IConversationRepository: Send + Sync {
         _cursor: (TimestampMs, &str),
     ) -> Result<Option<String>, DbError> {
         Ok(None)
+    }
+
+    /// Resolves the native session position that a displayed message stands for,
+    /// and the last display row it covers. `Ok(None)` when the message has no
+    /// settled native reference.
+    async fn native_fork_point(
+        &self,
+        _user_id: &str,
+        _message: &MessageRow,
+    ) -> Result<Option<NativeForkPoint>, DbError> {
+        Ok(None)
+    }
+
+    /// Returns the messages among `message_ids` that hold a native entry.
+    async fn native_message_ids(
+        &self,
+        _user_id: &str,
+        _conv_id: &str,
+        _message_ids: &[&str],
+    ) -> Result<Vec<String>, DbError> {
+        Ok(Vec::new())
     }
 
     /// Finds a message by (conversation_id, msg_id) regardless of type — the

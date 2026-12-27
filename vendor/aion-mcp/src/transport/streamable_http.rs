@@ -83,8 +83,14 @@ impl StreamableHttpTransport {
             // Direct JSON response
             let body = read_body(response, MAX_RESPONSE_BYTES).await?;
             let text = String::from_utf8_lossy(&body);
-            serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text))
-                .map_err(|e| McpError::Transport(format!("Parse JSON response failed: {e}")))
+            serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text)).map_err(|e| {
+                // Name the place, not the content: serde quotes values.
+                McpError::Transport(format!(
+                    "Parse JSON response failed at line {} column {}",
+                    e.line(),
+                    e.column()
+                ))
+            })
         }
     }
 

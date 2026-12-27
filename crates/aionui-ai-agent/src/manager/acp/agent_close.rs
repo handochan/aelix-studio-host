@@ -11,8 +11,8 @@
 //! [`stderr_error_extractor::extract_error_message`], which filters
 //! through an allowlist before any string reaches the
 //! [`CloseReason::ProcessExited::redacted_summary`] field. Raw stderr
-//! must NEVER be Display'd into HTTP responses or WebSocket events; it
-//! is logged via `tracing` only.
+//! must NEVER be Display'd into HTTP responses, WebSocket events or
+//! `tracing` fields; it stays in the process's ring buffer.
 
 use std::time::Duration;
 

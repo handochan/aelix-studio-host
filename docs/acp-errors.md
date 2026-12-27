@@ -97,9 +97,7 @@ pending session-open request ID completes the request with a host-authored
 settles even when the peer sends no replacement reply.
 
 The Host admits each stdout line of an Aelix peer at one boundary, before the
-SDK, transcript handling or dialect logging receives any of it. No Host
-connection emits the SDK's own diagnostics, whatever the log filter; the
-Host's events inside the SDK connection keep their usual routing. The builtin
+SDK, transcript handling or dialect logging receives any of it. The builtin
 launch is an Aelix peer from spawn. A generic connection holds a bounded
 prelude until its correlated initialize result. An `aelix-acp` result, or a
 result the Host cannot read, discards the prelude and makes the connection an
@@ -110,6 +108,12 @@ handling. An initialize error names no peer, so under the
 it is default-deny on every launch: it exposes a host-authored error with only
 the original numeric code, and startup still reports a failed handshake. The
 startup failure log keeps the error kind and that code.
+
+The Host's log subscriber drops every span and event of the SDK and its schema
+crate, whatever the log filter. The connection future alone does not cover
+them: the Host also decodes other agents' replies outside it, and the schema
+crate then warns with the serde error of each list entry it skips, which can
+quote the peer's value. The Host's own events keep their usual routing.
 
 For an Aelix peer, the boundary checks a reply's envelope, including the error
 object's code and message, before it looks up the pending request. A reply

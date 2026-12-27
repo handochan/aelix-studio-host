@@ -160,7 +160,8 @@ pub fn conversation_routes(state: ConversationRouterState) -> Router {
         .route("/api/conversations/active-count", get(active_count))
         .route("/api/conversations/clone", post(clone))
         .route("/api/messages/search", get(search_messages))
-        .with_state(state)
+        .with_state(state.clone())
+        .merge(crate::native_session_routes::native_session_routes(state))
 }
 
 // ── Handlers ───────────────────────────────────────────────────────
