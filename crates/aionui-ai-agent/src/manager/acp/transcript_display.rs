@@ -232,7 +232,8 @@ mod tests {
                 text("adapter"),
             ),
         ];
-        let rows = project(Snapshot { frames }, "conversation").unwrap();
+        let recovered = false;
+        let rows = project(Snapshot { frames, recovered }, "conversation").unwrap();
         assert_eq!(rows.len(), 4);
         let display = |index: usize| serde_json::from_str::<Value>(&rows[index].message.content).unwrap();
         assert_eq!(display(0)["content"], "ab");

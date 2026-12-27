@@ -291,6 +291,11 @@ pub async fn build_module_states(
     services
         .conversation_service
         .with_agent_availability_feedback(agent_service.availability_feedback_port());
+    services
+        .conversation_service
+        .with_native_session_catalog(Arc::new(aionui_ai_agent::AelixSessionCatalog::new(
+            services.agent_registry.clone(),
+        )));
     tracing::info!(elapsed_ms = boot.elapsed().as_millis(), "startup: agent service built");
 
     tracing::info!(

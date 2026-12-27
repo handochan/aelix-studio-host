@@ -73,6 +73,8 @@ pub(crate) struct ReplayFrame {
 
 pub(crate) struct Snapshot {
     pub frames: Vec<ReplayFrame>,
+    /// Native skipped damaged parts of the session file, so messages can be missing.
+    pub recovered: bool,
 }
 
 #[derive(Deserialize)]
@@ -118,16 +120,16 @@ impl ReplayStage {
         {
             return Err("invalid_marker");
         }
-        if marker.recovered {
-            return Err("recovered_snapshot");
-        }
         if self.failed
             || marker.total_frames.is_some_and(|count| count != self.frames.len())
             || !valid_order(&self.frames, &marker)
         {
             return Err("incomplete_snapshot");
         }
-        Ok(Some(Snapshot { frames: self.frames }))
+        Ok(Some(Snapshot {
+            frames: self.frames,
+            recovered: marker.recovered,
+        }))
     }
 }
 
@@ -534,9 +536,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_marker_partial_parts_recovery_and_missing_entries() {
+    fn rejects_missing_marker_partial_parts_and_missing_entries() {
         for (coordinates, total, recovered, expected) in [
-            (vec![("one", 1, 0)], None, false, Ok(false)),
+            (vec![("one", 1, 0)], None, false, Ok(None)),
             (vec![("one", 1, 0)], Some(2), false, Err("incomplete_snapshot")),
             (
                 vec![("one", 1, 0), ("one", 1, 2)],
@@ -550,8 +552,8 @@ mod tests {
                 false,
                 Err("incomplete_snapshot"),
             ),
-            (vec![("one", 1, 0)], Some(1), true, Err("recovered_snapshot")),
-            (vec![], Some(0), false, Ok(true)),
+            (vec![("one", 1, 0)], Some(1), true, Ok(Some(true))),
+            (vec![], Some(0), false, Ok(Some(false))),
         ] {
             let capture = TranscriptCapture::default();
             let guard = capture.begin_load(SessionId::new("acp")).unwrap();
@@ -570,7 +572,7 @@ mod tests {
                     .take()
                     .unwrap()
                     .finish(marker.as_ref())
-                    .map(|snapshot| snapshot.is_some()),
+                    .map(|snapshot| snapshot.map(|snapshot| snapshot.recovered)),
                 expected
             );
         }

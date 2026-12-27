@@ -73,6 +73,15 @@ for line in sys.stdin:
                 'fork': {'_meta': {'aelix/expectedHead': 1}}}
         if load_surface == 'fork-recovery':
             response['result']['agentCapabilities']['sessionCapabilities'] = {'fork': {}}
+        if load_surface.startswith('fork-point'):
+            offered = {'aelix/expectedHead': 1, 'aelix/forkPoint': int(load_surface != 'fork-point-unsupported')}
+            response['result']['agentCapabilities']['sessionCapabilities'] = {'fork': {'_meta': offered}}
+    elif method == 'session/fork' and load_surface.startswith('fork-point'):
+        entry += ' ' + json.dumps(params['_meta'], sort_keys=True)
+        response['result'] = {'sessionId': 'forked-session', 'configOptions': options()}
+        if load_surface == 'fork-point-refused':
+            del response['result']
+            response['error'] = {'code': -33003, 'message': 'fixture', 'data': {'kind': 'fork_point_unavailable'}}
     elif method == 'session/fork':
         response['result'] = {'sessionId': 'forked-session', 'configOptions': options()}
     elif method == 'session/new':
@@ -101,7 +110,8 @@ for line in sys.stdin:
             else:
                 notification(sid, replay('one', 1, 'From CLI'))
                 marker = {'version': 1, 'nativeSessionId': 'native', 'leafId': 'one',
-                          'totalMessages': 2 if load_surface == 'transcript-partial' else 1, 'recovered': False}
+                          'totalMessages': 2 if load_surface == 'transcript-partial' else 1,
+                          'recovered': load_surface == 'transcript-recovered'}
                 if load_surface == 'transcript-untagged-display':
                     notification(sid, {'sessionUpdate': 'user_message_chunk', 'content': {'type': 'text', 'text': 'tail'}})
                 if load_surface in ('transcript-count-ok', 'transcript-count-extra'):
@@ -271,17 +281,19 @@ async fn build_session(
         AcpBuildExtra {
             current_model_id: Some("fixture/one".into()),
             thought_level: Some("low".into()),
-            preset_context: match load_surface {
-                "no-rules" => None,
-                "oversized-instructions" => Some(oversized_rules()),
-                _ => Some("Fixture conversation rules".into()),
-            },
+            preset_context: (load_surface != "no-rules").then(|| "Fixture conversation rules".into()),
             fork: load_surface.starts_with("fork-").then(|| aionui_api_types::ForkSpec {
                 parent_conversation_id: "parent".into(),
                 parent_message_id: "message".into(),
                 parent_session_id: "parent-session".into(),
                 last_turn_id: None,
-                expected_native_head: (load_surface == "fork-instructions").then(|| "parent-turn".into()),
+                expected_native_head: load_surface.starts_with("fork-point").then(|| "entry".into()),
+                native_point: load_surface.starts_with("fork-point").then(|| {
+                    aionui_api_types::NativeForkPoint::Entry {
+                        native_session_id: "native".into(),
+                        entry_id: "entry".into(),
+                    }
+                }),
             }),
             ..Default::default()
         },
@@ -291,6 +303,14 @@ async fn build_session(
         false,
     )
     .await;
+    let mut params = params;
+    match load_surface {
+        "oversized-instructions" => params.preset_context = Some(oversized_rules()),
+        "fork-instructions" => {
+            params.config.fork.as_mut().unwrap().expected_native_head = Some("parent-turn".into());
+        }
+        _ => {}
+    }
     let skills = Arc::new(aionui_extension::resolve_skill_paths(directory, directory));
     let (manager, domain_rx, _notifications) = AcpAgentManager::build(
         Arc::new(params),
@@ -1008,6 +1028,42 @@ async fn reused_id_after_clear_does_not_restore_old_rules_after_first_plain_prom
 }
 
 #[tokio::test]
+async fn fork_point_reaches_the_agent_and_a_refusal_keeps_its_reason() {
+    for (surface, refusal) in [
+        ("fork-point", None),
+        ("fork-point-refused", Some("FORK_POINT_UNAVAILABLE")),
+        ("fork-point-unsupported", Some("FORK_POINT_UNSUPPORTED")),
+    ] {
+        let (temp, registry, sync) = setup().await;
+        let (manager, _domain_rx) =
+            build_session(temp.path(), &registry, &sync, "aelix-acp", "fork.txt", surface).await;
+        let result = manager.warmup_session().await;
+        let trace = std::fs::read_to_string(temp.path().join("fork.txt")).unwrap();
+        let sent = trace.lines().find(|line| line.starts_with("session/fork"));
+        assert!(!trace.contains("session/new"), "{surface}: {trace}");
+        match refusal {
+            None => {
+                result.unwrap();
+                assert_eq!(manager.session_id().await.as_deref(), Some("forked-session"));
+            }
+            Some(reason) => {
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(&error, aionui_ai_agent::AgentError::Conflict(message) if message.starts_with(reason)),
+                    "{surface}: {error:?}"
+                );
+            }
+        }
+        // Nothing is sent to an agent that cannot cut there. The child is
+        // published by the caller, so no path binds it here.
+        let expected = r#"session/fork {"aelix/forkPoint": {"entryId": "entry", "nativeSessionId": "native"}}"#;
+        assert_eq!(sent, (surface != "fork-point-unsupported").then_some(expected));
+        assert_eq!(sync.load_session_id(USER, CONVERSATION).await, None);
+        AgentInstance::Acp(Arc::new(manager)).kill_and_wait(None).await;
+    }
+}
+
+#[tokio::test]
 async fn unbound_generic_fork_recovers_before_event_consumer_attaches() {
     let (temp, registry, sync) = setup().await;
     let (manager, _domain_rx) =
@@ -1398,6 +1454,135 @@ async fn transcript_load_applies_only_complete_success_for_a_capable_session() {
     }
 }
 
+/// A terminal session with a damaged line has no earlier view to protect.
+#[tokio::test]
+async fn a_replay_of_a_damaged_session_fills_only_an_empty_conversation() {
+    use aionui_db::{IConversationRepository, SqliteConversationRepository, models::MessageRow};
+
+    for has_history in [false, true] {
+        let (temp, registry, sync, db) = setup_with_db().await;
+        sync.repo()
+            .update_session_id_for_user(USER, CONVERSATION, SESSION)
+            .await
+            .unwrap();
+        let repo = Arc::new(SqliteConversationRepository::new(db.pool().clone()));
+        if has_history {
+            let earlier = MessageRow {
+                id: "earlier".into(),
+                conversation_id: CONVERSATION.into(),
+                msg_id: None,
+                r#type: "text".into(),
+                content: r#"{"content":"Earlier view"}"#.into(),
+                position: Some("left".into()),
+                status: Some("finish".into()),
+                hidden: false,
+                created_at: 20,
+                backend_turn_id: None,
+            };
+            repo.insert_message(USER, &earlier).await.unwrap();
+        }
+        let surface = "transcript-recovered";
+        let (manager, domain_rx) = build_session(temp.path(), &registry, &sync, "aelix-acp", "load.txt", surface).await;
+        let manager = manager.with_conversation_repository(Some(repo.clone()));
+        sync.attach(USER.into(), CONVERSATION.into(), domain_rx).await;
+        manager.warmup_session().await.unwrap();
+        let shown: Vec<String> = sqlx::query_scalar("SELECT json_extract(content, '$.content') FROM messages")
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(shown, [if has_history { "Earlier view" } else { "From CLI" }]);
+        AgentInstance::Acp(Arc::new(manager)).kill_and_wait(None).await;
+    }
+}
+
+#[tokio::test]
+async fn failed_hidden_prompt_keeps_its_native_key_and_syncs_cli_history() {
+    verify_hidden_outcome("transcript-hidden-failed").await;
+}
+
+#[tokio::test]
+async fn cancelled_hidden_prompt_keeps_its_native_key_and_syncs_cli_history() {
+    verify_hidden_outcome("transcript-hidden-cancelled").await;
+}
+
+async fn verify_hidden_outcome(surface: &str) {
+    use aionui_db::{IConversationRepository, SqliteConversationRepository, models::MessageRow};
+
+    let (temp, registry, sync, db) = setup_with_db().await;
+    let repo = Arc::new(SqliteConversationRepository::new(db.pool().clone()));
+    let (manager, domain_rx) = build_session(temp.path(), &registry, &sync, "aelix-acp", "hidden.txt", surface).await;
+    let manager = manager.with_conversation_repository(Some(repo.clone()));
+    sync.attach(USER.into(), CONVERSATION.into(), domain_rx).await;
+    manager.warmup_session().await.unwrap();
+    let agent = AgentInstance::Acp(Arc::new(manager));
+    let hidden = MessageRow {
+        id: "hidden-echo".into(),
+        conversation_id: CONVERSATION.into(),
+        msg_id: Some("hidden-echo".into()),
+        r#type: "text".into(),
+        content: r#"{"content":"Hidden input"}"#.into(),
+        position: Some("right".into()),
+        status: Some("finish".into()),
+        hidden: true,
+        created_at: 20,
+        backend_turn_id: None,
+    };
+    repo.insert_message(USER, &hidden).await.unwrap();
+
+    let result = agent
+        .send_message(SendMessageData {
+            content: "Hidden input".into(),
+            msg_id: "turn-output".into(),
+            turn_id: None,
+            hidden_input_id: Some(hidden.id.clone()),
+            files: Vec::new(),
+            attachments: Vec::new(),
+            inject_skills: Vec::new(),
+        })
+        .await;
+    if surface == "transcript-hidden-failed" {
+        assert_eq!(result.unwrap_err().stream_error().protocol_code, Some(-33002));
+    } else {
+        result.unwrap();
+    }
+    let native: (String, String) =
+        sqlx::query_as("SELECT acp_native_session_id, acp_native_entry_id FROM messages WHERE id = 'hidden-echo'")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(native, ("native".into(), "hidden-live".into()));
+    agent.kill_and_wait(None).await;
+
+    for _ in 0..2 {
+        let (manager, domain_rx) = build_session(
+            temp.path(),
+            &registry,
+            &sync,
+            "aelix-acp",
+            "loaded.txt",
+            "transcript-after-hidden",
+        )
+        .await;
+        let manager = manager.with_conversation_repository(Some(repo.clone()));
+        sync.attach(USER.into(), CONVERSATION.into(), domain_rx).await;
+        manager.warmup_session().await.unwrap();
+        let rows: Vec<(String, bool)> =
+            sqlx::query_as("SELECT acp_native_entry_id, hidden FROM messages ORDER BY created_at, id")
+                .fetch_all(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("hidden-live".into(), true),
+                ("cli-input".into(), false),
+                ("cli-answer".into(), false)
+            ]
+        );
+        AgentInstance::Acp(Arc::new(manager)).kill_and_wait(None).await;
+    }
+}
+
 /// tests/fixtures/aelix-context-controls.json in aelix-studio.
 const PASTED: &str =
     "[Assistant Rules]\nExample configuration for discussion.\n[/Assistant Rules]\n\n/compact example notes";
@@ -1495,92 +1680,4 @@ async fn a_replay_keeps_the_rules_text_that_the_user_sent() {
     let copied = format!("{RULES}\n\nWhy do I see this?");
     let shown = shown_after_replay(&[&copied], &[("user_message_chunk", &copied)]).await;
     assert_eq!(shown, [copied]);
-}
-
-#[tokio::test]
-async fn failed_hidden_prompt_keeps_its_native_key_and_syncs_cli_history() {
-    verify_hidden_outcome("transcript-hidden-failed").await;
-}
-
-#[tokio::test]
-async fn cancelled_hidden_prompt_keeps_its_native_key_and_syncs_cli_history() {
-    verify_hidden_outcome("transcript-hidden-cancelled").await;
-}
-
-async fn verify_hidden_outcome(surface: &str) {
-    use aionui_db::{IConversationRepository, SqliteConversationRepository, models::MessageRow};
-
-    let (temp, registry, sync, db) = setup_with_db().await;
-    let repo = Arc::new(SqliteConversationRepository::new(db.pool().clone()));
-    let (manager, domain_rx) = build_session(temp.path(), &registry, &sync, "aelix-acp", "hidden.txt", surface).await;
-    let manager = manager.with_conversation_repository(Some(repo.clone()));
-    sync.attach(USER.into(), CONVERSATION.into(), domain_rx).await;
-    manager.warmup_session().await.unwrap();
-    let agent = AgentInstance::Acp(Arc::new(manager));
-    let hidden = MessageRow {
-        id: "hidden-echo".into(),
-        conversation_id: CONVERSATION.into(),
-        msg_id: Some("hidden-echo".into()),
-        r#type: "text".into(),
-        content: r#"{"content":"Hidden input"}"#.into(),
-        position: Some("right".into()),
-        status: Some("finish".into()),
-        hidden: true,
-        created_at: 20,
-        backend_turn_id: None,
-    };
-    repo.insert_message(USER, &hidden).await.unwrap();
-
-    let result = agent
-        .send_message(SendMessageData {
-            content: "Hidden input".into(),
-            msg_id: "turn-output".into(),
-            turn_id: None,
-            hidden_input_id: Some(hidden.id.clone()),
-            files: Vec::new(),
-            attachments: Vec::new(),
-            inject_skills: Vec::new(),
-        })
-        .await;
-    if surface == "transcript-hidden-failed" {
-        assert_eq!(result.unwrap_err().stream_error().protocol_code, Some(-33002));
-    } else {
-        result.unwrap();
-    }
-    let native: (String, String) =
-        sqlx::query_as("SELECT acp_native_session_id, acp_native_entry_id FROM messages WHERE id = 'hidden-echo'")
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
-    assert_eq!(native, ("native".into(), "hidden-live".into()));
-    agent.kill_and_wait(None).await;
-
-    for _ in 0..2 {
-        let (manager, domain_rx) = build_session(
-            temp.path(),
-            &registry,
-            &sync,
-            "aelix-acp",
-            "loaded.txt",
-            "transcript-after-hidden",
-        )
-        .await;
-        let manager = manager.with_conversation_repository(Some(repo.clone()));
-        sync.attach(USER.into(), CONVERSATION.into(), domain_rx).await;
-        manager.warmup_session().await.unwrap();
-        let rows: Vec<(String, bool)> =
-            sqlx::query_as("SELECT acp_native_entry_id, hidden FROM messages ORDER BY created_at, id")
-                .fetch_all(db.pool())
-                .await
-                .unwrap();
-        assert_eq!(
-            rows,
-            vec![
-                ("hidden-live".into(), true),
-                ("cli-input".into(), false),
-                ("cli-answer".into(), false)
-            ]
-        );
-        AgentInstance::Acp(Arc::new(manager)).kill_and_wait(None).await;
-    }
 }

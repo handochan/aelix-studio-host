@@ -140,7 +140,8 @@ async fn send_loop(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let outgoing = tokio::select! {
-            msg = rx.recv() => msg,
+            // A due session check comes before the next queued frame.
+            biased;
             _ = interval.tick(), if session.is_some() => {
                 if let Some(guard) = &session
                     && !guard.recheck().await
@@ -150,6 +151,7 @@ async fn send_loop(
                 }
                 continue;
             },
+            msg = rx.recv() => msg,
         };
         let Some(outbound) = outgoing else { break };
         if session.as_ref().is_some_and(|guard| !guard.valid()) {
@@ -209,7 +211,9 @@ async fn recv_loop(
     session: Option<&WsSessionGuard>,
 ) {
     while let Some(result) = receiver.next().await {
-        if session.is_some_and(|guard| !guard.valid()) {
+        if let Some(guard) = session
+            && !guard.recheck().await
+        {
             // Let the send loop deliver the session error and close frame.
             std::future::pending::<()>().await;
         }

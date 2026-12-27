@@ -116,17 +116,7 @@ impl StudioHost {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        let cookie = |name: &str| {
-            response
-                .headers()
-                .get_all(header::SET_COOKIE)
-                .iter()
-                .filter_map(|cookie| cookie.to_str().ok()?.split(';').next())
-                .find(|cookie| cookie.starts_with(name))
-                .unwrap()
-                .to_owned()
-        };
-        (cookie("aionui-session="), cookie("aionui-refresh="))
+        issued_cookies(&response)
     }
 
     fn upgrade(&self) -> axum::http::Request<()> {
@@ -139,6 +129,21 @@ impl StudioHost {
         req.headers_mut().insert(header::ORIGIN, self.url.parse().unwrap());
         req
     }
+}
+
+/// The session and refresh cookies a sign-in sets, as a browser sends them back.
+fn issued_cookies(response: &reqwest::Response) -> (String, String) {
+    let cookie = |name: &str| {
+        response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|cookie| cookie.to_str().ok()?.split(';').next())
+            .find(|cookie| cookie.starts_with(name))
+            .unwrap()
+            .to_owned()
+    };
+    (cookie("aionui-session="), cookie("aionui-refresh="))
 }
 
 impl Drop for StudioHost {
@@ -250,6 +255,23 @@ async fn conversation_helper_retains_api_access_without_desktop_authority() {
         .await
         .unwrap();
     assert_eq!(approval.status(), StatusCode::FORBIDDEN);
+
+    // An agent process must not read the sessions of the user's terminal, or open one.
+    assert_eq!(
+        helper_get("/api/native-sessions").send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let open = host
+        .client
+        .post(format!("{}/api/native-sessions/open", host.url))
+        .header("x-aionui-runtime-token", &host.helper_token)
+        .header("x-aionui-user-id", "system_default_user")
+        .header("x-aionui-conversation-id", "fixture-conversation")
+        .json(&serde_json::json!({"session_id": "native"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(open.status(), StatusCode::FORBIDDEN);
 }
 
 #[test]
@@ -674,3 +696,6 @@ async fn helper_rename_changes_only_the_name_of_its_own_conversation() {
 #[cfg(unix)]
 #[path = "studio_auth_e2e/acp_relay.rs"]
 mod acp_relay;
+
+#[path = "studio_auth_e2e/operator_sign_in.rs"]
+mod operator_sign_in;
