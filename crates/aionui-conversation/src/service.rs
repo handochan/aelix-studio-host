@@ -4132,6 +4132,15 @@ impl ConversationService {
                 reason: "Message content must not be empty".into(),
             });
         }
+        if req
+            .expected_model
+            .as_deref()
+            .is_some_and(|model| model.trim().is_empty())
+        {
+            return Err(ConversationError::BadRequest {
+                reason: "expected_model must not be empty".into(),
+            });
+        }
         let send_started_at = now_ms();
 
         // Verify conversation exists and belongs to user
@@ -4368,6 +4377,7 @@ impl ConversationService {
         let stored_workspace = build_opts.context.workspace.stored_path.clone();
 
         let user_msg_id_ret = user_msg_id.clone();
+        let expected_model = req.expected_model.or_else(|| pending_initial_model(&row.extra));
         ConversationTurnOrchestrator::new(self.clone(), Arc::clone(task_manager)).spawn_user_turn(TurnStartInput {
             user_id: user_id.to_owned(),
             conversation: row,
@@ -4376,6 +4386,7 @@ impl ConversationService {
             attachments: resolved.attachments,
             inject_skills: req.inject_skills,
             required_runtime_mode: None,
+            expected_model,
             hidden_input_id: req.hidden.then_some(user_msg_id),
             build_options: build_opts,
             stored_workspace,
@@ -4505,6 +4516,7 @@ impl ConversationService {
                 attachments: Vec::new(),
                 inject_skills: request.inject_skills,
                 required_runtime_mode: request.required_runtime_mode,
+                expected_model: None,
                 hidden_input_id,
                 build_options: build_opts,
                 stored_workspace,
@@ -5714,6 +5726,15 @@ fn strip_request_server_fields(extra: &mut serde_json::Value) {
 fn is_guarded_fork(extra: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(extra)
         .is_ok_and(|value| value["fork"]["expected_native_head"].is_string())
+}
+
+/// The model Studio recorded for a first prompt that is still outstanding.
+/// Studio replaces it when the user picks another model, and clears it once the
+/// Host accepts a prompt (aelix-studio aelixInitialModel.ts, studio_initial_model).
+fn pending_initial_model(extra: &str) -> Option<String> {
+    let extra: serde_json::Value = serde_json::from_str(extra).ok()?;
+    let model = extra.get("studio_initial_model")?.as_str()?.trim();
+    (!model.is_empty()).then(|| model.to_owned())
 }
 
 fn team_id_from_extra(extra: &str) -> Option<String> {

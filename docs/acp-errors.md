@@ -254,6 +254,32 @@ ACP `-33100` reaches HTTP 502 `EXT_OUTCOME_UNKNOWN` with
 [ACP resource error envelope](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/server.py#L998-L1005) ·
 [Studio relay consumer](https://github.com/handochan/aelix-studio/blob/1a03b6b113cdbf5e2e50f12b728ef1c3389270a3/packages/desktop/src/renderer/services/runtime/NativeResources/recovery.ts#L58-L62)
 
+## Expected model of a turn
+
+`POST /api/conversations/{id}/messages` accepts an optional `expected_model`:
+the value of the `model` option that the user sees when sending. It applies to
+the turn that the message opens, on an ACP agent.
+
+Once the worker of the turn is open, the Host compares the expected model with
+the one this process reported. An automatic resend repeats the check on its new
+worker. If the process offers the expected model but runs another one, the Host
+selects it and waits until the process reports it. A stored, cached or desired
+model does not count as confirmed.
+
+If the model is not confirmed, the turn ends before `session/prompt`. The Host
+answers in the form that ACP uses for a prompt without a model:
+`USER_AGENT_OPERATION_REFUSED`, `protocol_code: -32004` and
+`{"kind":"model_selection_required","configId":"model","availableModels":2,"retryable":false}`.
+`availableModels` counts the models that this process offers. The worker stays
+open, so the user can choose a model and send the message again.
+
+Without the field, the Host expects the model in the conversation's
+`extra.studio_initial_model`. Studio records the pick for an outstanding first
+prompt there and clears it after the Host accepts a prompt.
+[Studio first-prompt model](https://github.com/handochan/aelix-studio/blob/f8d7b68d64d19e1a61c76aeecb80061af9f88edd/packages/desktop/src/renderer/services/runtime/aelixInitialModel.ts)
+A blank `expected_model` returns 400. Agents that do not use ACP cannot confirm
+a model, so a turn that names one ends with `USER_AGENT_UNSUPPORTED_METHOD`.
+
 ## HTTP startup diagnostics
 
 | Endpoint | HTTP status | Top-level `code` for ACP `-33004` |

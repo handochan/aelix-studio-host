@@ -511,6 +511,18 @@ impl AgentInstance {
         }
     }
 
+    /// Confirm that this agent runs the next prompt on `expected`. An agent
+    /// that cannot confirm it refuses, so the caller must not send the prompt.
+    pub async fn confirm_model(&self, expected: &str) -> Result<(), AgentError> {
+        match self {
+            Self::Acp(m) => m.confirm_model(expected).await,
+            // `AgentSendError` turns this wording into a refusal without a retry.
+            _ => Err(AgentError::bad_request(
+                "Method not supported: this agent cannot confirm an expected model",
+            )),
+        }
+    }
+
     /// Returns the cached session usage as a snake_case JSON object. The
     /// structure mirrors the ACP SDK `UsageUpdate` schema
     /// (`used` / `size` / `cost` / `_meta`), normalised via

@@ -225,6 +225,12 @@ pub struct SendMessageRequest {
     pub inject_skills: Vec<String>,
     #[serde(default)]
     pub hidden: bool,
+    /// The model that the turn this message opens must run on. The Host
+    /// confirms it on the worker that will receive the prompt, also when it
+    /// resends the prompt to a new worker, and otherwise refuses the turn
+    /// before sending. ACP agents only.
+    #[serde(default)]
+    pub expected_model: Option<String>,
 }
 
 /// Response for `POST /api/conversations/:id/messages`.
