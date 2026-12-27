@@ -1186,6 +1186,9 @@ mod byte_grants;
 #[path = "profile_refusals.rs"]
 mod profile_refusals;
 
+#[path = "session_profile.rs"]
+mod session_profile;
+
 #[path = "attachment_provenance.rs"]
 mod attachment_provenance;
 

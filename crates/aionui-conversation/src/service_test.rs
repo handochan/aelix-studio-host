@@ -60,6 +60,9 @@ mod acp_error_recovery_test;
 #[path = "service_test/runtime_create_test.rs"]
 mod runtime_create_test;
 
+#[path = "service_test/aelix_profile_test.rs"]
+mod aelix_profile_test;
+
 #[derive(Clone, Debug)]
 struct RecordedViewSync {
     user_id: String,
@@ -6584,9 +6587,6 @@ async fn send_message_records_agent_availability_feedback_on_send_failure() {
     );
 }
 
-#[tokio::test]
-async fn send_message_records_agent_availability_feedback_on_send_success() {
-    let (svc, _broadcaster, _repo, _default_task_mgr) = make_service();
 /// An agent that refuses one session still works for others. Offline, it would
 /// take every other assistant that runs it down too.
 #[tokio::test]
@@ -6636,6 +6636,9 @@ async fn only_a_failure_and_never_a_refused_session_marks_the_agent_unavailable(
     }
 }
 
+#[tokio::test]
+async fn send_message_records_agent_availability_feedback_on_send_success() {
+    let (svc, _broadcaster, _repo, _default_task_mgr) = make_service();
     let task_mgr = Arc::new(MockTaskManager::new());
     let feedback = Arc::new(RecordingAvailabilityFeedback::default());
     svc.with_agent_availability_feedback(feedback.clone());

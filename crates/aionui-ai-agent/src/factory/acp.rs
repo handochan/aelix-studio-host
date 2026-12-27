@@ -85,6 +85,12 @@ pub(super) async fn build(
         config.backend.clone_from(&meta.backend);
     }
 
+    // Only the ACP manager can start a session under an Aelix profile. The other
+    // runtimes would ignore the profile and run without its restrictions.
+    if config.aelix_profile.is_some() && route_for_backend(config.backend.as_deref()) != BackendRoute::AcpManager {
+        return Err(crate::protocol::session_profile::unenforceable().into());
+    }
+
     if matches!(route_for_backend(config.backend.as_deref()), BackendRoute::Antigravity) {
         // Product decision: antigravity has no fork surface. The fork API's
         // capability gate already refuses agy; this is defense in depth so a
