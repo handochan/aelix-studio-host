@@ -4180,6 +4180,13 @@ impl SessionBackend for CodexSessionBackend {
                 for attempt in 0..2u8 {
                     let id = self.next_rpc_id();
                     let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+                    // Cancel writes its interrupt through this writer, so a Stop
+                    // that was admitted first keeps the input, or its retry, off
+                    // the wire.
+                    let mut writer = self.stdin.lock().await;
+                    if !admit() {
+                        return Ok(CommandReceipt::suppressed(self.turn_gen.load(Ordering::SeqCst)));
+                    }
                     self.pending_steers.lock().await.insert(
                         id,
                         PendingSteer {
@@ -4196,7 +4203,9 @@ impl SessionBackend for CodexSessionBackend {
                         params["clientUserMessageId"] = json!(cmid);
                     }
                     let frame = json!({ "jsonrpc": "2.0", "id": id, "method": "turn/steer", "params": params });
-                    if let Err(e) = self.write_frame(frame).await {
+                    let written = Self::write_locked_frame(&mut writer, frame).await;
+                    drop(writer);
+                    if let Err(e) = written {
                         self.pending_steers.lock().await.remove(&id);
                         return Err(e);
                     }
@@ -7458,6 +7467,46 @@ mod tests {
             written.contains(r#""expectedTurnId":"turn-B""#),
             "retry targets the id parsed from the rejection message, got: {written}"
         );
+    }
+
+    /// Host #84: a Stop admitted before a write keeps the input off the wire,
+    /// for the first attempt and for the retry against another turn.
+    #[tokio::test]
+    async fn a_steer_refused_at_the_writer_is_not_written() {
+        for admitted_writes in [0, 1] {
+            let rejection = format!(
+                "{}\n",
+                r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"expected active turn id `turn-A` but found `turn-B`"}}"#
+            );
+            let fake = fake_with_binding("th-9", Some("turn-A")).with_gated_tail(rejection.into_bytes());
+            let captured = fake.captured_stdin();
+            let releaser = fake.stdout_releaser();
+            let backend = Arc::new(CodexSessionBackend::build_with_io("codex-1", Box::new(fake)).await);
+            let dispatch = tokio::spawn({
+                let backend = Arc::clone(&backend);
+                async move {
+                    let asked = std::sync::atomic::AtomicUsize::new(0);
+                    backend
+                        .dispatch_with_admission(
+                            Command::Steer {
+                                content: vec![ContentBlock::Text("stopped".into())],
+                                client_msg_id: Some("cmsg-84".into()),
+                            },
+                            &|| asked.fetch_add(1, Ordering::SeqCst) < admitted_writes,
+                        )
+                        .await
+                }
+            });
+            if admitted_writes == 1 {
+                assert!(!captured_str(&captured).await.is_empty(), "first steer written");
+                releaser();
+            }
+            let receipt = dispatch.await.unwrap().unwrap();
+            assert!(!receipt.accepted);
+            assert!(backend.pending_steers.lock().await.is_empty());
+            let written = String::from_utf8_lossy(&captured.lock().await.clone()).to_string();
+            assert_eq!(written.matches("turn/steer").count(), admitted_writes, "{written}");
+        }
     }
 
     /// B5: a successful steer ack emits the synthetic
