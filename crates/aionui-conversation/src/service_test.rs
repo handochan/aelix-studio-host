@@ -6587,6 +6587,55 @@ async fn send_message_records_agent_availability_feedback_on_send_failure() {
 #[tokio::test]
 async fn send_message_records_agent_availability_feedback_on_send_success() {
     let (svc, _broadcaster, _repo, _default_task_mgr) = make_service();
+/// An agent that refuses one session still works for others. Offline, it would
+/// take every other assistant that runs it down too.
+#[tokio::test]
+async fn only_a_failure_and_never_a_refused_session_marks_the_agent_unavailable() {
+    let refused = || AcpError::ApplicationError {
+        code: -32004,
+        message: "ACP request failed".into(),
+        data: Some(json!({ "kind": "profile_unavailable", "profile": "quiet" })),
+    };
+    let failed = || AcpError::ApplicationError {
+        code: -33002,
+        message: "ACP request failed".into(),
+        data: None,
+    };
+    for (error, while_sending, expected) in [
+        (refused(), false, None),
+        (refused(), true, None),
+        (failed(), false, Some("session_build_failed")),
+        (failed(), true, Some("session_send_failed")),
+    ] {
+        let (svc, _broadcaster, _repo, _default_task_mgr) = make_service();
+        let feedback = Arc::new(RecordingAvailabilityFeedback::default());
+        svc.with_agent_availability_feedback(feedback.clone());
+        let mut create_req = make_create_req();
+        create_req.extra["agent_id"] = json!("agent-feedback");
+        let conv = svc.create("user_1", create_req).await.unwrap();
+
+        let error = AgentError::Acp(error);
+        let tasks: Arc<dyn IWorkerTaskManager> = if while_sending {
+            let tasks = MockTaskManager::new();
+            let agent = ScriptedAgent::new(&conv.id, vec![vec![]])
+                .with_status(None)
+                .with_send_error(AgentSendError::from_agent_error(error));
+            tasks.insert_agent(&conv.id, AgentInstance::Mock(Arc::new(agent)));
+            Arc::new(tasks)
+        } else {
+            Arc::new(AgentErrorFailingBuildTaskManager::new(error))
+        };
+        svc.send_message("user_1", &conv.id, make_send_req(), &tasks)
+            .await
+            .unwrap();
+        wait_for_turn_released(&svc, &conv.id).await;
+
+        let failures = feedback.failures.lock().unwrap();
+        assert_eq!(failures.first().map(|failure| failure.code.as_str()), expected);
+        assert!(feedback.successes.lock().unwrap().is_empty());
+    }
+}
+
     let task_mgr = Arc::new(MockTaskManager::new());
     let feedback = Arc::new(RecordingAvailabilityFeedback::default());
     svc.with_agent_availability_feedback(feedback.clone());
