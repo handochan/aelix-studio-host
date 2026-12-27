@@ -47,16 +47,32 @@ const AIONRS_TARGETS: &[&str] = &[
 
 const RAW_AIONRS_PAYLOAD_TARGETS: &[&str] = &["aion_agent", "aion_providers"];
 
-/// Target prefix of the ACP SDK and its schema crate.
-const ACP_SDK_TARGETS: &str = "agent_client_protocol";
+/// Target prefixes of libraries whose events can quote an agent or a helper
+/// program.
+const QUOTING_TARGETS: &[&str] = &[
+    // The ACP SDK and its schema crate, which warns with the serde error of a
+    // list entry it skips (agent-client-protocol-schema-1.5.0/src/serde_util.rs:45-51).
+    // The Host decodes other agents' replies outside the SDK connection.
+    "agent_client_protocol",
+    // Warns with the stderr of an AWS profile's `credential_process`
+    // (aws-config-1.13.0/src/credential_process.rs:124-130, src/profile/credentials.rs:552).
+    "aws_config",
+];
 
-/// Drops the ACP SDK's own spans and events from every Host log. They can
-/// quote peer frames: the schema crate warns with the serde error of a list
-/// entry it skips (agent-client-protocol-schema-1.5.0/src/serde_util.rs:45-51),
-/// and the Host decodes other agents' replies outside the SDK connection. A
-/// global filter, unlike [`NOISE_SUPPRESSIONS`], holds for any `--log-level`.
-fn acp_sdk_filter() -> impl Layer<Registry> {
-    filter_fn(|metadata| !metadata.target().starts_with(ACP_SDK_TARGETS))
+/// The field under which Aionrs logs what a tool or stop hook printed
+/// (aion-agent-0.2.11/src/orchestration.rs:223, src/engine.rs:1582). A hook
+/// receives the tool input and output.
+const HOOK_OUTPUT_FIELD: &str = "hook_message";
+
+/// Drops these events from every Host log. A global filter, unlike
+/// [`NOISE_SUPPRESSIONS`], holds for any `--log-level`.
+fn quoted_text_filter() -> impl Layer<Registry> {
+    filter_fn(|metadata| {
+        !QUOTING_TARGETS
+            .iter()
+            .any(|target| metadata.target().starts_with(target))
+            && metadata.fields().field(HOOK_OUTPUT_FIELD).is_none()
+    })
 }
 
 fn build_env_filter(log_level: Option<&str>) -> EnvFilter {
@@ -225,7 +241,7 @@ pub fn init_tracing(
         .with_filter(aionrs_filter);
 
     tracing_subscriber::registry()
-        .with(acp_sdk_filter())
+        .with(quoted_text_filter())
         .with(console_layer)
         .with(backend_file_layer)
         .with(aionrs_layer)
@@ -390,10 +406,11 @@ mod tests {
     }
 
     #[test]
-    fn no_log_level_directive_enables_acp_sdk_diagnostics() {
-        let directives = "trace,agent_client_protocol=trace,agent_client_protocol_schema::serde_util=trace";
+    fn no_log_level_directive_enables_quoted_text() {
+        let directives = "trace,agent_client_protocol=trace,agent_client_protocol_schema::serde_util=trace,\
+                          aws_config=trace,aion_agent=trace";
         let subscriber = tracing_subscriber::registry()
-            .with(acp_sdk_filter())
+            .with(quoted_text_filter())
             .with(fmt::layer().with_filter(build_env_filter(Some(directives))));
         tracing::subscriber::with_default(subscriber, || {
             assert!(
@@ -407,6 +424,18 @@ mod tests {
             assert!(
                 tracing::enabled!(target: "aionui_ai_agent::protocol::acp", Level::TRACE),
                 "the Host's own ACP events keep their routing"
+            );
+            assert!(
+                !tracing::enabled!(target: "aws_config::profile::credentials", Level::WARN),
+                "a failed credential_process is quoted with its stderr"
+            );
+            assert!(
+                !tracing::enabled!(target: "aion_agent", Level::INFO, hook_message),
+                "a hook's output can quote the tool input and output"
+            );
+            assert!(
+                tracing::enabled!(target: "aion_agent", Level::INFO, duration_ms),
+                "other Aionrs events keep their routing"
             );
         });
     }

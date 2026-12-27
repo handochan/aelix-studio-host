@@ -241,7 +241,7 @@ index 0000000000000000000000000000000000000000..b3c7c4765ead45fbc6832f2087d0b491
 +   limitations under the License.
 diff --git a/aion-mcp-host/UPSTREAM.md b/aion-mcp-host/UPSTREAM.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..7f4933784e8f45ad555ac18088e26e9f37f67aea
+index 0000000000000000000000000000000000000000..b7356a9086580cf23fd85ece93cc3e08279633bb
 --- /dev/null
 +++ b/aion-mcp-host/UPSTREAM.md
 @@ -0,0 +1,28 @@
@@ -254,9 +254,9 @@ index 0000000000000000000000000000000000000000..7f4933784e8f45ad555ac18088e26e9f
 +| File | Changed hunks |
 +| --- | --- |
 +| `Cargo.toml` | Resolve inherited package fields and workspace dependencies from the pinned aionrs manifest. Keep sibling crates on the same tag and depend on the shared Host HTTP readers. |
-+| `src/transport/stdio.rs` | Apply the Host child-environment policy after stdio overrides. Discard the server's stderr instead of inheriting the Host's (host #90). |
++| `src/transport/stdio.rs` | Apply the Host child-environment policy after stdio overrides. Discard the server's stderr instead of inheriting the Host's, and report a malformed reply by size and position instead of quoting it (host #90). |
 +| `src/transport/types.rs` | Add the typed transport read error. |
-+| `src/transport/streamable_http.rs` | Use the body/frame readers for Streamable HTTP, retaining session headers and RPC handling. Use bounded, payload-free errors for failed reads and avoid echoing raw malformed JSON. |
++| `src/transport/streamable_http.rs` | Use the body/frame readers for Streamable HTTP, retaining session headers and RPC handling. Use bounded, payload-free errors for failed reads and report malformed JSON by its position only. |
 +| `src/transport/sse.rs` | Cap endpoint negotiation and active RPC windows. Dispatch only matching replies and surface terminal read errors during POST acknowledgement. Stop the listener when its transport is dropped. |
 +| `src/manager.rs` | Allocate distinct JSON-RPC IDs for tool calls so overlapping requests retain independent response budgets. |
 +
@@ -510,7 +510,7 @@ index a88ed6e32c4c62fe72bf12abe962bd300c332bb9..4a6ec63f5c1c4754f11e9ccdebc4954e
 +    }
 +}
 diff --git a/aion-mcp-v0.2.11/src/transport/stdio.rs b/aion-mcp-host/src/transport/stdio.rs
-index 599f25dcf499f2cbff681ae72a3adc6537ac5d68..c00f3a788185c2da74d0c05d927a8ea1449cf55c 100644
+index 599f25dcf499f2cbff681ae72a3adc6537ac5d68..22f8fcf0ea5caf86601a002ff5a0c52a17689239 100644
 --- a/aion-mcp-v0.2.11/src/transport/stdio.rs
 +++ b/aion-mcp-host/src/transport/stdio.rs
 @@ -28 +28,3 @@ impl StdioTransport {
@@ -520,13 +520,22 @@ index 599f25dcf499f2cbff681ae72a3adc6537ac5d68..c00f3a788185c2da74d0c05d927a8ea1
 +            .stderr(std::process::Stdio::null())
 @@ -29,0 +32 @@ impl StdioTransport {
 +        aionui_common::host_env::strip_from_command(cmd.as_std_mut());
+@@ -96,0 +100 @@ impl StdioTransport {
++                // Name the place, not the content: serde quotes values as well.
+@@ -98 +102,5 @@ impl StdioTransport {
+-                    McpError::Transport(format!("Failed to parse JSON-RPC response: {} — raw: {}", e, trimmed))
++                    McpError::Transport(format!(
++                        "Failed to parse JSON-RPC response: {} bytes, error at column {}",
++                        trimmed.len(),
++                        e.column()
++                    ))
 diff --git a/aion-mcp-v0.2.11/src/transport/streamable_http.rs b/aion-mcp-host/src/transport/streamable_http.rs
-index 609ec1bd5bb68e6a6550c02f43c714cd12cf6baa..f9b715203c2d62ce92a166e996fcbac87c4fb904 100644
+index 609ec1bd5bb68e6a6550c02f43c714cd12cf6baa..19a336da6d7046dd11f86ba8bf9f886a28afd946 100644
 --- a/aion-mcp-v0.2.11/src/transport/streamable_http.rs
 +++ b/aion-mcp-host/src/transport/streamable_http.rs
 @@ -0,0 +1 @@
 +use aionui_mcp_http::{MAX_RESPONSE_BYTES, SseReader, read_body};
-@@ -83,6 +84,4 @@ impl StreamableHttpTransport {
+@@ -83,6 +84,10 @@ impl StreamableHttpTransport {
 -            let text = response
 -                .text()
 -                .await
@@ -535,9 +544,15 @@ index 609ec1bd5bb68e6a6550c02f43c714cd12cf6baa..f9b715203c2d62ce92a166e996fcbac8
 -                .map_err(|e| McpError::Transport(format!("Parse JSON response failed: {} — raw: {}", e, text)))
 +            let body = read_body(response, MAX_RESPONSE_BYTES).await?;
 +            let text = String::from_utf8_lossy(&body);
-+            serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text))
-+                .map_err(|e| McpError::Transport(format!("Parse JSON response failed: {e}")))
-@@ -94,10 +93,3 @@ impl StreamableHttpTransport {
++            serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text)).map_err(|e| {
++                // Name the place, not the content: serde quotes values.
++                McpError::Transport(format!(
++                    "Parse JSON response failed at line {} column {}",
++                    e.line(),
++                    e.column()
++                ))
++            })
+@@ -94,10 +99,3 @@ impl StreamableHttpTransport {
 -        use futures::StreamExt;
 -
 -        let mut stream = response.bytes_stream();
