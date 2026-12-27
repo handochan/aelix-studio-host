@@ -881,6 +881,7 @@ mod tests {
 
     fn service_with_selectable_catalog(
         assistants: Vec<crate::ports::TeamAssistantCatalogEntry>,
+            aelix_profile: None,
         definitions: Vec<AssistantDefinitionRow>,
     ) -> Arc<TeamSessionService> {
         let (base, _, _, _) = setup_with_factory_metadata_team_repo_and_conversation_repo();
@@ -1168,6 +1169,7 @@ mod tests {
             Arc::new(SingleAssistantOverlayRepo {
                 row: AssistantOverlayRow {
                     assistant_definition_id: "def-1".into(),
+                    aelix_profile: None,
                     enabled: true,
                     sort_order: 0,
                     agent_id_override: None,

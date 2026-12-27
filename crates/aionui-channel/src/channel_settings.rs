@@ -853,6 +853,7 @@ mod tests {
             created_at: 0,
             updated_at: 0,
             deleted_at: None,
+            aelix_profile: None,
         }
     }
 

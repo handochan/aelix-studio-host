@@ -6,14 +6,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use aionui_api_types::{
-    ASSISTANT_MCP_BINDING_CHANGED_EVENT, AgentManagementRow, AgentManagementStatus, AgentSource,
+    ASSISTANT_MCP_BINDING_CHANGED_EVENT, AelixProfileRef, AgentManagementRow, AgentManagementStatus, AgentSource,
     AssistantAgentResponse, AssistantCapabilitiesResponse, AssistantDefaultListRequest, AssistantDefaultListResponse,
     AssistantDefaultScalarRequest, AssistantDefaultScalarResponse, AssistantDefaultsRequest, AssistantDefaultsResponse,
     AssistantDetailResponse, AssistantEngineResponse, AssistantMcpBindingChanged, AssistantPreferencesResponse,
     AssistantProfileResponse, AssistantPromptsResponse, AssistantResponse, AssistantRulesResponse, AssistantSource,
-    AssistantStateResponse, CreateAssistantRequest, ImportAssistantsRequest, ImportAssistantsResult, ImportError,
-    SetAssistantStateRequest, UpdateAssistantRequest, WebSocketMessage, assistant_avatar_response_value_with_version,
-    assistant_mcp_binding_fingerprint, is_local_avatar_value,
+    AssistantStateResponse, BUILTIN_AELIX_AGENT_ID, CreateAssistantRequest, ImportAssistantsRequest,
+    ImportAssistantsResult, ImportError, SetAssistantStateRequest, UpdateAssistantRequest, WebSocketMessage,
+    assistant_avatar_response_value_with_version, assistant_mcp_binding_fingerprint, is_local_avatar_value,
 };
 use aionui_common::{generate_prefixed_id, now_ms};
 use aionui_db::{
@@ -419,7 +419,7 @@ impl AssistantService {
         {
             return Ok(());
         }
-        self.upsert_definition_from_legacy_user_row_for_user(user_id, row, None)
+        self.upsert_definition_from_legacy_user_row_for_user(user_id, row, None, None)
             .await?;
         Ok(())
     }
@@ -678,6 +678,7 @@ impl AssistantService {
                     default_disabled_builtin_skill_ids: "[]".into(),
                     default_mcps_mode: "auto".into(),
                     default_mcp_ids: "[]".into(),
+                    aelix_profile: None,
                     created_at: 0,
                     updated_at: 0,
                     deleted_at: None,
@@ -731,11 +732,31 @@ impl AssistantService {
         Ok(())
     }
 
+    async fn define_new_user_assistant(
+        &self,
+        user_id: &str,
+        row: &AssistantRow,
+        agent_id: &str,
+        aelix_profile: Option<&str>,
+    ) -> Result<(), AssistantError> {
+        let defined = self
+            .upsert_definition_from_legacy_user_row_for_user(user_id, row, Some(agent_id), Some(aelix_profile))
+            .await;
+        // Startup defines an assistant from a row that has no definition yet, and
+        // would do so without the profile.
+        if defined.is_err() && aelix_profile.is_some() {
+            self.repo.delete_for_user(user_id, &row.id).await?;
+        }
+        defined
+    }
+
+    /// `aelix_profile: None` keeps the stored profile, `Some(None)` clears it.
     async fn upsert_definition_from_legacy_user_row_for_user(
         &self,
         user_id: &str,
         row: &AssistantRow,
         requested_agent_id: Option<&str>,
+        aelix_profile: Option<Option<&str>>,
     ) -> Result<(), AssistantError> {
         // User-defined assistants do not expose locale-aware editing in the
         // current product. Keep the unified definition canonical fields as the
@@ -766,42 +787,45 @@ impl AssistantService {
         };
         self.resolve_runtime_backend_for_agent_id(user_id, &agent_id).await?;
 
-        self.definition_repo
-            .upsert_for_user(
-                user_id,
-                &UpsertAssistantDefinitionParams {
-                    id: &definition_id,
-                    assistant_id: &assistant_id,
-                    source: "user",
-                    owner_type: "user",
-                    source_ref: Some(&row.id),
-                    name: &row.name,
-                    name_i18n: &name_i18n,
-                    description: row.description.as_deref(),
-                    description_i18n: &description_i18n,
-                    avatar_type: &avatar_type,
-                    avatar_value: avatar_value.as_deref(),
-                    agent_id: &agent_id,
-                    rule_resource_type: "user_file",
-                    rule_resource_ref: Some(&row.id),
-                    recommended_prompts: &recommended_prompts,
-                    recommended_prompts_i18n: &recommended_prompts_i18n,
-                    default_model_mode: "auto",
-                    default_model_value: None,
-                    default_permission_mode: "auto",
-                    default_permission_value: None,
-                    default_thought_level_mode: "auto",
-                    default_thought_level_value: None,
-                    default_skills_mode: "fixed",
-                    default_skill_ids: &default_skill_ids,
-                    custom_skill_names: &custom_skill_names,
-                    default_disabled_builtin_skill_ids: &default_disabled_builtin_skill_ids,
-                    default_mcps_mode: "auto",
-                    default_mcp_ids: "[]",
-                },
-            )
-            .await
-            .map_err(|e| AssistantError::Internal(format!("upsert user definition: {e}")))?;
+        let params = UpsertAssistantDefinitionParams {
+            id: &definition_id,
+            assistant_id: &assistant_id,
+            source: "user",
+            owner_type: "user",
+            source_ref: Some(&row.id),
+            name: &row.name,
+            name_i18n: &name_i18n,
+            description: row.description.as_deref(),
+            description_i18n: &description_i18n,
+            avatar_type: &avatar_type,
+            avatar_value: avatar_value.as_deref(),
+            agent_id: &agent_id,
+            rule_resource_type: "user_file",
+            rule_resource_ref: Some(&row.id),
+            recommended_prompts: &recommended_prompts,
+            recommended_prompts_i18n: &recommended_prompts_i18n,
+            default_model_mode: "auto",
+            default_model_value: None,
+            default_permission_mode: "auto",
+            default_permission_value: None,
+            default_thought_level_mode: "auto",
+            default_thought_level_value: None,
+            default_skills_mode: "fixed",
+            default_skill_ids: &default_skill_ids,
+            custom_skill_names: &custom_skill_names,
+            default_disabled_builtin_skill_ids: &default_disabled_builtin_skill_ids,
+            default_mcps_mode: "auto",
+            default_mcp_ids: "[]",
+        };
+        match aelix_profile {
+            Some(profile) => {
+                self.definition_repo
+                    .upsert_for_user_with_aelix_profile(user_id, &params, profile)
+                    .await
+            }
+            None => self.definition_repo.upsert_for_user(user_id, &params).await,
+        }
+        .map_err(|e| AssistantError::Internal(format!("upsert user definition: {e}")))?;
 
         Ok(())
     }
@@ -1171,6 +1195,7 @@ impl AssistantService {
         };
         self.resolve_runtime_backend_for_agent_id(user_id, &resolved_agent_id)
             .await?;
+        let aelix_profile = encode_aelix_profile(req.aelix_profile.as_ref(), &resolved_agent_id)?;
         let avatar = self.normalize_user_avatar_input(user_id, &id, req.avatar.as_deref())?;
         let params = CreateAssistantParams {
             id: &id,
@@ -1188,7 +1213,7 @@ impl AssistantService {
         };
 
         let row = self.repo.create_for_user(user_id, &params).await?;
-        self.upsert_definition_from_legacy_user_row_for_user(user_id, &row, Some(&resolved_agent_id))
+        self.define_new_user_assistant(user_id, &row, &resolved_agent_id, aelix_profile.as_deref())
             .await?;
         self.apply_detail_overrides_for_user(user_id, &row.id, detail_overrides, false)
             .await?;
@@ -1240,6 +1265,7 @@ impl AssistantService {
                     || req.prompts_i18n.is_some()
                     || req.recommended_prompts.is_some()
                     || req.recommended_prompts_i18n.is_some()
+                    || requests_aelix_profile(&req)
                     || builtin_defaults_forbidden
                 {
                     return Err(AssistantError::Forbidden(
@@ -1309,6 +1335,7 @@ impl AssistantService {
                     || req.avatar.is_some()
                     || req.agent_id.is_some()
                     || req.models.is_some()
+                    || requests_aelix_profile(&req)
                 {
                     return Err(AssistantError::Forbidden(
                         "Generated assistant identity fields cannot be edited".into(),
@@ -1385,6 +1412,15 @@ impl AssistantService {
         let reset_model_and_permission = requested_agent_id
             .as_deref()
             .is_some_and(|agent_id| agent_id != current_definition.agent_id);
+        let agent_id = requested_agent_id
+            .as_deref()
+            .unwrap_or(current_definition.agent_id.as_str());
+        let aelix_profile = match req.aelix_profile.as_ref() {
+            Some(profile) => Some(encode_aelix_profile(profile.as_ref(), agent_id)?),
+            // No other agent can apply the profile.
+            None if agent_id != BUILTIN_AELIX_AGENT_ID => Some(None),
+            None => None,
+        };
         let normalized_avatar = if req.avatar.is_some() {
             Some(self.normalize_user_avatar_input(user_id, id, req.avatar.as_deref())?)
         } else {
@@ -1409,8 +1445,13 @@ impl AssistantService {
             .update_for_user(user_id, id, &params)
             .await?
             .ok_or_else(|| AssistantError::NotFound(format!("assistant '{id}' not found")))?;
-        self.upsert_definition_from_legacy_user_row_for_user(user_id, &row, requested_agent_id.as_deref())
-            .await?;
+        self.upsert_definition_from_legacy_user_row_for_user(
+            user_id,
+            &row,
+            requested_agent_id.as_deref(),
+            aelix_profile.as_ref().map(Option::as_deref),
+        )
+        .await?;
         self.apply_detail_overrides_for_user(user_id, id, detail_overrides, reset_model_and_permission)
             .await?;
         if let Some(definition) = self.definition_repo.get_by_assistant_id_for_user(user_id, id).await? {
@@ -1822,6 +1863,18 @@ impl AssistantService {
                 continue;
             }
 
+            let aelix_profile = match encode_aelix_profile(entry.aelix_profile.as_ref(), &resolved_agent_id) {
+                Ok(value) => value,
+                Err(e) => {
+                    result.failed += 1;
+                    result.errors.push(ImportError {
+                        id,
+                        error: e.to_string(),
+                    });
+                    continue;
+                }
+            };
+
             let avatar = match self.normalize_user_avatar_input(user_id, &id, entry.avatar.as_deref()) {
                 Ok(value) => value,
                 Err(e) => {
@@ -1851,7 +1904,7 @@ impl AssistantService {
 
             match self.repo.create_for_user(user_id, &params).await {
                 Ok(row) => {
-                    self.upsert_definition_from_legacy_user_row_for_user(user_id, &row, Some(&resolved_agent_id))
+                    self.define_new_user_assistant(user_id, &row, &resolved_agent_id, aelix_profile.as_deref())
                         .await?;
                     result.imported += 1;
                 }
@@ -2626,6 +2679,7 @@ impl AssistantService {
             team_selectable: projection.team_selectable,
             team_block_reason: projection.team_block_reason.clone(),
             deletable: projection.deletable,
+            aelix_profile: decode_aelix_profile(definition)?,
         })
     }
 
@@ -2669,6 +2723,7 @@ impl AssistantService {
             team_selectable: projection.team_selectable,
             team_block_reason: projection.team_block_reason.clone(),
             deletable: projection.deletable,
+            aelix_profile: decode_aelix_profile(definition)?,
             profile: AssistantProfileResponse {
                 name: definition.name.clone(),
                 name_i18n: decode_str_map(Some(definition.name_i18n.as_str()))?,
@@ -3164,6 +3219,41 @@ fn upsert_params_from_definition(definition: &AssistantDefinitionRow) -> UpsertA
         default_mcps_mode: &definition.default_mcps_mode,
         default_mcp_ids: &definition.default_mcp_ids,
     }
+}
+
+/// Whether an update names a profile. An explicit `null` asks for what an
+/// assistant without one already has.
+fn requests_aelix_profile(req: &UpdateAssistantRequest) -> bool {
+    matches!(req.aelix_profile, Some(Some(_)))
+}
+
+/// The stored form of a requested profile, for an assistant that runs `agent_id`.
+fn encode_aelix_profile(profile: Option<&AelixProfileRef>, agent_id: &str) -> Result<Option<String>, AssistantError> {
+    let Some(profile) = profile else {
+        return Ok(None);
+    };
+    if agent_id != BUILTIN_AELIX_AGENT_ID {
+        return Err(AssistantError::BadRequest(format!(
+            "aelix_profile requires an assistant that runs '{BUILTIN_AELIX_AGENT_ID}'"
+        )));
+    }
+    if !profile.is_valid() {
+        return Err(AssistantError::BadRequest(
+            "aelix_profile must name one profile by name, scope and revision".into(),
+        ));
+    }
+    serde_json::to_string(profile)
+        .map(Some)
+        .map_err(|e| AssistantError::Internal(format!("encode aelix_profile: {e}")))
+}
+
+fn decode_aelix_profile(definition: &AssistantDefinitionRow) -> Result<Option<AelixProfileRef>, AssistantError> {
+    definition
+        .aelix_profile
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|e| AssistantError::Internal(format!("decode aelix_profile: {e}")))
 }
 
 fn encode_str_list(value: Option<&[String]>) -> Result<Option<String>, AssistantError> {
@@ -6025,6 +6115,180 @@ mod tests {
         assert_eq!(detail.defaults.permission.value, None);
     }
 
+    fn quiet_profile() -> AelixProfileRef {
+        AelixProfileRef {
+            name: "quiet".into(),
+            scope: "user".into(),
+            revision: format!("sha256:{}", "1d".repeat(32)),
+        }
+    }
+
+    fn quiet_assistant() -> CreateAssistantRequest {
+        CreateAssistantRequest {
+            id: Some("u1".into()),
+            name: "Quiet".into(),
+            agent_id: Some(BUILTIN_AELIX_AGENT_ID.into()),
+            aelix_profile: Some(quiet_profile()),
+            ..req_default()
+        }
+    }
+
+    fn set_profile(profile: Option<AelixProfileRef>) -> UpdateAssistantRequest {
+        UpdateAssistantRequest {
+            aelix_profile: Some(profile),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_aelix_profile_survives_every_edit_that_does_not_name_it() {
+        let fx = fixture().await;
+        let created = fx.service.create(quiet_assistant()).await.unwrap();
+        assert_eq!(created.aelix_profile, Some(quiet_profile()));
+        for edit in [
+            UpdateAssistantRequest {
+                name: Some("Renamed".into()),
+                ..Default::default()
+            },
+            UpdateAssistantRequest {
+                agent_id: Some(BUILTIN_AELIX_AGENT_ID.into()),
+                ..Default::default()
+            },
+            UpdateAssistantRequest {
+                defaults: Some(AssistantDefaultsRequest {
+                    model: Some(AssistantDefaultScalarRequest {
+                        mode: "fixed".into(),
+                        value: Some("openai/gpt-5".into()),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ] {
+            let edited = fx.service.update("u1", edit).await.unwrap();
+            assert_eq!(edited.aelix_profile, Some(quiet_profile()));
+        }
+        fx.service
+            .set_state(
+                "u1",
+                SetAssistantStateRequest {
+                    enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        fx.service.bootstrap_assistant_storage().await.unwrap();
+
+        let listed = fx.service.list().await.unwrap();
+        let listed = listed.iter().find(|assistant| assistant.id == "u1").unwrap();
+        assert_eq!(listed.aelix_profile, Some(quiet_profile()));
+        let detail = fx.service.get_detail("u1", None).await.unwrap();
+        assert_eq!(detail.aelix_profile, Some(quiet_profile()));
+    }
+
+    #[tokio::test]
+    async fn null_or_another_agent_clears_an_aelix_profile() {
+        let fx = fixture().await;
+        fx.service.create(quiet_assistant()).await.unwrap();
+        let other = AelixProfileRef {
+            revision: format!("sha256:{}", "2e".repeat(32)),
+            ..quiet_profile()
+        };
+        let replaced = fx.service.update("u1", set_profile(Some(other.clone()))).await.unwrap();
+        assert_eq!(replaced.aelix_profile, Some(other));
+        assert_eq!(
+            fx.service.update("u1", set_profile(None)).await.unwrap().aelix_profile,
+            None
+        );
+
+        fx.service
+            .update("u1", set_profile(Some(quiet_profile())))
+            .await
+            .unwrap();
+        let moved = |agent_id: &str| UpdateAssistantRequest {
+            agent_id: Some(agent_id.into()),
+            ..Default::default()
+        };
+        for agent_id in ["8e1acf31", BUILTIN_AELIX_AGENT_ID] {
+            assert_eq!(
+                fx.service.update("u1", moved(agent_id)).await.unwrap().aelix_profile,
+                None
+            );
+        }
+
+        // A new assistant with the ID of a deleted one starts without its profile.
+        fx.service
+            .update("u1", set_profile(Some(quiet_profile())))
+            .await
+            .unwrap();
+        fx.service.delete("u1").await.unwrap();
+        let again = CreateAssistantRequest {
+            aelix_profile: None,
+            ..quiet_assistant()
+        };
+        assert_eq!(fx.service.create(again).await.unwrap().aelix_profile, None);
+    }
+
+    #[tokio::test]
+    async fn an_aelix_profile_needs_a_user_assistant_on_builtin_aelix() {
+        let fx = fixture_with_builtins(vec![mk_builtin("builtin-a", "Builtin A")]).await;
+        fx.service.bootstrap_assistant_storage().await.unwrap();
+        let on_another_agent = CreateAssistantRequest {
+            agent_id: Some("8e1acf31".into()),
+            ..quiet_assistant()
+        };
+        let malformed = CreateAssistantRequest {
+            aelix_profile: Some(AelixProfileRef {
+                name: "../quiet".into(),
+                ..quiet_profile()
+            }),
+            ..quiet_assistant()
+        };
+        for request in [on_another_agent.clone(), malformed.clone()] {
+            let refused = fx.service.create(request).await;
+            assert!(matches!(refused, Err(AssistantError::BadRequest(_))), "{refused:?}");
+        }
+        let imported = fx
+            .service
+            .import(ImportAssistantsRequest {
+                assistants: vec![on_another_agent.clone(), malformed],
+            })
+            .await
+            .unwrap();
+        assert_eq!((imported.imported, imported.failed), (0, 2));
+        assert!(fx.repo.get("u1").await.unwrap().is_none());
+
+        fx.service
+            .create(CreateAssistantRequest {
+                aelix_profile: None,
+                ..on_another_agent
+            })
+            .await
+            .unwrap();
+        let set = set_profile(Some(quiet_profile()));
+        let refused = fx.service.update("u1", set.clone()).await;
+        assert!(matches!(refused, Err(AssistantError::BadRequest(_))), "{refused:?}");
+        let refused = fx.service.update("builtin-a", set).await;
+        assert!(matches!(refused, Err(AssistantError::Forbidden(_))), "{refused:?}");
+        // An editor may send the field with every assistant.
+        fx.service.update("builtin-a", set_profile(None)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_imported_assistant_keeps_its_aelix_profile() {
+        let fx = fixture().await;
+        let imported = fx
+            .service
+            .import(ImportAssistantsRequest {
+                assistants: vec![quiet_assistant()],
+            })
+            .await
+            .unwrap();
+        assert_eq!(imported.imported, 1);
+        assert_eq!(fx.service.get("u1").await.unwrap().aelix_profile, Some(quiet_profile()));
+    }
+
     #[tokio::test]
     async fn create_user_without_governance_defaults_starts_auto() {
         let fx = fixture().await;
@@ -7021,6 +7285,7 @@ mod tests {
             recommended_prompts: None,
             recommended_prompts_i18n: None,
             defaults: None,
+            aelix_profile: None,
         }
     }
 }

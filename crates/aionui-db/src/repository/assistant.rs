@@ -160,6 +160,20 @@ pub trait IAssistantDefinitionRepository: Send + Sync {
         user_id: &str,
         params: &UpsertAssistantDefinitionParams<'_>,
     ) -> Result<AssistantDefinitionRow, DbError>;
+    /// [`Self::upsert_for_user`] that also writes the Aelix profile, in the same
+    /// statement. Every other write keeps a stored profile, so no edit of
+    /// another field can drop an assistant's restrictions.
+    async fn upsert_for_user_with_aelix_profile(
+        &self,
+        user_id: &str,
+        params: &UpsertAssistantDefinitionParams<'_>,
+        aelix_profile: Option<&str>,
+    ) -> Result<AssistantDefinitionRow, DbError> {
+        let _ = (user_id, params, aelix_profile);
+        Err(DbError::Init(
+            "upsert_for_user_with_aelix_profile is not supported by this repository".to_string(),
+        ))
+    }
     async fn upsert_global(
         &self,
         params: &UpsertAssistantDefinitionParams<'_>,
