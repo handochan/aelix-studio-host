@@ -10,7 +10,7 @@ use aion_agent::engine::AgentEngine;
 use aion_agent::output::OutputSink;
 use aion_agent::session::Session;
 use aion_config::compat::ProviderCompat;
-use aion_config::config::{CliArgs, Config, McpServerConfig, ProviderType, ToolsConfig};
+use aion_config::config::{CliArgs, Config, McpServerConfig, ProviderType, ToolsConfig, TransportType};
 use aion_mcp::manager::McpManager;
 use aion_protocol::commands::{ApprovalScope, SessionMode};
 use aion_protocol::{ToolApprovalManager, ToolApprovalResult};
@@ -234,6 +234,14 @@ impl AionrsAgentManager {
         for server in config.mcp.servers.values_mut() {
             if let Some(env) = &mut server.env {
                 env.retain(|key, _| !aionui_common::host_env::is_host_env(key.as_ref()));
+            }
+            // The SDK merges `runtime_env` under every stdio server's own
+            // environment (aion-agent-0.2.11 `mcp_servers_with_runtime_env`).
+            // Its conversation token is for the agent's helper commands. A
+            // server gets only a credential its own configuration names, as the
+            // team bridge's does.
+            if server.transport == TransportType::Stdio {
+                aionui_common::host_env::withhold_scoped_credentials(server.env.get_or_insert_default());
             }
         }
 
