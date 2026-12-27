@@ -22,10 +22,11 @@ use aionui_api_types::{
     ConversationNameUpdatedPayload, ConversationResponse, ConversationRuntimeSummary, CreateConversationRequest,
     EnsureConversationRuntimeResponse, ForkCapabilityView, ForkConversationRequest, ListConversationsQuery,
     ListMessagesQuery, McpRuntimeSnapshot, MessageListResponse, MessageResponse, MessageSearchResponse,
-    NativeForkPoint, PromptCapabilityView, RuntimeReleaseOutcome, SearchMessagesQuery, SendMessageRequest,
-    SendMessageResponse, SessionMcpServer, SessionMcpTransport, TEAM_MCP_SERVER_NAME, TeamMcpSelection,
-    TeamSessionBinding, UpdateConversationArtifactRequest, UpdateConversationRequest, WebSocketMessage,
-    assistant_avatar_response_value, assistant_avatar_response_value_with_version, assistant_mcp_binding_fingerprint,
+    NativeForkPoint, PromptCapabilityView, RuntimeReleaseOutcome, SearchMessagesQuery, SendBlockedReason,
+    SendMessageRequest, SendMessageResponse, SessionMcpServer, SessionMcpTransport, TEAM_MCP_SERVER_NAME,
+    TeamMcpSelection, TeamSessionBinding, UpdateConversationArtifactRequest, UpdateConversationRequest,
+    WebSocketMessage, assistant_avatar_response_value, assistant_avatar_response_value_with_version,
+    assistant_mcp_binding_fingerprint,
 };
 use aionui_api_types::{ChatFileRef, SessionRef};
 use aionui_common::{
@@ -871,7 +872,7 @@ impl ConversationService {
         // After an unconfirmed protected Stop the binding refuses prompts
         // until Restart replaces it. Do not advertise a Send that would fail.
         if agent.as_ref().is_some_and(AgentInstance::refuses_prompts) {
-            summary.can_send_message = false;
+            summary.block_send(SendBlockedReason::StopUnconfirmed);
         }
         summary
     }

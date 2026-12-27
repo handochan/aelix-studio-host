@@ -952,6 +952,7 @@ impl ConversationRuntimeStateService {
             pending_confirmations,
             turn_id: active_turn_id,
             supports_midturn_delivery,
+            send_blocked_reason: None,
         }
     }
 

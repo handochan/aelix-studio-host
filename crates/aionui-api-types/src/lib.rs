@@ -104,8 +104,8 @@ pub use conversation::{
     EnsureConversationViewQuery, FORK_HEAD_CHANGED, FORK_POINT_UNAVAILABLE, ForkCapabilityView,
     ForkConversationRequest, ListConversationsQuery, ListMessagesQuery, McpRuntimeSnapshot, MessageListResponse,
     MessageResponse, MessageSearchItem, MessageSearchResponse, MessageStatusChangedPayload, PromptCapabilityView,
-    ReleaseConversationRuntimeResponse, RuntimeReleaseOutcome, SearchMessagesQuery, SendMessageRequest,
-    SendMessageResponse, SessionRef, UpdateConversationArtifactRequest, UpdateConversationRequest,
+    ReleaseConversationRuntimeResponse, RuntimeReleaseOutcome, SearchMessagesQuery, SendBlockedReason,
+    SendMessageRequest, SendMessageResponse, SessionRef, UpdateConversationArtifactRequest, UpdateConversationRequest,
 };
 pub use conversation_tools::{
     CONVERSATION_TOOLS_SCHEMA_VERSION, ConversationCliEnvelope, ConversationCliMeta, ConversationCreateAssistant,
