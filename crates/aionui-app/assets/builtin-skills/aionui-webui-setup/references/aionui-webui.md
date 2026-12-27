@@ -4,14 +4,21 @@
 
 AionUi 支持 WebUI 模式，允许通过浏览器访问应用。这对于远程使用 OpenClaw 非常有用。AionUi 提供三种远程连接方式，满足不同场景的需求。
 
+**说明**：文中的 AionUi 指 Aelix Studio 桌面应用。
+
 **重要**：WebUI 配置应通过 AionUi 设置界面完成，无需使用命令行。本指南将引导你如何在设置界面中完成配置。
+
+**WebUI 默认只接受本机连接。** 其他设备要访问，无论通过局域网还是 VPN（包括 Tailscale），都必须满足两个条件：
+
+1. 已开启 **"允许局域网/VPN 访问"** 开关
+2. 登录账户已有密码（如果没有，Studio 会在开放访问前自动生成，并显示在设置界面）
 
 ## 三种远程连接方式
 
 | 连接方式                    | 使用场景                     | 描述                                            | 难度        |
 | --------------------------- | ---------------------------- | ----------------------------------------------- | ----------- |
-| **1. 局域网连接**           | 同一 WiFi/LAN 的设备访问     | 手机和电脑在同一 WiFi，启用"允许远程访问"       | ⭐ 简单     |
-| **2. 远程软件 (Tailscale)** | 跨网络访问（如办公室到家庭） | 使用 VPN 软件如 Tailscale，无需公网 IP 或服务器 | ⭐ 非常简单 |
+| **1. 局域网连接**           | 同一 WiFi/LAN 的设备访问     | 手机和电脑在同一 WiFi，启用"允许局域网/VPN 访问" | ⭐ 简单     |
+| **2. 远程软件 (Tailscale)** | 跨网络访问（如办公室到家庭） | 使用 VPN 软件如 Tailscale，并启用"允许局域网/VPN 访问"；无需公网 IP 或服务器 | ⭐ 非常简单 |
 | **3. 服务器部署**           | 私有网络单用户访问        | 部署在私有服务器，通过局域网或 VPN 访问            | ⭐⭐ 中等   |
 
 ### 如何选择？
@@ -24,9 +31,10 @@ AionUi 支持 WebUI 模式，允许通过浏览器访问应用。这对于远程
 
 ## 默认配置
 
-- **默认端口**：25808
-- **本地访问地址**：`http://localhost:25808`
-- **远程访问地址**：`http://<LAN_IP>:25808`（需要启用"允许远程访问"）
+- **端口**：25982
+- **本地访问地址**：`http://localhost:25982`
+- **局域网访问地址**：`http://<LAN_IP>:25982`（需要启用"允许局域网/VPN 访问"）
+- **VPN 访问地址**：`http://<VPN_IP>:25982`（同样需要启用"允许局域网/VPN 访问"）
 - **默认用户名**：`admin`
 - **初始密码**：首次启动时自动生成，在设置界面中显示
 
@@ -39,16 +47,14 @@ AionUi 支持 WebUI 模式，允许通过浏览器访问应用。这对于远程
 **方式 1：通过设置按钮（推荐）**
 
 1. 在 AionUi 主界面，点击左下角的**设置图标**（齿轮图标）
-2. 在设置菜单中，点击 **"WebUI"** 选项
+2. 在设置菜单中，点击 **"远程连接"**，然后打开 **"WebUI"** 标签页
 3. 进入 WebUI 配置界面
 
 **方式 2：通过快捷键**
 
 - 在 AionUi 主界面，使用快捷键打开设置（具体快捷键请查看 AionUi 帮助文档）
 
-**方式 3：通过路由（WebUI 模式）**
-
-- 如果已在 WebUI 模式下，访问：`http://<服务器地址>:25808/#/settings/webui`
+**注意**：WebUI 设置只能在桌面应用中管理，在浏览器中打开时不显示。
 
 ### 配置步骤
 
@@ -58,9 +64,9 @@ AionUi 支持 WebUI 模式，允许通过浏览器访问应用。这对于远程
 2. 将开关切换到**开启**状态
 3. 等待几秒钟，WebUI 服务启动后，会显示 **"✓ 运行中"** 状态
 
-#### Step 2: 启用远程访问（如果需要）
+#### Step 2: 启用局域网/VPN 访问（如果需要从其他设备访问）
 
-1. 在 **"允许远程访问"** 选项中，将开关切换到**开启**状态
+1. 在 **"允许局域网/VPN 访问"** 选项中，将开关切换到**开启**状态
 2. 如果 WebUI 正在运行，系统会自动重启以应用新设置
 
 #### Step 3: 获取访问信息
@@ -68,15 +74,15 @@ AionUi 支持 WebUI 模式，允许通过浏览器访问应用。这对于远程
 WebUI 启动后，设置界面会显示：
 
 1. **访问地址**：
-   - **本地访问**：`http://localhost:25808`（仅本机访问）
-   - **网络访问**：`http://<局域网IP>:25808`（如果启用了远程访问）
+   - **本地访问**：`http://localhost:25982`（仅本机访问）
+   - **网络访问**：`http://<局域网IP>:25982`（如果启用了局域网/VPN 访问）
 
 2. **登录信息**：
    - **用户名**：`admin`（可点击复制）
-   - **密码**：首次启动时会显示初始密码（可点击复制）
-   - 如果密码已隐藏，点击密码旁边的**重置图标**可以重置密码并显示新密码
+   - **密码**：首次启动时会显示初始密码，请记录下来
+   - 如果密码已隐藏，点击密码旁边的**编辑图标**可以设置新密码（不需要当前密码）
 
-3. **二维码登录**（如果启用了远程访问）：
+3. **二维码登录**（如果启用了局域网/VPN 访问）：
    - 使用手机扫描二维码，即可在手机浏览器中自动登录
    - 二维码有效期 5 分钟，过期后点击"刷新二维码"获取新的二维码
 
@@ -95,19 +101,19 @@ WebUI 启动后，设置界面会显示：
 #### Step 1: 打开 WebUI 设置界面
 
 1. 在 AionUi 主界面，点击左下角的**设置图标**
-2. 点击 **"WebUI"** 选项
+2. 点击 **"远程连接"**，然后打开 **"WebUI"** 标签页
 
-#### Step 2: 启用 WebUI 和远程访问
+#### Step 2: 启用 WebUI 和局域网/VPN 访问
 
 1. 将 **"启用 WebUI"** 开关切换到**开启**状态
-2. 将 **"允许远程访问"** 开关切换到**开启**状态
+2. 将 **"允许局域网/VPN 访问"** 开关切换到**开启**状态
 3. 等待服务启动完成
 
 #### Step 3: 复制访问地址
 
 1. 在设置界面中，找到 **"访问地址"** 部分
-2. 复制**网络访问地址**（格式：`http://<局域网IP>:25808`）
-3. 如果看不到网络访问地址，说明"允许远程访问"未启用，请返回 Step 2
+2. 复制**网络访问地址**（格式：`http://<局域网IP>:25982`）
+3. 如果看不到网络访问地址，说明"允许局域网/VPN 访问"未启用，请返回 Step 2
 
 #### Step 4: 在远程设备上访问
 
@@ -129,7 +135,7 @@ WebUI 启动后，设置界面会显示：
 
 - ⭐ 非常简单：安装软件，登录即可
 - 🔒 安全：使用 VPN 加密连接
-- 🚀 快速：无需配置防火墙或端口转发
+- 🚀 快速：无需公网 IP 或端口转发
 - 📱 移动友好：支持手机、平板等设备
 
 ### 配置步骤
@@ -138,15 +144,16 @@ WebUI 启动后，设置界面会显示：
 
 1. **打开 WebUI 设置界面**：
    - 在 AionUi 主界面，点击左下角的**设置图标**
-   - 点击 **"WebUI"** 选项
+   - 点击 **"远程连接"**，然后打开 **"WebUI"** 标签页
 
-2. **启用 WebUI**：
+2. **启用 WebUI 和局域网/VPN 访问**：
    - 将 **"启用 WebUI"** 开关切换到**开启**状态
-   - **注意**：使用 Tailscale 时，**不需要**启用"允许远程访问"（Tailscale 会处理网络）
+   - 将 **"允许局域网/VPN 访问"** 开关切换到**开启**状态
+   - **注意**：使用 Tailscale 等 VPN 时也需要此开关。未启用时，WebUI 只接受本机连接
 
 3. **记录访问信息**：
-   - 记录显示的**本地访问地址**（`http://localhost:25808`）
-   - 记录**用户名**和**密码**
+   - 记录**端口**（`25982`）
+   - 记录**用户名**和**密码**（其他设备登录时需要）
 
 #### Step 2: 在 AionUi 电脑上安装并登录 Tailscale
 
@@ -158,7 +165,7 @@ WebUI 启动后，设置界面会显示：
 
 1. 在 AionUi 电脑上，打开 Tailscale 应用
 2. 查看显示的 Tailscale IP 地址（例如：`100.x.x.x`）
-3. 组合访问 URL：`http://<Tailscale_IP>:25808`
+3. 组合访问 URL：`http://<Tailscale_IP>:25982`
 
 #### Step 4: 在远程设备上安装并登录 Tailscale
 
@@ -169,7 +176,7 @@ WebUI 启动后，设置界面会显示：
 #### Step 5: 在远程设备浏览器中访问
 
 1. 打开浏览器
-2. 访问 `http://<Tailscale_IP>:25808`（使用 Step 3 中的地址）
+2. 访问 `http://<Tailscale_IP>:25982`（使用 Step 3 中的地址）
 3. 使用设置界面中显示的**用户名**和**密码**登录
 
 ### 常见命令
@@ -216,12 +223,12 @@ tailscale status --json
 
 2. **配置 WebUI**：
    - 点击左下角的**设置图标**
-   - 点击 **"WebUI"** 选项
+   - 点击 **"远程连接"**，然后打开 **"WebUI"** 标签页
    - 将 **"启用 WebUI"** 开关切换到**开启**状态
-   - 将 **"允许远程访问"** 开关切换到**开启**状态
+   - 将 **"允许局域网/VPN 访问"** 开关切换到**开启**状态
 
 3. **记录访问信息**：
-   - 记录显示的**网络访问地址**（`http://<服务器IP>:25808`）
+   - 记录显示的**网络访问地址**（`http://<服务器IP>:25982`）
    - 记录**用户名**和**密码**
 
 #### Step 3: 仅允许同一网络或 VPN 访问
@@ -248,15 +255,15 @@ tailscale status --json
 
 1. 打开 AionUi 应用
 2. 点击左下角的**设置图标**
-3. 点击 **"WebUI"** 选项
-4. 将 **"启用 WebUI"** 和 **"允许远程访问"** 开关切换到**开启**状态
+3. 点击 **"远程连接"**，然后打开 **"WebUI"** 标签页
+4. 将 **"启用 WebUI"** 和 **"允许局域网/VPN 访问"** 开关切换到**开启**状态
 
 #### Step 3: 配置防火墙
 
 ```bash
-# 允许端口 25808
-sudo /usr/libexec/ApplicationFirewall/socketfilterfw --add /Applications/AionUi.app/Contents/MacOS/AionUi
-sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp /Applications/AionUi.app/Contents/MacOS/AionUi
+# 允许应用接受连接（端口 25982）
+sudo /usr/libexec/ApplicationFirewall/socketfilterfw --add "/Applications/Aelix Studio.app/Contents/MacOS/Aelix Studio"
+sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp "/Applications/Aelix Studio.app/Contents/MacOS/Aelix Studio"
 ```
 
 ---
@@ -266,20 +273,19 @@ sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp /Applications/
 ### WebUI 服务配置
 
 - **启用 WebUI**：启动/停止 WebUI 服务
-- **允许远程访问**：启用后，允许局域网内的其他设备访问
+- **允许局域网/VPN 访问**：启用后，允许局域网和 VPN 内的其他设备登录后访问
 - **访问地址**：显示本地和网络访问地址（可点击复制）
 
 ### 登录信息
 
 - **用户名**：默认 `admin`（可点击复制）
 - **密码**：
-  - 首次启动时显示初始密码（可点击复制）
-  - 如果密码已隐藏，点击**重置图标**可以重置密码并显示新密码
-  - 点击**修改密码**可以设置自定义密码
+  - 首次启动时显示初始密码，请记录下来
+  - 如果密码已隐藏，点击密码旁边的**编辑图标**可以设置新密码（不需要当前密码）
 
 ### 二维码登录
 
-- 仅在启用远程访问时显示
+- 仅在启用局域网/VPN 访问时显示
 - 使用手机扫描二维码，即可在手机浏览器中自动登录
 - 二维码有效期 5 分钟，过期后点击"刷新二维码"
 
@@ -296,7 +302,7 @@ sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp /Applications/
 
 1. **检查端口是否被占用**：
    - 在设置界面中，如果启动失败，通常会显示错误信息
-   - 如果端口被占用，可以修改配置文件中的端口（见下方"自定义端口"）
+   - 如果端口 25982 被占用，请退出占用该端口的程序，然后重试
 
 2. **检查防火墙设置**：
    - Linux: `sudo ufw status` 或 `sudo firewall-cmd --list-all`
@@ -305,8 +311,8 @@ sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp /Applications/
 
 ### 无法远程访问
 
-1. **确认已启用"允许远程访问"**：
-   - 在 WebUI 设置界面中，检查"允许远程访问"开关是否已开启
+1. **确认已启用"允许局域网/VPN 访问"**（通过 VPN 访问时也需要）：
+   - 在 WebUI 设置界面中，检查"允许局域网/VPN 访问"开关是否已开启
 
 2. **检查防火墙设置**（见上方）
 
@@ -319,10 +325,10 @@ sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp /Applications/
 
 ### 忘记密码
 
-1. **在设置界面中重置**：
+1. **在设置界面中设置新密码**：
    - 在 WebUI 设置界面中，找到"登录信息"部分
-   - 点击密码旁边的**重置图标**
-   - 新密码会显示在界面上，可以点击复制
+   - 点击密码旁边的**编辑图标**
+   - 输入新密码（至少 8 位，不需要当前密码）
 
 ### Tailscale 相关问题
 
@@ -336,32 +342,13 @@ sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp /Applications/
 
 - 确认两端设备都已登录 Tailscale
 - 检查 Tailscale 状态：`tailscale status`
-- 确认 AionUi WebUI 已在设置界面中启用
+- 确认已在设置界面中启用 WebUI 和"允许局域网/VPN 访问"
 
 ---
 
-## 自定义端口
+## 端口
 
-如果需要使用非默认端口（25808），可以通过配置文件设置：
-
-### 配置文件位置
-
-| 平台    | 配置文件位置                                             |
-| ------- | -------------------------------------------------------- |
-| Windows | `%APPDATA%/AionUi/webui.config.json`                     |
-| macOS   | `~/Library/Application Support/AionUi/webui.config.json` |
-| Linux   | `~/.config/AionUi/webui.config.json`                     |
-
-### 配置示例
-
-```json
-{
-  "port": 8080,
-  "allowRemote": true
-}
-```
-
-**注意**：修改配置文件后，需要在设置界面中重启 WebUI 服务才能生效。
+从设置界面启动的 WebUI 固定使用端口 25982，设置界面中没有修改端口的选项。
 
 ---
 
@@ -390,7 +377,7 @@ sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp /Applications/
 
 - 🔒 **加密连接**：所有流量都经过加密
 - 🛡️ **零信任网络**：只有授权设备可以访问
-- 🚀 **无需配置**：无需配置防火墙或端口转发
+- 🚀 **配置简单**：无需公网 IP 或端口转发
 - 📱 **跨平台**：支持 Windows、macOS、Linux、iOS、Android
 
 ---
@@ -410,7 +397,7 @@ sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp /Applications/
 
 ## 相关资源
 
-- [AionUi Wiki - WebUI Configuration Guide](https://github.com/iOfficeAI/AionUi/wiki/WebUI-Configuration-Guide)
+- [Aelix Studio WebUI 说明](https://github.com/handochan/aelix-studio/blob/main/docs/studio-preview/identity.md#webui-defaults)
 - [Tailscale 官方文档](https://tailscale.com/kb/)
 
 ---
@@ -419,25 +406,25 @@ sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp /Applications/
 
 ### 设置界面操作
 
-1. **打开设置**：点击 AionUi 左下角的**设置图标** → 点击 **"WebUI"**
+1. **打开设置**：点击 AionUi 左下角的**设置图标** → **"远程连接"** → **"WebUI"** 标签页
 2. **启用 WebUI**：将"启用 WebUI"开关切换到**开启**状态
-3. **启用远程访问**：将"允许远程访问"开关切换到**开启**状态（如果需要）
+3. **启用局域网/VPN 访问**：将"允许局域网/VPN 访问"开关切换到**开启**状态（从其他设备访问时需要，包括通过 VPN）
 4. **复制访问地址**：点击访问地址旁边的**复制图标**
-5. **复制密码**：点击密码旁边的**复制图标**（如果可见）
-6. **重置密码**：点击密码旁边的**重置图标**
+5. **记录密码**：初始密码只在首次启动时显示
+6. **设置新密码**：点击密码旁边的**编辑图标**
 
 ### 常用检查命令（仅用于故障排查）
 
 ```bash
 # 检查端口
-lsof -i :25808
+lsof -i :25982
 
 # 检查进程
-ps aux | grep AionUi
+ps aux | grep "Aelix Studio"
 
 # 获取 IP 地址
 ifconfig | grep "inet " | grep -v 127.0.0.1
 
 # 测试连接
-curl http://localhost:25808
+curl http://localhost:25982
 ```

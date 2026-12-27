@@ -207,15 +207,15 @@ I've explained OpenClaw's capabilities and permission scope. OpenClaw is a power
      2. After user replies, **guide user to AionUi settings interface**:
         - **Open settings interface**: Clearly tell user how to open it
           - "Please click the **Settings icon** (gear icon) at the bottom left of AionUi"
-          - "In the settings menu, click the **'WebUI'** option"
+          - "In the settings menu, click **'Remote'**, then open the **'WebUI'** tab"
           - "Enter the WebUI configuration interface"
         - **Configuration steps**: Follow `aionui-webui-setup` skill's `references/aionui-webui.md` documentation to guide user:
           - Step 1: Enable WebUI (switch "Enable WebUI" toggle to ON)
-          - Step 2: Enable remote access (if needed, switch "Allow Remote Access" toggle to ON)
-          - Step 3: Get access information (tell user they can find access URL, username, and password in settings interface)
+          - Step 2: Allow other devices, over LAN or VPN (if needed, switch "Allow LAN/VPN Access" toggle to ON)
+          - Step 3: Get access information (tell user they can find access URL, username, and password in settings interface; other devices must sign in with this password)
         - **Provide specific guidance based on user needs**:
-          - **LAN connection**: Guide to enable WebUI and remote access, then tell user how to access from devices on same WiFi
-          - **Tailscale**: Guide to enable WebUI (no remote access needed), then guide to install Tailscale
+          - **LAN connection**: Guide to enable WebUI and LAN/VPN access, then tell user how to access from devices on same WiFi
+          - **Tailscale**: Guide to enable WebUI and LAN/VPN access (a VPN needs it too), then guide to install Tailscale
           - **Server deployment**: Guide to configure via settings interface on server, then configure firewall
    - **Key principles**:
      - **All configuration should be done through settings interface**, do not use command line methods
