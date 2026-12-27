@@ -117,6 +117,13 @@ pub(super) fn project(frames: Vec<ReplayFrame>, conversation_id: &str) -> Result
                         content: Content::Text(kind, text.to_owned()),
                     });
                 }
+            } else if let Some(question) = rows.last_mut()
+                && question.created_at == 0
+                && matches!(question.content, Content::Text(TextKind::User, _))
+            {
+                // An answer that failed before its first text has a time and
+                // nothing to display. Its question was asked right before.
+                question.created_at = created_at;
             }
             contiguous_text = !text.is_empty();
             continue;
@@ -255,5 +262,41 @@ mod tests {
         assert!(rows[3].native.is_none());
         let times: Vec<_> = rows.iter().map(|row| row.message.created_at).collect();
         assert_eq!(times, [1000, 1000, 1000, 0]);
+    }
+
+    /// Native stores no time for a question. One whose answer failed before any
+    /// text (aelix-ai@b7859fbc, loop.py) must not move to the next answer.
+    #[test]
+    fn a_question_takes_the_time_of_its_failed_answer() {
+        let entry = |id: &str, sequence: usize, role: &str, time: Option<i64>, text: &str| {
+            let kind = if role == "user" {
+                "user_message_chunk"
+            } else {
+                "agent_message_chunk"
+            };
+            let mut coordinate = json!({
+                "source": "replay", "nativeSessionId": "native", "entryId": id, "parentEntryId": null,
+                "sequence": sequence, "part": 0, "role": role,
+            });
+            if let Some(time) = time {
+                coordinate["timestamp"] = json!(time);
+            }
+            frame(
+                coordinate,
+                json!({"sessionUpdate": kind, "content": {"type": "text", "text": text}}),
+            )
+        };
+        let next_day = 86_400_000;
+        let frames = vec![
+            entry("q1", 1, "user", None, "failed"),
+            entry("a1", 2, "assistant", Some(1_000), ""),
+            entry("q2", 3, "user", None, "answered"),
+            entry("a2", 4, "assistant", Some(next_day), "answer"),
+            entry("r2", 5, "toolResult", Some(next_day + 1), ""),
+            entry("q3", 6, "user", None, "waits"),
+        ];
+        let rows = project(frames, "conversation").unwrap();
+        let times: Vec<_> = rows.iter().map(|row| row.message.created_at).collect();
+        assert_eq!(times, [1_000, 0, next_day, 0]);
     }
 }
