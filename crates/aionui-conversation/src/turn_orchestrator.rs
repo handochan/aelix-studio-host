@@ -873,9 +873,9 @@ fn turn_attempt_error_message(summary: &TurnAttemptSummary) -> Option<String> {
 }
 
 /// An agent that refuses one session or prompt still works: the session's Aelix
-/// profile changed, a terminal has the session open, or it has no model yet.
-/// Marking the agent offline would make every other assistant that runs it
-/// unavailable.
+/// profile changed, a terminal has the session open, another turn holds it, or it
+/// has no model yet. Marking the agent offline would make every other assistant
+/// that runs it unavailable.
 async fn record_agent_failure_unless_refused(
     service: &ConversationService,
     user_id: &str,
@@ -884,6 +884,7 @@ async fn record_agent_failure_unless_refused(
     error: &AgentSendError,
 ) {
     let refused = error.code() == Some(AgentErrorCode::UserAgentSessionLocked)
+        || error.code() == Some(AgentErrorCode::UserAgentBusy)
         || error.is_acp_session_open_refusal()
         || error.is_model_selection_required();
     if !refused {
