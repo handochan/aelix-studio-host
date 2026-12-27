@@ -240,7 +240,7 @@ pub(super) fn public_error(
         -32004 if data.is_some_and(|d| d["kind"].as_str().is_some_and(super::acp_session_refusal::is_kind)) => {
             data.and_then(|v| super::acp_session_refusal::from_wire(&v.to_string()))
         }
-        -32000 | -32004 | -33001 => safe_application_data(code, data),
+        -32000 | -32004 | -33001 | -33003 => safe_application_data(code, data),
         _ => super::error::public_resource_diagnostic(code, data),
     };
     let mut error = json!({"code":code,"message":message});

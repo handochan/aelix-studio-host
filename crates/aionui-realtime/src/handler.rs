@@ -156,6 +156,7 @@ async fn send_loop(
     let mut unchecked = false;
     loop {
         let outgoing = tokio::select! {
+            // A due session check comes before the next queued frame.
             biased;
             () = &mut aborted => {
                 warn!(%conn_id, "closing a socket that cannot take a resync notice");
@@ -311,7 +312,9 @@ async fn recv_loop(
     session: Option<&WsSessionGuard>,
 ) {
     while let Some(result) = receiver.next().await {
-        if session.is_some_and(|guard| !guard.valid()) {
+        if let Some(guard) = session
+            && !guard.recheck().await
+        {
             // Let the send loop deliver the session error and close frame.
             std::future::pending::<()>().await;
         }

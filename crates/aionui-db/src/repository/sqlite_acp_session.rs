@@ -322,6 +322,23 @@ impl IAcpSessionRepository for SqliteAcpSessionRepository {
         Ok(bound)
     }
 
+    async fn conversations_for_sessions(
+        &self,
+        user_id: &str,
+        session_ids: &[&str],
+    ) -> Result<Vec<(String, String)>, DbError> {
+        let ids = serde_json::to_string(session_ids).expect("string IDs serialize");
+        Ok(sqlx::query_as(
+            "SELECT a.session_id, a.conversation_id FROM acp_session a \
+             JOIN conversations c ON c.id = a.conversation_id \
+             WHERE c.user_id = ? AND a.session_id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(user_id)
+        .bind(&ids)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     async fn clear_session_id_for_user(&self, user_id: &str, conversation_id: &str) -> Result<bool, DbError> {
         let now = now_ms();
         let result = sqlx::query(
@@ -531,6 +548,32 @@ mod tests {
         .execute(&repo.pool)
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sessions_resolve_only_to_their_owners_conversations() {
+        let (repo, _db) = setup().await;
+        insert_conversation(&repo, "user-1", "unbound").await;
+        insert_conversation(&repo, "user-2", "foreign").await;
+        for (user_id, conversation_id) in [("user-1", "conv-1"), ("user-1", "unbound"), ("user-2", "foreign")] {
+            let params = CreateAcpSessionParams {
+                user_id,
+                ..create_params(conversation_id)
+            };
+            repo.create(&params).await.unwrap();
+        }
+        repo.update_session_id_unscoped("conv-1", "native-1").await.unwrap();
+        repo.update_session_id_unscoped("foreign", "native-2").await.unwrap();
+        // An archived conversation still shows its session.
+        sqlx::query("UPDATE conversations SET archived_at = 1 WHERE id = 'conv-1'")
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+
+        let ids = ["native-1", "native-2", "native-3"];
+        let bound = repo.conversations_for_sessions("user-1", &ids).await.unwrap();
+        assert_eq!(bound, [("native-1".to_owned(), "conv-1".to_owned())]);
+        assert!(repo.conversations_for_sessions("user-1", &[]).await.unwrap().is_empty());
     }
 
     #[tokio::test]

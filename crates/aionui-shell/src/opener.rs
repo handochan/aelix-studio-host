@@ -40,8 +40,13 @@ impl ISystemOpener for DefaultSystemOpener {
             .map_err(|e| ShellError::CommandFailed(format!("{program}: {e}")))?;
 
         if !result.status.success() {
-            let stderr = String::from_utf8_lossy(&result.stderr);
-            tracing::warn!(program, ?args, %stderr, "command exited with non-zero status");
+            // The arguments and the output name the user's files.
+            tracing::warn!(
+                program,
+                exit_code = result.status.code(),
+                stderr_bytes = result.stderr.len(),
+                "command exited with non-zero status"
+            );
         }
         Ok(())
     }
@@ -92,6 +97,44 @@ mod tests {
     fn default_opener_detects_nonexistent_tool() {
         let opener = DefaultSystemOpener;
         assert!(!opener.is_tool_available("__nonexistent_tool_xyz__"));
+    }
+
+    /// Host #90: the arguments and the output of an opener name the user's files.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_command_logs_neither_its_arguments_nor_its_output() {
+        use std::sync::{Arc, Mutex};
+
+        const CANARY: &str = "HOST90_OPENER_CANARY";
+
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let writer = log.clone();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        DefaultSystemOpener
+            .run_command("/bin/sh", &["-c", r#"echo "$0" >&2; exit 3"#, CANARY])
+            .await
+            .unwrap();
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(!log.contains(CANARY), "{log}");
+        let expected = format!("program=\"/bin/sh\" exit_code=3 stderr_bytes={}", CANARY.len() + 1);
+        assert!(log.contains(&expected), "{log}");
     }
 
     #[test]

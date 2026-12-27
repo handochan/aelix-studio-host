@@ -22,6 +22,7 @@ mod extension;
 mod file;
 mod lifecycle;
 mod mcp;
+mod native_session;
 mod office;
 mod project;
 mod provider;
@@ -50,7 +51,7 @@ pub use acp::{
 };
 pub use acp_prompt_hook::AcpPromptHookWarningPayload;
 pub use agent_build_extra::{
-    AcpBuildExtra, AcpModelInfo, AionrsBuildExtra, ForkSpec, SessionMcpServer, SessionMcpTransport,
+    AcpBuildExtra, AcpModelInfo, AionrsBuildExtra, ForkSpec, NativeForkPoint, SessionMcpServer, SessionMcpTransport,
     SlashCommandCompletionBehavior, SlashCommandItem,
 };
 pub use agent_discovery::{
@@ -94,17 +95,17 @@ pub use chat_file::ChatFileRef;
 pub use confirmation::{ApprovalCheckQuery, ApprovalCheckResponse, ConfirmRequest, ConfirmationListResponse};
 pub use connection_test::TestBedrockConnectionRequest;
 pub use conversation::{
-    AELIX_EXPECTED_FORK_HEAD, ActiveCountResponse, AssistantConversationOverridesRequest, AssistantConversationRequest,
-    CancelConversationRequest, CancelConversationResponse, CloneConversationRequest, ConversationArtifactKind,
-    ConversationArtifactListResponse, ConversationArtifactResponse, ConversationArtifactStatus,
-    ConversationAssistantIdentityResponse, ConversationListResponse, ConversationMcpStatus, ConversationMcpStatusKind,
-    ConversationNameUpdatedPayload, ConversationResponse, ConversationRuntimeStateKind, ConversationRuntimeSummary,
-    ConversationViewRequest, CreateConversationRequest, EnsureConversationRuntimeResponse, EnsureConversationViewQuery,
-    FORK_HEAD_CHANGED, ForkCapabilityView, ForkConversationRequest, ListConversationsQuery, ListMessagesQuery,
-    McpRuntimeSnapshot, MessageListResponse, MessageResponse, MessageSearchItem, MessageSearchResponse,
-    MessageStatusChangedPayload, PromptCapabilityView, ReleaseConversationRuntimeResponse, RuntimeReleaseOutcome,
-    SearchMessagesQuery, SendMessageRequest, SendMessageResponse, SessionRef, UpdateConversationArtifactRequest,
-    UpdateConversationRequest,
+    AELIX_EXPECTED_FORK_HEAD, AELIX_FORK_POINT, ActiveCountResponse, AssistantConversationOverridesRequest,
+    AssistantConversationRequest, CancelConversationRequest, CancelConversationResponse, CloneConversationRequest,
+    ConversationArtifactKind, ConversationArtifactListResponse, ConversationArtifactResponse,
+    ConversationArtifactStatus, ConversationAssistantIdentityResponse, ConversationListResponse, ConversationMcpStatus,
+    ConversationMcpStatusKind, ConversationNameUpdatedPayload, ConversationResponse, ConversationRuntimeStateKind,
+    ConversationRuntimeSummary, ConversationViewRequest, CreateConversationRequest, EnsureConversationRuntimeResponse,
+    EnsureConversationViewQuery, FORK_HEAD_CHANGED, FORK_POINT_UNAVAILABLE, ForkCapabilityView,
+    ForkConversationRequest, ListConversationsQuery, ListMessagesQuery, McpRuntimeSnapshot, MessageListResponse,
+    MessageResponse, MessageSearchItem, MessageSearchResponse, MessageStatusChangedPayload, PromptCapabilityView,
+    ReleaseConversationRuntimeResponse, RuntimeReleaseOutcome, SearchMessagesQuery, SendMessageRequest,
+    SendMessageResponse, SessionRef, UpdateConversationArtifactRequest, UpdateConversationRequest,
 };
 pub use conversation_tools::{
     CONVERSATION_TOOLS_SCHEMA_VERSION, ConversationCliEnvelope, ConversationCliMeta, ConversationCreateAssistant,
@@ -142,6 +143,7 @@ pub use mcp::{
     McpToolResponse, McpTransport, OAuthCheckStatusRequest, OAuthLoginRequest, OAuthLoginResponse, OAuthLogoutRequest,
     OAuthStatusResponse, TestMcpConnectionRequest, UpdateMcpServerRequest,
 };
+pub use native_session::{NativeSessionListResponse, NativeSessionResponse, OpenNativeSessionRequest};
 pub use office::{
     CellCoord, CellRange, ConversionResultDto, ConversionTarget, DocumentConversionRequest, DocumentConversionResponse,
     ExcelSheetData, ExcelSheetImage, ExcelWorkbookData, PptJsonData, PptSlideData, PreviewState, PreviewStatusEvent,

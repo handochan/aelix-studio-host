@@ -7,8 +7,8 @@ use aionui_common::AgentKillReason;
 /// next user-facing toast can render something better than "session closed"
 /// or "Bad gateway". `summary` is the redacted, user-safe message — stderr
 /// MUST be filtered through `stderr_error_extractor::extract_error_message`
-/// before reaching this type. Raw stderr is logged via `tracing` only and
-/// must never land here.
+/// before reaching this type. Raw stderr stays in the process's ring buffer
+/// and must never land here or in a log.
 ///
 /// Lifecycle:
 /// - writer: `AcpSession::record_close_reason`, called by the manager when
@@ -30,7 +30,7 @@ pub enum CloseReason {
     Killed { reason: Option<AgentKillReason> },
 
     /// CLI process exited unexpectedly. Mirrors `AcpError::Disconnected`
-    /// but with a redacted summary; stderr stays in tracing logs only.
+    /// but with a redacted summary; raw stderr stays in the ring buffer.
     ProcessExited {
         exit_code: Option<i32>,
         signal: Option<String>,
@@ -507,6 +507,9 @@ impl AcpError {
 pub(super) const ACP_REQUEST_FAILED: &str = "ACP request failed";
 pub(super) const MODEL_SELECTION_REQUIRED: &str = "model_selection_required";
 pub(super) const TURN_FAILED_AFTER_DISPATCH: &str = "turn_failed_after_dispatch";
+/// The fork's native message left the session's current branch. The other
+/// `-33003` refusal, a changed HEAD, needs no detail of its own.
+pub(crate) const FORK_POINT_UNAVAILABLE_KIND: &str = "fork_point_unavailable";
 
 /// aelix-acp@e87954b8/docs/studio-integration.md defines the provider causes.
 pub(super) fn safe_provider_cause(kind: &str, retryable: bool) -> Option<serde_json::Value> {
@@ -594,7 +597,7 @@ pub(super) fn safe_application_data(code: i32, data: Option<&serde_json::Value>)
             });
             Some(turn_failure_data(cause))
         }
-        (-32000, "session_changing") => Some(json!({"kind":kind})),
+        (-32000, "session_changing") | (-33003, FORK_POINT_UNAVAILABLE_KIND) => Some(json!({"kind":kind})),
         (-32004, MODEL_SELECTION_REQUIRED) => {
             // aelix-acp@a6545f0b/src/aelix_acp/wire/errors.py defines this refusal.
             let available_models = model_selection_count(data)?;

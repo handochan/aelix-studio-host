@@ -68,6 +68,15 @@ for line in sys.stdin:
             response['result']['agentCapabilities']['promptCapabilities'] = {'image': True}
         if load_surface == 'fork-recovery':
             response['result']['agentCapabilities']['sessionCapabilities'] = {'fork': {}}
+        if load_surface.startswith('fork-point'):
+            offered = {'aelix/expectedHead': 1, 'aelix/forkPoint': int(load_surface != 'fork-point-unsupported')}
+            response['result']['agentCapabilities']['sessionCapabilities'] = {'fork': {'_meta': offered}}
+    elif method == 'session/fork' and load_surface.startswith('fork-point'):
+        entry += ' ' + json.dumps(params['_meta'], sort_keys=True)
+        response['result'] = {'sessionId': 'forked-session', 'configOptions': options()}
+        if load_surface == 'fork-point-refused':
+            del response['result']
+            response['error'] = {'code': -33003, 'message': 'fixture', 'data': {'kind': 'fork_point_unavailable'}}
     elif method == 'session/fork':
         response['result'] = {'sessionId': 'forked-session', 'configOptions': options()}
     elif method == 'session/new':
@@ -89,7 +98,8 @@ for line in sys.stdin:
             else:
                 notification(sid, replay('one', 1, 'From CLI'))
                 marker = {'version': 1, 'nativeSessionId': 'native', 'leafId': 'one',
-                          'totalMessages': 2 if load_surface == 'transcript-partial' else 1, 'recovered': False}
+                          'totalMessages': 2 if load_surface == 'transcript-partial' else 1,
+                          'recovered': load_surface == 'transcript-recovered'}
                 if load_surface == 'transcript-untagged-display':
                     notification(sid, {'sessionUpdate': 'user_message_chunk', 'content': {'type': 'text', 'text': 'tail'}})
                 if load_surface in ('transcript-count-ok', 'transcript-count-extra'):
@@ -117,7 +127,7 @@ for line in sys.stdin:
             }
     elif method == 'session/load':
         response['error'] = {'code': -32002, 'message': 'Session not found'}
-    elif method == 'session/set_config_option' and params['sessionId'] == 'forked-session':
+    elif method == 'session/set_config_option' and load_surface == 'fork-recovery' and params['sessionId'] == 'forked-session':
         entry += ' forked-session'
         response['error'] = {'code': -32001, 'message': 'Session not found'}
     elif method == 'session/set_config_option':
@@ -256,12 +266,18 @@ async fn build_session(
             current_model_id: Some("fixture/one".into()),
             thought_level: Some("low".into()),
             preset_context: (load_surface != "no-rules").then(|| "Fixture conversation rules".into()),
-            fork: (load_surface == "fork-recovery").then(|| aionui_api_types::ForkSpec {
+            fork: load_surface.starts_with("fork-").then(|| aionui_api_types::ForkSpec {
                 parent_conversation_id: "parent".into(),
                 parent_message_id: "message".into(),
                 parent_session_id: "parent-session".into(),
                 last_turn_id: None,
-                expected_native_head: None,
+                expected_native_head: load_surface.starts_with("fork-point").then(|| "entry".into()),
+                native_point: load_surface.starts_with("fork-point").then(|| {
+                    aionui_api_types::NativeForkPoint::Entry {
+                        native_session_id: "native".into(),
+                        entry_id: "entry".into(),
+                    }
+                }),
             }),
             ..Default::default()
         },
@@ -988,6 +1004,42 @@ async fn reused_id_after_clear_does_not_restore_old_rules_after_first_plain_prom
 }
 
 #[tokio::test]
+async fn fork_point_reaches_the_agent_and_a_refusal_keeps_its_reason() {
+    for (surface, refusal) in [
+        ("fork-point", None),
+        ("fork-point-refused", Some("FORK_POINT_UNAVAILABLE")),
+        ("fork-point-unsupported", Some("FORK_POINT_UNSUPPORTED")),
+    ] {
+        let (temp, registry, sync) = setup().await;
+        let (manager, _domain_rx) =
+            build_session(temp.path(), &registry, &sync, "aelix-acp", "fork.txt", surface).await;
+        let result = manager.warmup_session().await;
+        let trace = std::fs::read_to_string(temp.path().join("fork.txt")).unwrap();
+        let sent = trace.lines().find(|line| line.starts_with("session/fork"));
+        assert!(!trace.contains("session/new"), "{surface}: {trace}");
+        match refusal {
+            None => {
+                result.unwrap();
+                assert_eq!(manager.session_id().await.as_deref(), Some("forked-session"));
+            }
+            Some(reason) => {
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(&error, aionui_ai_agent::AgentError::Conflict(message) if message.starts_with(reason)),
+                    "{surface}: {error:?}"
+                );
+            }
+        }
+        // Nothing is sent to an agent that cannot cut there. The child is
+        // published by the caller, so no path binds it here.
+        let expected = r#"session/fork {"aelix/forkPoint": {"entryId": "entry", "nativeSessionId": "native"}}"#;
+        assert_eq!(sent, (surface != "fork-point-unsupported").then_some(expected));
+        assert_eq!(sync.load_session_id(USER, CONVERSATION).await, None);
+        AgentInstance::Acp(Arc::new(manager)).kill_and_wait(None).await;
+    }
+}
+
+#[tokio::test]
 async fn unbound_generic_fork_recovers_before_event_consumer_attaches() {
     let (temp, registry, sync) = setup().await;
     let (manager, _domain_rx) =
@@ -1255,6 +1307,47 @@ async fn transcript_load_applies_only_complete_success_for_a_capable_session() {
             .await
             .unwrap();
         assert_eq!(count, i64::from(applied), "{surface}");
+        AgentInstance::Acp(Arc::new(manager)).kill_and_wait(None).await;
+    }
+}
+
+/// A terminal session with a damaged line has no earlier view to protect.
+#[tokio::test]
+async fn a_replay_of_a_damaged_session_fills_only_an_empty_conversation() {
+    use aionui_db::{IConversationRepository, SqliteConversationRepository, models::MessageRow};
+
+    for has_history in [false, true] {
+        let (temp, registry, sync, db) = setup_with_db().await;
+        sync.repo()
+            .update_session_id_for_user(USER, CONVERSATION, SESSION)
+            .await
+            .unwrap();
+        let repo = Arc::new(SqliteConversationRepository::new(db.pool().clone()));
+        if has_history {
+            let earlier = MessageRow {
+                id: "earlier".into(),
+                conversation_id: CONVERSATION.into(),
+                msg_id: None,
+                r#type: "text".into(),
+                content: r#"{"content":"Earlier view"}"#.into(),
+                position: Some("left".into()),
+                status: Some("finish".into()),
+                hidden: false,
+                created_at: 20,
+                backend_turn_id: None,
+            };
+            repo.insert_message(USER, &earlier).await.unwrap();
+        }
+        let surface = "transcript-recovered";
+        let (manager, domain_rx) = build_session(temp.path(), &registry, &sync, "aelix-acp", "load.txt", surface).await;
+        let manager = manager.with_conversation_repository(Some(repo.clone()));
+        sync.attach(USER.into(), CONVERSATION.into(), domain_rx).await;
+        manager.warmup_session().await.unwrap();
+        let shown: Vec<String> = sqlx::query_scalar("SELECT json_extract(content, '$.content') FROM messages")
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(shown, [if has_history { "Earlier view" } else { "From CLI" }]);
         AgentInstance::Acp(Arc::new(manager)).kill_and_wait(None).await;
     }
 }

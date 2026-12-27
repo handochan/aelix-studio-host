@@ -7,6 +7,10 @@
 //! error of a skipped list entry
 //! (agent-client-protocol-schema-1.5.0/src/serde_util.rs:45-51). The Host's
 //! own events keep their usual routing and filters.
+//!
+//! This module covers the SDK connection and calls into it. The Host also
+//! decodes replies outside both; the binary's log subscriber drops the SDK's
+//! targets everywhere (`aionui-app`, `bootstrap/tracing_init.rs`).
 use tracing::level_filters::LevelFilter;
 use tracing::span::{Attributes, Id, Record};
 use tracing::subscriber::Interest;

@@ -22,10 +22,10 @@ use aionui_api_types::{
     ConversationNameUpdatedPayload, ConversationResponse, ConversationRuntimeSummary, CreateConversationRequest,
     EnsureConversationRuntimeResponse, ForkCapabilityView, ForkConversationRequest, ListConversationsQuery,
     ListMessagesQuery, McpRuntimeSnapshot, MessageListResponse, MessageResponse, MessageSearchResponse,
-    PromptCapabilityView, RuntimeReleaseOutcome, SearchMessagesQuery, SendMessageRequest, SendMessageResponse,
-    SessionMcpServer, SessionMcpTransport, TEAM_MCP_SERVER_NAME, TeamMcpSelection, TeamSessionBinding,
-    UpdateConversationArtifactRequest, UpdateConversationRequest, WebSocketMessage, assistant_avatar_response_value,
-    assistant_avatar_response_value_with_version, assistant_mcp_binding_fingerprint,
+    NativeForkPoint, PromptCapabilityView, RuntimeReleaseOutcome, SearchMessagesQuery, SendMessageRequest,
+    SendMessageResponse, SessionMcpServer, SessionMcpTransport, TEAM_MCP_SERVER_NAME, TeamMcpSelection,
+    TeamSessionBinding, UpdateConversationArtifactRequest, UpdateConversationRequest, WebSocketMessage,
+    assistant_avatar_response_value, assistant_avatar_response_value_with_version, assistant_mcp_binding_fingerprint,
 };
 use aionui_api_types::{ChatFileRef, SessionRef};
 use aionui_common::{
@@ -40,7 +40,7 @@ use aionui_db::{
     AgentBindingResolution, ConversationFilters, ConversationRowUpdate, CreateAcpSessionParams, IAcpSessionRepository,
     IAgentMetadataRepository, IAssistantDefinitionRepository, IAssistantOverlayRepository,
     IAssistantPreferenceRepository, IConversationRepository, IMcpServerRepository, IProviderRepository,
-    MessagePageCursor, MessagePageDirection, MessagePageParams, SaveRuntimeStateParams,
+    MessagePageCursor, MessagePageDirection, MessagePageParams, NativeForkReference, SaveRuntimeStateParams,
     UpsertConversationAssistantSnapshotParams, resolve_agent_binding_from_rows,
 };
 use aionui_extension::AssistantRuleDispatcher;
@@ -338,6 +338,7 @@ pub struct ConversationService {
     /// conversation create/read behaves exactly as before.
     pub(crate) project_service: Arc<RwLock<Option<Arc<ProjectService>>>>,
     pub(crate) byte_grants: Arc<aionui_ai_agent::protocol::byte_grants::ByteGrantPool>,
+    pub(crate) native_sessions: Arc<crate::native_sessions::NativeSessions>,
     runtime_state: Arc<ConversationRuntimeStateService>,
     pub(crate) acp_extension_limits: Arc<crate::acp_extension::ExtensionLimits>,
     runtime_helper_bin: Option<String>,
@@ -353,9 +354,9 @@ pub struct ConversationService {
         Arc<std::sync::Mutex<std::collections::HashMap<String, crate::background_stream::BackgroundWatcherHandle>>>,
 
     // Repos for conversation, acp_session and agent_metadata access.
-    conversation_repo: Arc<dyn IConversationRepository>,
+    pub(crate) conversation_repo: Arc<dyn IConversationRepository>,
     agent_metadata_repo: Arc<dyn IAgentMetadataRepository>,
-    acp_session_repo: Arc<dyn IAcpSessionRepository>,
+    pub(crate) acp_session_repo: Arc<dyn IAcpSessionRepository>,
 }
 
 #[derive(Clone)]
@@ -424,6 +425,7 @@ impl ConversationService {
             agent_availability_feedback: Arc::new(RwLock::new(None)),
             project_service: Arc::new(RwLock::new(None)),
             byte_grants: Arc::default(),
+            native_sessions: Arc::default(),
             runtime_state: Arc::new(ConversationRuntimeStateService::default()),
             acp_extension_limits: Arc::default(),
             runtime_helper_bin: None,
@@ -2739,9 +2741,14 @@ impl ConversationService {
     /// the frontend calls `POST {new_id}/runtime/ensure` right after to
     /// surface fork failures eagerly.
     ///
+    /// An Aelix session is cut at the selected message's native entry, which
+    /// stays exact after the parent advances. The live head has no entry yet:
+    /// the agent compares a digest of the whole session for it.
+    ///
     /// Error contract (stable `reason` prefixes the frontend maps to i18n):
     /// 403 team / 404 conversation or message / 409 `FORK_TURN_IN_FLIGHT`,
-    /// `FORK_PARENT_UNBOUND` / 422 `FORK_UNSUPPORTED`, `FORK_POINT_UNSUPPORTED`.
+    /// `FORK_PARENT_UNBOUND`, `FORK_HEAD_CHANGED` / 422 `FORK_UNSUPPORTED`,
+    /// `FORK_POINT_UNSUPPORTED`, `FORK_HEAD_UNAVAILABLE`.
     #[tracing::instrument(skip_all, fields(user_id = %user_id, conversation_id = %id))]
     pub async fn fork(
         &self,
@@ -2819,7 +2826,7 @@ impl ConversationService {
                     id: req.message_id.clone(),
                 })?,
         };
-        let cursor = (fork_point.created_at, fork_point.id.as_str());
+        let mut cursor = MessagePageCursor::from(&fork_point);
 
         // HEAD detection against the visible timeline (the same filtered view
         // the UI renders and the copy uses).
@@ -2836,12 +2843,35 @@ impl ConversationService {
             .await?;
         let is_head = latest.items.last().is_none_or(|m| m.id == fork_point.id);
 
+        let mut native_point = None;
         let expected_native_head = if fork_capability.requires_native_head {
             let anchor = fork_point
                 .backend_turn_id
                 .as_ref()
                 .filter(|v| !v.is_empty() && v.len() <= 128);
-            if !is_head
+            let native = if fork_capability.at_turn {
+                self.conversation_repo.native_fork_point(user_id, &fork_point).await?
+            } else {
+                None
+            };
+            let native = native.filter(|native| {
+                !is_head || anchor.is_none() || matches!(native.reference, NativeForkReference::Entry(_))
+            });
+            if let Some(native) = native {
+                cursor = native.through;
+                let (reference, point) = match native.reference {
+                    NativeForkReference::Entry(key) => (
+                        key.entry_id.clone(),
+                        NativeForkPoint::Entry {
+                            native_session_id: key.session_id,
+                            entry_id: key.entry_id,
+                        },
+                    ),
+                    NativeForkReference::Turn(turn) => (turn.clone(), NativeForkPoint::Turn { turn }),
+                };
+                native_point = Some(point);
+                Some(reference)
+            } else if !is_head
                 || req
                     .expected_native_head
                     .as_ref()
@@ -2853,10 +2883,11 @@ impl ConversationService {
                         aionui_api_types::FORK_HEAD_CHANGED
                     ),
                 });
+            } else {
+                Some(anchor.cloned().ok_or_else(|| ConversationError::Unprocessable {
+                    reason: "FORK_HEAD_UNAVAILABLE: the selected message has no native HEAD reference".into(),
+                })?)
             }
-            Some(anchor.cloned().ok_or_else(|| ConversationError::Unprocessable {
-                reason: "FORK_HEAD_UNAVAILABLE: the selected message has no native HEAD reference".into(),
-            })?)
         } else if req.expected_native_head.is_some() {
             return Err(ConversationError::Unprocessable {
                 reason: "FORK_HEAD_UNAVAILABLE: the agent no longer supports native HEAD verification".into(),
@@ -2865,9 +2896,10 @@ impl ConversationService {
             None
         };
 
-        let last_turn_id = if is_head {
+        let last_turn_id = if is_head || native_point.is_some() {
             // HEAD fork: every backend supports it and no anchor is needed
-            // (codex `lastTurnId` omitted = fork at HEAD).
+            // (codex `lastTurnId` omitted = fork at HEAD). A native point
+            // names its own cut.
             None
         } else if fork_capability.at_turn {
             // Mid-history fork (codex): resolve the backend turn anchor from
@@ -2875,7 +2907,7 @@ impl ConversationService {
             // predating the anchor column) — never silently fork at HEAD.
             match self
                 .conversation_repo
-                .resolve_backend_turn_anchor(user_id, id, cursor)
+                .resolve_backend_turn_anchor(user_id, id, (cursor.created_at, &cursor.id))
                 .await?
             {
                 Some(anchor) => Some(anchor),
@@ -2907,6 +2939,7 @@ impl ConversationService {
                     parent_session_id,
                     last_turn_id,
                     expected_native_head,
+                    native_point,
                 })
                 .map_err(|e| ConversationError::internal(format!("Failed to serialize fork spec: {e}")))?,
             );
@@ -3010,7 +3043,13 @@ impl ConversationService {
         // Copy the visible history up to (and including) the fork point.
         let copied = self
             .conversation_repo
-            .copy_messages_up_to(user_id, id, &new_id, cursor, fork_capability.requires_native_head)
+            .copy_messages_up_to(
+                user_id,
+                id,
+                &new_id,
+                (cursor.created_at, &cursor.id),
+                fork_capability.requires_native_head,
+            )
             .await?;
         info!(
             parent_conversation_id = %id,
@@ -3214,7 +3253,8 @@ impl ConversationService {
         query: ListMessagesQuery,
     ) -> Result<MessageListResponse, ConversationError> {
         // Verify conversation exists and belongs to user
-        self.conversation_repo
+        let conversation = self
+            .conversation_repo
             .get(user_id, conversation_id)
             .await?
             .ok_or_else(|| ConversationError::NotFound {
@@ -3261,15 +3301,26 @@ impl ConversationService {
             .last()
             .map(|row| encode_message_cursor(&MessagePageCursor::from(row)))
             .transpose()?;
+        let native: HashSet<String> = if conversation.r#type == AgentType::Acp.serde_name() {
+            let ids: Vec<&str> = page.items.iter().map(|row| row.id.as_str()).collect();
+            self.conversation_repo
+                .native_message_ids(user_id, conversation_id, &ids)
+                .await?
+                .into_iter()
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let mut items = Vec::with_capacity(page.items.len());
         for row in page.items {
             let original_content_bytes = row.content.len();
             total_original_content_bytes += original_content_bytes;
-            let response = if compact_content {
+            let mut response = if compact_content {
                 row_to_message_response_compact(row)?
             } else {
                 row_to_message_response(row)?
             };
+            response.native_message = native.contains(&response.id);
 
             if compact_content {
                 if response
@@ -6196,13 +6247,17 @@ fn fork_capability_view(capabilities: &serde_json::Value) -> Option<ForkCapabili
     if fork.is_null() {
         return None;
     }
-    Some(ForkCapabilityView {
-        at_turn: fork.get("at_turn").and_then(|v| v.as_bool()).unwrap_or(false),
-        requires_native_head: fork
-            .get("_meta")
-            .and_then(|meta| meta.get(aionui_api_types::AELIX_EXPECTED_FORK_HEAD))
+    let native = |key| {
+        fork.get("_meta")
+            .and_then(|meta| meta.get(key))
             .and_then(serde_json::Value::as_u64)
-            == Some(1),
+            == Some(1)
+    };
+    let requires_native_head = native(aionui_api_types::AELIX_EXPECTED_FORK_HEAD);
+    Some(ForkCapabilityView {
+        at_turn: fork.get("at_turn").and_then(|v| v.as_bool()).unwrap_or(false)
+            || (requires_native_head && native(aionui_api_types::AELIX_FORK_POINT)),
+        requires_native_head,
     })
 }
 
