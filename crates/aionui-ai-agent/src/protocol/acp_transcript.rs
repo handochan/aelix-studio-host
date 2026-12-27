@@ -2,14 +2,18 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
-use agent_client_protocol::schema::v1::{ContentBlock, Meta, RequestId, SessionId, SessionNotification};
+use agent_client_protocol::schema::v1::{ContentBlock, Meta, RequestId, SessionId, SessionNotification, SessionUpdate};
 use aionui_db::NativeMessageKey;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub(crate) const META: &str = "aelix/transcript";
 pub(crate) const CAPABILITY: &str = "aelix/transcriptCapability";
 const SETTLED: &str = "_aelix/transcript/settled";
+/// Returns the messages in front of one that the Host already has. The agent
+/// replays only the newest part of a long session to a client that offers
+/// `pages`: aelix-acp@58361953/docs/studio-integration.md, "Long sessions".
+pub(crate) const PAGE: &str = "_aelix/transcript/page";
 // ACP bounds native and adapter updates separately. Also bound the staging
 // overhead from wire envelopes and tool metadata on the Host side.
 const MAX_FRAMES: usize = 262_144;
@@ -30,6 +34,8 @@ pub(crate) struct NativeEntry {
     parent_entry_id: Option<String>,
     sequence: usize,
     pub role: Role,
+    /// The time of the native message in milliseconds.
+    pub timestamp: Option<i64>,
 }
 
 impl NativeEntry {
@@ -71,6 +77,8 @@ pub(crate) struct ReplayFrame {
 
 pub(crate) struct Snapshot {
     pub frames: Vec<ReplayFrame>,
+    /// The first entry, when the agent has messages in front of it.
+    pub first_entry: Option<String>,
     /// Native skipped damaged parts of the session file, so messages can be missing.
     pub recovered: bool,
 }
@@ -81,6 +89,8 @@ struct Marker {
     version: u64,
     native_session_id: String,
     leaf_id: Option<String>,
+    #[serde(default = "first_message")]
+    first_sequence: usize,
     total_messages: usize,
     #[serde(default, deserialize_with = "present_frame_count")]
     total_frames: Option<usize>,
@@ -90,6 +100,42 @@ struct Marker {
 // Omission is backward compatible; a present count must be an integer.
 fn present_frame_count<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<usize>, D::Error> {
     usize::deserialize(value).map(Some)
+}
+
+fn first_message() -> usize {
+    1
+}
+
+/// The result of [`PAGE`]. Its updates have the form of a replay.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Page {
+    version: u64,
+    native_session_id: String,
+    first_sequence: usize,
+    updates: Vec<SessionUpdate>,
+}
+
+impl Page {
+    /// The replayed messages, and the first entry if the agent has more in
+    /// front of it.
+    pub(crate) fn into_frames(self, session: &SessionId) -> Result<(Vec<ReplayFrame>, Option<String>), &'static str> {
+        let mut frames = Vec::with_capacity(self.updates.len());
+        for update in self.updates {
+            let notification = SessionNotification::new(session.clone(), update);
+            let coord = serde_json::to_value(&notification.update)
+                .ok()
+                .and_then(|mut update| serde_json::from_value(update["_meta"][META].take()).ok())
+                .ok_or("invalid_page")?;
+            frames.push(ReplayFrame { coord, notification });
+        }
+        let entries = count_entries(&frames, &self.native_session_id, self.first_sequence);
+        if self.version != 1 || entries.is_none() || (entries == Some(0) && self.first_sequence != 1) {
+            return Err("invalid_page");
+        }
+        let first_entry = first_entry_after_others(&frames, self.first_sequence);
+        Ok((frames, first_entry))
+    }
 }
 
 #[derive(Default)]
@@ -111,27 +157,46 @@ impl ReplayStage {
             return Ok(None);
         };
         let marker: Marker = serde_json::from_value(marker.clone()).map_err(|_| "invalid_marker")?;
+        let replayed = marker
+            .total_messages
+            .checked_add(1)
+            .and_then(|end| end.checked_sub(marker.first_sequence))
+            .filter(|count| *count <= MAX_FRAMES && (*count > 0 || marker.first_sequence == 1));
         if marker.version != 1
             || marker.native_session_id.is_empty()
-            || marker.total_messages > MAX_FRAMES
+            || replayed.is_none()
             || (marker.total_messages > 0 && marker.leaf_id.as_deref().is_none_or(str::is_empty))
         {
             return Err("invalid_marker");
         }
         if self.failed
             || marker.total_frames.is_some_and(|count| count != self.frames.len())
-            || !valid_order(&self.frames, &marker)
+            || count_entries(&self.frames, &marker.native_session_id, marker.first_sequence) != replayed
         {
             return Err("incomplete_snapshot");
         }
         Ok(Some(Snapshot {
+            first_entry: first_entry_after_others(&self.frames, marker.first_sequence),
             frames: self.frames,
             recovered: marker.recovered,
         }))
     }
 }
 
-fn valid_order(frames: &[ReplayFrame], marker: &Marker) -> bool {
+/// The first replayed entry, unless it is the first of the session.
+fn first_entry_after_others(frames: &[ReplayFrame], first_sequence: usize) -> Option<String> {
+    let first = frames.iter().find_map(|frame| match &frame.coord {
+        Coordinate::Replay { entry, .. } => Some(entry.entry_id.clone()),
+        Coordinate::Adapter { .. } => None,
+    });
+    first.filter(|_| first_sequence > 1)
+}
+
+/// The number of native entries, or `None` when one is missing or out of order.
+fn count_entries(frames: &[ReplayFrame], native_session_id: &str, first_sequence: usize) -> Option<usize> {
+    if native_session_id.is_empty() || first_sequence == 0 {
+        return None;
+    }
     let mut current: Option<(&NativeEntry, usize)> = None;
     let mut entries = HashSet::new();
     let mut adapter_events = HashSet::new();
@@ -139,7 +204,7 @@ fn valid_order(frames: &[ReplayFrame], marker: &Marker) -> bool {
     for frame in frames {
         match &frame.coord {
             Coordinate::Replay { entry, part } => {
-                let sequence = current.map_or(1, |(prev, _)| prev.sequence + 1);
+                let sequence = current.map_or(first_sequence, |(prev, _)| prev.sequence.saturating_add(1));
                 if let Some((prev, next_part)) = current
                     && prev == entry
                     && next_part == *part
@@ -147,13 +212,13 @@ fn valid_order(frames: &[ReplayFrame], marker: &Marker) -> bool {
                     current = Some((entry, part + 1));
                     continue;
                 }
-                if entry.native_session_id != marker.native_session_id
+                if entry.native_session_id != native_session_id
                     || entry.entry_id.is_empty()
                     || entry.sequence != sequence
                     || *part != 0
                     || !entries.insert(entry.entry_id.as_str())
                 {
-                    return false;
+                    return None;
                 }
                 current = Some((entry, 1));
             }
@@ -168,13 +233,13 @@ fn valid_order(frames: &[ReplayFrame], marker: &Marker) -> bool {
                     || !adapter_events.insert(event_id)
                     || *sequence <= *last
                 {
-                    return false;
+                    return None;
                 }
                 *last = *sequence;
             }
         }
     }
-    entries.len() == marker.total_messages
+    Some(entries.len())
 }
 
 struct WireRequest<T> {
@@ -573,6 +638,31 @@ mod tests {
                     .map(|snapshot| snapshot.map(|snapshot| snapshot.recovered)),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn a_snapshot_of_the_newest_part_names_its_first_entry() {
+        for (first, total, sequences, expected) in [
+            (3, 4, 3..5, Ok(Some("e3"))),
+            (1, 2, 1..3, Ok(None)),
+            (3, 4, 1..3, Err("incomplete_snapshot")),
+            (3, 5, 3..5, Err("incomplete_snapshot")),
+            (0, 1, 1..2, Err("invalid_marker")),
+            (5, 4, 0..0, Err("invalid_marker")),
+        ] {
+            let capture = TranscriptCapture::default();
+            let guard = capture.begin_load(SessionId::new("acp")).unwrap();
+            guard.register(|| (RequestId::Number(3), ()));
+            for sequence in sequences {
+                capture.observe(&update(&format!("e{sequence}"), sequence, 0).to_string());
+            }
+            capture.observe(&json!({"jsonrpc":"2.0", "id":3, "result":{}}).to_string());
+            let mut marker = marker(total);
+            marker[META]["firstSequence"] = json!(first);
+            let snapshot = guard.take().unwrap().finish(Some(&marker));
+            let first_entry = snapshot.map(|snapshot| snapshot.unwrap().first_entry);
+            assert_eq!(first_entry, expected.map(|entry| entry.map(str::to_owned)));
         }
     }
 

@@ -410,6 +410,115 @@ async fn native_sessions_are_listed_and_open_as_bound_conversations() {
     }
 }
 
+/// Answers like aelix-acp docs/studio-integration.md, "Long sessions": the
+/// load replays the newest two of four messages.
+const LONG_SESSION_PEER: &str = r#"
+import json, pathlib, sys
+
+here = pathlib.Path(__file__).parent
+transcript = {'aelix/transcript': {'version': 1, 'pages': 1}}
+messages = [('user', 'First question'), ('assistant', 'First answer'),
+            ('user', 'Second question'), ('assistant', 'Second answer')]
+
+def replayed(first, last):
+    updates = []
+    for sequence in range(first, last + 1):
+        role, text = messages[sequence - 1]
+        time = {'timestamp': sequence * 1000} if role == 'assistant' else {}
+        updates.append({
+            'sessionUpdate': 'user_message_chunk' if role == 'user' else 'agent_message_chunk',
+            'content': {'type': 'text', 'text': text},
+            '_meta': {'aelix/transcript': {
+                'source': 'replay', 'nativeSessionId': 'native', 'entryId': f'e{sequence}', 'parentEntryId': None,
+                'sequence': sequence, 'role': role, 'part': 0, **time}}})
+    return updates
+
+for raw in sys.stdin:
+    request = json.loads(raw)
+    method, params = request.get('method'), request.get('params', {})
+    reply = {'jsonrpc': '2.0', 'id': request.get('id')}
+    if method == 'initialize':
+        assert params['clientCapabilities']['_meta']['aelix/transcript'] == {'version': 1, 'pages': 1}
+        reply['result'] = {
+            'protocolVersion': 1, 'agentInfo': {'name': 'aelix-acp', 'version': '0.0.1'},
+            'agentCapabilities': {'loadSession': True, '_meta': transcript,
+                                  'sessionCapabilities': {'list': {'_meta': {'aelix/nativeSessions': 1}}}}}
+    elif method == 'session/list':
+        reply['result'] = {'sessions': [{'sessionId': 'native-long', 'cwd': str(here), 'title': 'Long session',
+                                         'updatedAt': '2026-12-01T00:00:00+00:00'}],
+                           '_meta': {'aelix/nativeSessions': {'complete': True}}}
+    elif method == 'session/load':
+        for update in replayed(3, 4):
+            print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update',
+                              'params': {'sessionId': params['sessionId'], 'update': update}}), flush=True)
+        reply['result'] = {'_meta': {'aelix/transcriptCapability': {'version': 1}, 'aelix/transcript': {
+            'version': 1, 'nativeSessionId': 'native', 'leafId': 'e4', 'firstSequence': 3, 'totalMessages': 4,
+            'totalFrames': 2, 'recovered': False}}}
+    elif method == '_aelix/transcript/page':
+        with (here / 'pages').open('a', encoding='utf-8') as stream:
+            stream.write(json.dumps(params) + '\n')
+        reply['result'] = {'version': 1, 'nativeSessionId': 'native', 'firstSequence': 1, 'recovered': False,
+                           'updates': replayed(1, 2)}
+    else:
+        continue
+    print(json.dumps(reply), flush=True)
+"#;
+
+#[tokio::test]
+async fn older_messages_of_a_long_session_come_from_the_running_agent_on_request() {
+    let root = tempfile::tempdir().unwrap();
+    let (runtime, descriptor) = runtime(root.path(), "runtime", false);
+    std::fs::write(runtime.join("launch.py"), LONG_SESSION_PEER).unwrap();
+    let host = Host::start(root.path(), &descriptor, true).await;
+    let open = json!({"session_id": "native-long"});
+    let chat = host.ok(Method::POST, "/api/native-sessions/open", open).await;
+    let route = format!("/api/conversations/{}", chat["id"].as_str().unwrap());
+    let ensure = format!("{route}/runtime/ensure?view_id=long-session");
+    let messages = format!("{route}/messages?limit=50");
+    let texts = |page: &Value| -> Vec<String> {
+        let rows = page["items"].as_array().unwrap().iter();
+        rows.map(|row| row["content"]["content"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    host.ok(Method::POST, &ensure, Value::Null).await;
+    let newest = host.ok(Method::GET, &messages, Value::Null).await;
+    assert_eq!(texts(&newest), ["Second question", "Second answer"]);
+    assert_eq!(newest["has_more_before"], true);
+    assert_eq!(newest["items"][1]["created_at"], 4000);
+    let before = format!("{messages}&before={}", newest["oldest_cursor"].as_str().unwrap());
+
+    // Reading what is stored does not ask the agent.
+    let stored = host.ok(Method::GET, &before, Value::Null).await;
+    assert_eq!((texts(&stored).len(), &stored["has_more_before"]), (0, &json!(false)));
+    assert!(!runtime.join("pages").exists());
+    host.stop().await;
+
+    // Without its agent, a chat still shows that there is more.
+    let host = Host::start(root.path(), &descriptor, true).await;
+    let load = format!("{before}&load_older=true");
+    assert_eq!(
+        host.ok(Method::GET, &messages, Value::Null).await["has_more_before"],
+        true
+    );
+    let (status, body) = host.call(Method::GET, &load, Value::Null, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    host.ok(Method::POST, &ensure, Value::Null).await;
+    for _ in 0..2 {
+        let older = host.ok(Method::GET, &load, Value::Null).await;
+        assert_eq!(texts(&older), ["First question", "First answer"]);
+        assert_eq!(older["has_more_before"], false);
+    }
+    let asked = std::fs::read_to_string(runtime.join("pages")).unwrap();
+    let asked: Vec<Value> = asked.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(asked, [json!({"sessionId": "native-long", "beforeEntryId": "e3"})]);
+    let log = std::fs::read_to_string(&host.log).unwrap() + &read_host_log_files(&root.path().join("logs"));
+    assert!(log.contains("Loaded older ACP messages"));
+    for private in ["First question", "First answer", "Second question", "Second answer"] {
+        assert!(!log.contains(private), "the log names {private}");
+    }
+    host.stop().await;
+}
+
 #[tokio::test]
 async fn native_sessions_need_an_authenticated_operator() {
     let root = tempfile::tempdir().unwrap();

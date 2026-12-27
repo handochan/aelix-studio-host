@@ -35,7 +35,8 @@ fn aelix_fork_head_capability(meta: Option<&serde_json::Map<String, Value>>) -> 
     aelix_fork_capability(meta, AELIX_EXPECTED_FORK_HEAD)
 }
 
-/// ACP refuses both a stale head and an entry off the current branch with this code.
+/// ACP refuses both a stale head and an entry off the current branch with this
+/// code: aelix-acp@292162ea/src/aelix_acp/wire/errors.py.
 fn fork_refusal(error: &AcpError) -> Option<&'static str> {
     let (AcpError::OtherProtocolError { code: -33003, data, .. }
     | AcpError::ApplicationError { code: -33003, data, .. }) = error
@@ -546,7 +547,7 @@ impl AcpAgentManager {
                 return Ok(());
             }
         }
-        let rows = match super::transcript_display::project(snapshot, conversation_id) {
+        let rows = match super::transcript_display::project(snapshot.frames, conversation_id) {
             Ok(rows) => rows,
             Err(reason) => {
                 warn!(
@@ -556,10 +557,18 @@ impl AcpAgentManager {
                 return Ok(());
             }
         };
-        match repo
-            .apply_acp_transcript(&self.params.user_id, conversation_id, session_id, rows)
-            .await
-        {
+        let user_id = &self.params.user_id;
+        let applied = match &snapshot.first_entry {
+            Some(first_entry) => {
+                repo.apply_partial_acp_transcript(user_id, conversation_id, session_id, rows, first_entry)
+                    .await
+            }
+            None => {
+                repo.apply_acp_transcript(user_id, conversation_id, session_id, rows)
+                    .await
+            }
+        };
+        match applied {
             Ok(aionui_db::AcpTranscriptApply::Applied { displayed, archived }) => {
                 tracing::info!(conversation_id, displayed, archived, "Applied ACP transcript replay");
             }
@@ -576,6 +585,46 @@ impl AcpAgentManager {
             }
         }
         Ok(())
+    }
+
+    /// Store the messages in front of `entry_id`, which the last replay left
+    /// out. Returns false when the stored history starts somewhere else by now.
+    pub async fn load_older_history(&self, entry_id: &str) -> Result<bool, AgentError> {
+        let conversation_id = &self.params.conversation_id;
+        let (Some(repo), Some(session_id)) = (&self.conversation_repo, self.session_id().await) else {
+            return Err(AgentError::conflict("The agent has not loaded this session"));
+        };
+        let page = self.protocol.transcript_page(&session_id, entry_id).await?;
+        let page = page
+            .into_frames(&SessionId::new(session_id))
+            .and_then(|(frames, first_entry)| {
+                // A page that starts where it should end would be requested forever.
+                if first_entry.as_deref() == Some(entry_id) {
+                    return Err("invalid_page");
+                }
+                Ok(aionui_db::AcpTranscriptPage {
+                    before: entry_id.to_owned(),
+                    rows: super::transcript_display::project(frames, conversation_id)?,
+                    first_entry,
+                })
+            });
+        let page = page.map_err(|reason| {
+            warn!(
+                conversation_id,
+                reason, "ACP returned an unreadable page of older messages"
+            );
+            AgentError::bad_gateway("The agent returned an unreadable page of older messages")
+        })?;
+        let displayed = page.rows.len();
+        let stored = repo
+            .prepend_acp_transcript(&self.params.user_id, conversation_id, page)
+            .await
+            .map_err(|_| {
+                tracing::error!(conversation_id, "Failed to store older ACP messages");
+                AgentError::internal("Could not store session history")
+            })?;
+        tracing::info!(conversation_id, displayed, stored, "Loaded older ACP messages");
+        Ok(stored)
     }
 
     /// Send a prompt to an already-established session.
@@ -1208,6 +1257,23 @@ mod tests {
     };
 
     use super::{end_turn_usage_frame, end_turn_usage_frame_from_response, preserve_known_window};
+
+    #[test]
+    fn a_refused_fork_says_whether_the_head_or_the_point_is_gone() {
+        use aionui_api_types::{FORK_HEAD_CHANGED, FORK_POINT_UNAVAILABLE};
+
+        for (code, kind, expected) in [
+            (-33003, Some("fork_point_unavailable"), Some(FORK_POINT_UNAVAILABLE)),
+            (-33003, Some("fork_head_changed"), Some(FORK_HEAD_CHANGED)),
+            (-33003, None, Some(FORK_HEAD_CHANGED)),
+            (-32603, Some("fork_point_unavailable"), None),
+        ] {
+            let message = String::new();
+            let data = kind.map(|kind| serde_json::json!({"kind": kind, "retryable": false}));
+            let error = AcpError::ApplicationError { code, message, data };
+            assert_eq!(super::fork_refusal(&error), expected);
+        }
+    }
 
     /// The end-of-turn usage frame must stay deserializable as `UsageUpdate` —
     /// that is the contract with `agent_event_tracker`, which persists the

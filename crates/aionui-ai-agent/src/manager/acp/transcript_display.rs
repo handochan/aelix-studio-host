@@ -6,7 +6,7 @@ use aionui_db::{AcpTranscriptRow, NativeMessageKey};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::protocol::acp_transcript::{Coordinate, Role, Snapshot};
+use crate::protocol::acp_transcript::{Coordinate, ReplayFrame, Role};
 use crate::protocol::events::{AgentStreamEvent, session_notification_to_events};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -19,6 +19,8 @@ enum TextKind {
 struct DisplayRow {
     id: String,
     native: Option<NativeMessageKey>,
+    /// The time of the native message, or 0.
+    created_at: i64,
     content: Content,
 }
 
@@ -52,7 +54,8 @@ impl DisplayRow {
                 status: Some(status.to_owned()),
                 content: content.to_string(),
                 hidden: false,
-                created_at: 0, // Storage fits the replay order into display cursor slots.
+                // Storage fits it to the replay order.
+                created_at: self.created_at,
                 backend_turn_id: None,
             },
             native: self.native,
@@ -60,20 +63,21 @@ impl DisplayRow {
     }
 }
 
-/// Convert one complete native snapshot to the same row shapes as the live
+/// Convert one complete replay or page to the same row shapes as the live
 /// stream. Only ACP's verified card association is used to fold tool results.
-pub(super) fn project(snapshot: Snapshot, conversation_id: &str) -> Result<Vec<AcpTranscriptRow>, &'static str> {
+pub(super) fn project(frames: Vec<ReplayFrame>, conversation_id: &str) -> Result<Vec<AcpTranscriptRow>, &'static str> {
     let mut rows: Vec<DisplayRow> = Vec::new();
     let mut tools = HashMap::new();
     let mut contiguous_text = false;
-    for frame in snapshot.frames {
-        let (native, role, identity) = match &frame.coord {
+    for frame in frames {
+        let (native, role, created_at, identity) = match &frame.coord {
             Coordinate::Replay { entry, part } => (
                 Some(entry.key()),
                 Some(entry.role),
+                entry.timestamp.unwrap_or_default(),
                 json!([conversation_id, "native", entry.native_session_id, entry.entry_id, part]),
             ),
-            Coordinate::Adapter { event_id, .. } => (None, None, json!([conversation_id, "adapter", event_id])),
+            Coordinate::Adapter { event_id, .. } => (None, None, 0, json!([conversation_id, "adapter", event_id])),
         };
         let id = || format!("acp-transcript-{}", hex::encode(Sha256::digest(identity.to_string())));
         let text = match &frame.notification.update {
@@ -109,6 +113,7 @@ pub(super) fn project(snapshot: Snapshot, conversation_id: &str) -> Result<Vec<A
                     rows.push(DisplayRow {
                         id: id(),
                         native,
+                        created_at,
                         content: Content::Text(kind, text.to_owned()),
                     });
                 }
@@ -129,6 +134,7 @@ pub(super) fn project(snapshot: Snapshot, conversation_id: &str) -> Result<Vec<A
                     rows.push(DisplayRow {
                         id: id(),
                         native,
+                        created_at,
                         content: Content::Tool {
                             content: patch,
                             status: display_status,
@@ -149,6 +155,7 @@ pub(super) fn project(snapshot: Snapshot, conversation_id: &str) -> Result<Vec<A
                 rows.push(DisplayRow {
                     id: id(),
                     native,
+                    created_at,
                     content: Content::Plan(json!(plan)),
                 });
             }
@@ -181,7 +188,6 @@ fn merge_patch(target: &mut Value, patch: Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::acp_transcript::ReplayFrame;
 
     fn frame(coordinate: Value, update: Value) -> ReplayFrame {
         ReplayFrame {
@@ -194,7 +200,7 @@ mod tests {
         frame(
             json!({
                 "source": "replay", "nativeSessionId": "native", "entryId": entry, "parentEntryId": null,
-                "sequence": sequence, "part": part, "role": role,
+                "sequence": sequence, "part": part, "role": role, "timestamp": sequence * 1000,
             }),
             update,
         )
@@ -232,8 +238,7 @@ mod tests {
                 text("adapter"),
             ),
         ];
-        let recovered = false;
-        let rows = project(Snapshot { frames, recovered }, "conversation").unwrap();
+        let rows = project(frames, "conversation").unwrap();
         assert_eq!(rows.len(), 4);
         let display = |index: usize| serde_json::from_str::<Value>(&rows[index].message.content).unwrap();
         assert_eq!(display(0)["content"], "ab");
@@ -248,5 +253,7 @@ mod tests {
         assert_eq!(display(2)["content"], "c");
         assert_eq!(display(3)["content"], "adapter");
         assert!(rows[3].native.is_none());
+        let times: Vec<_> = rows.iter().map(|row| row.message.created_at).collect();
+        assert_eq!(times, [1000, 1000, 1000, 0]);
     }
 }

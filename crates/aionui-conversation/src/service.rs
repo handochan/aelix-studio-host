@@ -3283,10 +3283,32 @@ impl ConversationService {
         };
         let compact_content = matches!(query.content_mode.as_deref(), Some("compact"));
 
-        let page = self
+        let params = MessagePageParams { limit, direction };
+        let mut page = self
             .conversation_repo
-            .list_messages_page(user_id, conversation_id, &MessagePageParams { limit, direction })
+            .list_messages_page(user_id, conversation_id, &params)
             .await?;
+        // Only the agent has the messages in front of the stored part of a long session.
+        while !page.has_more_before
+            && conversation.r#type == AgentType::Acp.serde_name()
+            && let Some(entry_id) = self
+                .conversation_repo
+                .older_acp_history(user_id, conversation_id)
+                .await?
+        {
+            if !page.items.is_empty() {
+                page.has_more_before = true;
+                break;
+            }
+            if !query.load_older || !matches!(params.direction, MessagePageDirection::Before { .. }) {
+                break;
+            }
+            self.load_older_history(user_id, conversation_id, &entry_id).await?;
+            page = self
+                .conversation_repo
+                .list_messages_page(user_id, conversation_id, &params)
+                .await?;
+        }
 
         let mut compacted_count = 0usize;
         let mut total_original_content_bytes = 0usize;
@@ -3356,6 +3378,23 @@ impl ConversationService {
             has_more_before: page.has_more_before,
             has_more_after: page.has_more_after,
         })
+    }
+
+    async fn load_older_history(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        entry_id: &str,
+    ) -> Result<(), ConversationError> {
+        match self.task(conversation_id)? {
+            AgentInstance::Acp(agent) if agent.relay_owned_by(user_id) => {
+                agent.load_older_history(entry_id).await?;
+                Ok(())
+            }
+            _ => Err(ConversationError::ActiveAgentNotFound {
+                conversation_id: conversation_id.to_owned(),
+            }),
+        }
     }
 
     /// Return one full message for a conversation after verifying ownership.

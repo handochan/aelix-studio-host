@@ -317,6 +317,12 @@ pub struct ListMessagesQuery {
     pub after: Option<String>,
     pub anchor_message_id: Option<String>,
     pub content_mode: Option<String>,
+    /// With `before`: when no stored message is left, ask the running agent
+    /// for the older part of a long session. For a page that the user waits
+    /// for. A reader of the whole conversation leaves it out and gets what is
+    /// stored.
+    #[serde(default)]
+    pub load_older: bool,
 }
 
 /// Body for `PATCH /api/conversations/:id/artifacts/:artifact_id`.

@@ -243,28 +243,48 @@ pub(super) async fn prepend(
 
 /// Strictly increasing display times after `after` and up to `until`, a span
 /// that must have room for every row. A row keeps the time of its message where
-/// the order allows it. A row without a time follows the row in front of it.
+/// the order allows it.
+///
+/// Native stores no time for a user message. Such a row goes right in front of
+/// the next one: the answer follows soon, but the message before can be from
+/// another day.
 fn display_times(rows: &[AcpTranscriptRow], after: i64, until: i64) -> Vec<i64> {
-    let known = |row: &AcpTranscriptRow| Some(row.message.created_at).filter(|time| *time > 0);
-    let mut time = rows.iter().find_map(known).unwrap_or(until);
+    let mut limit = until;
     let mut times: Vec<i64> = rows
         .iter()
+        .rev()
         .map(|row| {
-            time = known(row).unwrap_or(time);
+            let time = message_time(row).map_or(limit, |time| time.min(limit));
+            limit = time - 1;
             time
         })
         .collect();
-    let mut limit = until;
-    for time in times.iter_mut().rev() {
-        *time = limit.min(*time);
-        limit = *time - 1;
-    }
+    times.reverse();
     let mut free = after.saturating_add(1);
     for time in &mut times {
         *time = free.max(*time);
         free = *time + 1;
     }
     times
+}
+
+fn message_time(row: &AcpTranscriptRow) -> Option<i64> {
+    Some(row.message.created_at).filter(|time| *time > 0)
+}
+
+/// The end of the newest rows. No row follows the ones without a time there, so
+/// they go behind the row in front of them, or behind `after`.
+fn newest_time(rows: &[AcpTranscriptRow], after: i64, until: i64) -> i64 {
+    let untimed = rows.iter().rev().take_while(|row| message_time(row).is_none()).count();
+    let time = rows
+        .iter()
+        .rev()
+        .nth(untimed)
+        .map_or(after, |row| row.message.created_at);
+    if time == i64::MIN {
+        return until;
+    }
+    until.min(time.saturating_add(untimed as i64))
 }
 
 fn is_input(message: &MessageRow) -> bool {
@@ -430,11 +450,14 @@ async fn apply_snapshot(
     let last = last.max(first + steps);
     let append_first = prefix_tail.unwrap_or(last).saturating_add(1);
     // Where the adapter sends the times of the messages, those are the slots.
-    let timed = rows.iter().any(|row| row.message.created_at > 0);
+    let timed = rows.iter().any(|row| message_time(row).is_some());
     let times = match prefix_tail.filter(|_| keep_prefix) {
         _ if !timed => Vec::new(),
-        Some(tail) => display_times(&rows[prior_order.len()..], tail, end_limit.max(tail + appended)),
-        None => display_times(rows, floor, end_limit),
+        Some(tail) => {
+            let rows = &rows[prior_order.len()..];
+            display_times(rows, tail, newest_time(rows, tail, end_limit.max(tail + appended)))
+        }
+        None => display_times(rows, floor, newest_time(rows, floor, end_limit)),
     };
     let mut active_at = now;
     let mut changes = Vec::new();

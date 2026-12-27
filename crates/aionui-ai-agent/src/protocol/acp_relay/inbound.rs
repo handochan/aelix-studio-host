@@ -10,7 +10,11 @@ mod rejection;
 use super::{
     EXT_FRAME_LIMIT, IncomingFrame, RelayConnection, RelayError, STDIO_LINE_LIMIT, sdk_ack, valid_json_bounds,
 };
-use crate::protocol::{acp_error_wire, acp_transcript::TranscriptCapture, byte_grants};
+use crate::protocol::{
+    acp_error_wire,
+    acp_transcript::{self, TranscriptCapture},
+    byte_grants,
+};
 use agent_client_protocol::schema::v1::*;
 pub(crate) use codec::PeerLines;
 use rejection::Rejection;
@@ -91,6 +95,7 @@ fn success(method: &str, mut value: Value) -> Option<Value> {
         "session/close" => typed::<CloseSessionResponse>(value),
         "session/list" => typed::<ListSessionsResponse>(value),
         "authenticate" => typed::<AuthenticateResponse>(value),
+        acp_transcript::PAGE => typed::<acp_transcript::Page>(value),
         _ => None,
     }
 }

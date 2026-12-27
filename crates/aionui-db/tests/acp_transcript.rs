@@ -59,9 +59,13 @@ fn native(entry: &str) -> NativeMessageKey {
     }
 }
 
+/// A row of an adapter that does not send the times of its messages.
 fn replay(id: &str, entry: &str, content: &str) -> AcpTranscriptRow {
     AcpTranscriptRow {
-        message: row(id, false, content),
+        message: MessageRow {
+            created_at: 0,
+            ..row(id, false, content)
+        },
         native: Some(native(entry)),
     }
 }

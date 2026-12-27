@@ -62,7 +62,7 @@ for line in sys.stdin:
             'agentCapabilities': {'loadSession': load_surface != 'legacy-no-load'}, 'authMethods': [],
         }
         if load_surface.startswith('transcript-'):
-            assert params['clientCapabilities']['_meta']['aelix/transcript'] == {'version': 1}
+            assert params['clientCapabilities']['_meta']['aelix/transcript'] == {'version': 1, 'pages': 1}
             response['result']['agentCapabilities']['_meta'] = {'aelix/transcript': {'version': 1}}
         if load_surface == 'media-wire':
             response['result']['agentCapabilities']['promptCapabilities'] = {'image': True}
@@ -95,6 +95,10 @@ for line in sys.stdin:
                 notification(sid, replay('cli-answer', 3, 'CLI reply', 'agent_message_chunk'))
                 marker = {'version': 1, 'nativeSessionId': 'native', 'leafId': 'cli-answer',
                           'totalMessages': 3, 'totalFrames': 3, 'recovered': False}
+            elif load_surface == 'transcript-pages':
+                notification(sid, replay('five', 5, 'Newest'))
+                marker = {'version': 1, 'nativeSessionId': 'native', 'leafId': 'five', 'firstSequence': 5,
+                          'totalMessages': 5, 'totalFrames': 1, 'recovered': False}
             else:
                 notification(sid, replay('one', 1, 'From CLI'))
                 marker = {'version': 1, 'nativeSessionId': 'native', 'leafId': 'one',
@@ -127,6 +131,21 @@ for line in sys.stdin:
             }
     elif method == 'session/load':
         response['error'] = {'code': -32002, 'message': 'Session not found'}
+    elif method == '_aelix/transcript/page':
+        entry += ' ' + params['beforeEntryId']
+        first, updates = {
+            'five': (3, [replay('three', 3, 'Third'), replay('four', 4, 'Fourth', 'agent_message_chunk')]),
+            'three': (1, [replay('one', 1, 'First'), replay('two', 2, 'Second', 'agent_message_chunk')]),
+            'gap': (1, [replay('one', 1, 'First'), replay('three', 3, 'Third')]),
+            'endless': (3, [replay('endless', 3, 'Third')]),
+            'untyped': (1, [{'sessionUpdate': 'unknown'}]),
+        }.get(params['beforeEntryId'], (None, None))
+        if updates is None:
+            response['error'] = {'code': -32603, 'message': 'Native session history is unavailable',
+                                 'data': {'kind': 'native_history_unavailable'}}
+        else:
+            response['result'] = {'version': 1, 'nativeSessionId': 'native', 'firstSequence': first,
+                                  'recovered': False, 'updates': updates}
     elif method == 'session/set_config_option' and load_surface == 'fork-recovery' and params['sessionId'] == 'forked-session':
         entry += ' forked-session'
         response['error'] = {'code': -32001, 'message': 'Session not found'}
@@ -1309,6 +1328,55 @@ async fn transcript_load_applies_only_complete_success_for_a_capable_session() {
         assert_eq!(count, i64::from(applied), "{surface}");
         AgentInstance::Acp(Arc::new(manager)).kill_and_wait(None).await;
     }
+}
+
+#[tokio::test]
+async fn a_long_session_is_loaded_from_its_newest_part_to_its_front() {
+    use aionui_db::{IConversationRepository, SqliteConversationRepository};
+
+    let (temp, registry, sync, db) = setup_with_db().await;
+    let sessions = sync.repo();
+    sessions
+        .update_session_id_for_user(USER, CONVERSATION, SESSION)
+        .await
+        .unwrap();
+    let repo = Arc::new(SqliteConversationRepository::new(db.pool().clone()));
+    let surface = "transcript-pages";
+    let (manager, domain_rx) = build_session(temp.path(), &registry, &sync, "aelix-acp", "pages.txt", surface).await;
+    let manager = manager.with_conversation_repository(Some(repo.clone()));
+    sync.attach(USER.into(), CONVERSATION.into(), domain_rx).await;
+    manager.warmup_session().await.unwrap();
+    let shown = async || -> Vec<String> {
+        sqlx::query_scalar("SELECT json_extract(content, '$.content') FROM messages ORDER BY created_at, id")
+            .fetch_all(db.pool())
+            .await
+            .unwrap()
+    };
+    let older = async || repo.older_acp_history(USER, CONVERSATION).await.unwrap();
+    assert_eq!(
+        (shown().await, older().await.as_deref()),
+        (vec!["Newest".into()], Some("five"))
+    );
+
+    // A page with a missing message, one that starts where it should end, an
+    // unknown update and an unknown entry change nothing.
+    for entry in ["gap", "endless", "untyped", "unknown"] {
+        manager.load_older_history(entry).await.unwrap_err();
+    }
+    assert_eq!(
+        (shown().await, older().await.as_deref()),
+        (vec!["Newest".into()], Some("five"))
+    );
+
+    assert!(manager.load_older_history("five").await.unwrap());
+    assert_eq!(shown().await, ["Third", "Fourth", "Newest"]);
+    assert_eq!(older().await.as_deref(), Some("three"));
+    // A second request for the same page came too late.
+    assert!(!manager.load_older_history("five").await.unwrap());
+    assert!(manager.load_older_history("three").await.unwrap());
+    assert_eq!(shown().await, ["First", "Second", "Third", "Fourth", "Newest"]);
+    assert_eq!(older().await, None);
+    AgentInstance::Acp(Arc::new(manager)).kill_and_wait(None).await;
 }
 
 /// A terminal session with a damaged line has no earlier view to protect.
