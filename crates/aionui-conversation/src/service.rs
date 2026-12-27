@@ -338,6 +338,7 @@ pub struct ConversationService {
     /// conversation create/read behaves exactly as before.
     pub(crate) project_service: Arc<RwLock<Option<Arc<ProjectService>>>>,
     pub(crate) byte_grants: Arc<aionui_ai_agent::protocol::byte_grants::ByteGrantPool>,
+    pub(crate) native_sessions: Arc<crate::native_sessions::NativeSessions>,
     runtime_state: Arc<ConversationRuntimeStateService>,
     pub(crate) acp_extension_limits: Arc<crate::acp_extension::ExtensionLimits>,
     runtime_helper_bin: Option<String>,
@@ -353,9 +354,9 @@ pub struct ConversationService {
         Arc<std::sync::Mutex<std::collections::HashMap<String, crate::background_stream::BackgroundWatcherHandle>>>,
 
     // Repos for conversation, acp_session and agent_metadata access.
-    conversation_repo: Arc<dyn IConversationRepository>,
+    pub(crate) conversation_repo: Arc<dyn IConversationRepository>,
     agent_metadata_repo: Arc<dyn IAgentMetadataRepository>,
-    acp_session_repo: Arc<dyn IAcpSessionRepository>,
+    pub(crate) acp_session_repo: Arc<dyn IAcpSessionRepository>,
 }
 
 #[derive(Clone)]
@@ -424,6 +425,7 @@ impl ConversationService {
             agent_availability_feedback: Arc::new(RwLock::new(None)),
             project_service: Arc::new(RwLock::new(None)),
             byte_grants: Arc::default(),
+            native_sessions: Arc::default(),
             runtime_state: Arc::new(ConversationRuntimeStateService::default()),
             acp_extension_limits: Arc::default(),
             runtime_helper_bin: None,

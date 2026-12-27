@@ -265,6 +265,153 @@ impl Host {
     }
 }
 
+/// Answers like aelix-acp docs/studio-integration.md, "Sessions created
+/// outside ACP", and records what the Host asked for.
+const NATIVE_SESSIONS_PEER: &str = r#"
+import json, pathlib, sys
+
+here = pathlib.Path(__file__).parent
+workspace = str(here / 'terminal project')
+meta = {'aelix/nativeSessions': 1}
+
+def record(entry):
+    with (here / 'requests').open('a', encoding='utf-8') as stream:
+        stream.write(json.dumps(entry) + '\n')
+
+def session(identifier, title, updated):
+    return {'sessionId': identifier, 'cwd': workspace, 'title': title, 'updatedAt': updated}
+
+for raw in sys.stdin:
+    request = json.loads(raw)
+    method, params = request.get('method'), request.get('params', {})
+    reply = {'jsonrpc': '2.0', 'id': request.get('id')}
+    if method == 'initialize':
+        listing = {} if (here / 'old-adapter').is_file() else {'_meta': meta}
+        reply['result'] = {'protocolVersion': 1, 'agentInfo': {'name': 'aelix-acp', 'version': '0.0.1'},
+                           'agentCapabilities': {'loadSession': True, 'sessionCapabilities': {'list': listing}}}
+    elif method == 'session/list':
+        record([method, params.get('_meta'), params.get('cursor')])
+        if (here / 'broken-store').is_file():
+            reply['error'] = {'code': -32603, 'message': '/PRIVATE/HOST67_SENTINEL/runtime/worker.py',
+                              'data': {'kind': 'native_sessions_unavailable'}}
+        elif params.get('cursor'):
+            reply['result'] = {'sessions': [session('native-old', 'Older question', '2026-12-01T00:00:00+00:00')]}
+        else:
+            reply['result'] = {'sessions': [session('native-new', '새 질문', '2026-12-20T00:00:00+00:00')],
+                               'nextCursor': 'next'}
+    elif method == 'session/load':
+        record([method, params['sessionId'], params['cwd'] == workspace])
+        reply['result'] = {}
+    elif method == 'session/new':
+        reply['result'] = {'sessionId': 'fixture-session'}
+    else:
+        continue
+    print(json.dumps(reply), flush=True)
+"#;
+
+#[tokio::test]
+async fn native_sessions_are_listed_and_open_as_bound_conversations() {
+    let root = tempfile::tempdir().unwrap();
+    let (runtime, descriptor) = runtime(root.path(), "runtime with spaces", false);
+    std::fs::write(runtime.join("launch.py"), NATIVE_SESSIONS_PEER).unwrap();
+    std::fs::create_dir(runtime.join("terminal project")).unwrap();
+    let host = Host::start(root.path(), &descriptor, true).await;
+    let sessions = "/api/native-sessions";
+
+    let listed = host.ok(Method::GET, sessions, Value::Null).await;
+    assert_eq!(listed["supported"], true);
+    let rows: Vec<_> = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row["session_id"].as_str().unwrap(), row["title"].as_str().unwrap()))
+        .collect();
+    assert_eq!(rows, [("native-new", "새 질문"), ("native-old", "Older question")]);
+    assert_eq!(listed["sessions"][0]["updated_at"], 1_797_724_800_000_i64);
+
+    let open = format!("{sessions}/open");
+    let (status, body) = host
+        .call(Method::POST, &open, json!({"session_id": "unknown"}), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let conversation = host.ok(Method::POST, &open, json!({"session_id": "native-old"})).await;
+    assert_eq!(conversation["name"], "Older question");
+    assert_eq!(
+        conversation["extra"]["workspace"].as_str().map(Path::new),
+        Some(runtime.join("terminal project").as_path())
+    );
+    let again = host.ok(Method::POST, &open, json!({"session_id": "native-old"})).await;
+    assert_eq!(again["id"], conversation["id"]);
+    let listed = host.ok(Method::GET, sessions, Value::Null).await;
+    assert_eq!(listed["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["sessions"][0]["session_id"], "native-new");
+
+    // Opening the conversation loads that session. It never starts a new one.
+    let ensure = format!(
+        "/api/conversations/{}/runtime/ensure?view_id=native-sessions",
+        conversation["id"].as_str().unwrap()
+    );
+    host.ok(Method::POST, &ensure, Value::Null).await;
+    let requests: Vec<Value> = std::fs::read_to_string(runtime.join("requests"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let meta = json!({"aelix/nativeSessions": 1});
+    assert_eq!(
+        requests[..2],
+        [
+            json!(["session/list", meta, null]),
+            json!(["session/list", meta, "next"])
+        ]
+    );
+    assert_eq!(requests.last().unwrap(), &json!(["session/load", "native-old", true]));
+
+    // The deleted conversation's session is an ordinary terminal session again.
+    let route = format!("/api/conversations/{}", conversation["id"].as_str().unwrap());
+    host.ok(Method::DELETE, &route, Value::Null).await;
+    let listed = host.ok(Method::GET, sessions, Value::Null).await;
+    assert_eq!(listed["sessions"].as_array().unwrap().len(), 2);
+    host.stop().await;
+
+    for (marker, supported) in [("broken-store", None), ("old-adapter", Some(false))] {
+        std::fs::write(runtime.join(marker), "").unwrap();
+        let host = Host::start(root.path(), &descriptor, true).await;
+        let (status, body) = host.call(Method::GET, sessions, Value::Null, None).await;
+        match supported {
+            Some(supported) => assert_eq!(body["data"], json!({"supported": supported, "sessions": []})),
+            None => {
+                assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+                assert!(!body.to_string().contains(SENTINEL), "{body}");
+            }
+        }
+        host.stop().await;
+        std::fs::remove_file(runtime.join(marker)).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn native_sessions_need_an_authenticated_operator() {
+    let root = tempfile::tempdir().unwrap();
+    let (_, descriptor) = runtime(root.path(), "runtime", false);
+    let host = Host::start(root.path(), &descriptor, false).await;
+    for (method, path, body) in [
+        (Method::GET, "/api/native-sessions", Value::Null),
+        (
+            Method::POST,
+            "/api/native-sessions/open",
+            json!({"session_id": "native-new"}),
+        ),
+    ] {
+        let (status, body) = host.call(method, path, body, None).await;
+        assert!(
+            matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+            "{path} {status}: {body}"
+        );
+    }
+    host.stop().await;
+}
+
 const LEGACY_TRACE_PEER: &str = r#"
 import json, pathlib, sys
 
