@@ -4,10 +4,13 @@
 mod acp_error_recovery;
 mod acp_extension;
 mod acp_extension_routes;
+mod acp_subscriptions;
 mod byte_grant_snapshot;
 pub use acp_extension_routes::{AcpExtensionAdmission, acp_extension_routes};
+pub use acp_subscriptions::AcpSubscriptionRouter;
 mod agent_health_policy;
 mod background_stream;
+mod bound_stream;
 mod convert;
 pub mod error;
 pub(crate) mod message_cursor;

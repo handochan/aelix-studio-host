@@ -3,6 +3,7 @@
 //! All HTTP request/response DTOs shared across the API surface.
 mod acp;
 mod acp_prompt_hook;
+mod aelix_profile;
 mod agent_build_extra;
 mod agent_discovery;
 mod agent_error;
@@ -43,13 +44,14 @@ mod websocket;
 
 pub use acp::{
     AcpConfigOptionDto, AcpConfigSelectOptionDto, AcpEnvResponse, AcpExtensionDiscovery, AcpExtensionRequest,
-    AcpExtensionResult, AgentModeResponse, ByteGrantDescriptor, ByteGrantPrepare, ByteGrantPrepared,
-    ConfigOptionConfirmation, DetectCliRequest, DetectCliResponse, GetConfigOptionsResponse, GetModelInfoResponse,
-    ModelInfoEntry, ModelInfoPayload, ProbeModelRequest, SetConfigOptionRequest, SetConfigOptionResponse,
-    SetModeRequest, SetModelRequest, SideQuestionRequest, SideQuestionResponse, TryConnectCustomAgentRequest,
-    TryConnectCustomAgentResponse, WorkspaceBrowseQuery, WorkspaceEntry,
+    AcpExtensionResult, AcpExtensionTarget, AgentModeResponse, ByteGrantDescriptor, ByteGrantPrepare,
+    ByteGrantPrepared, ConfigOptionConfirmation, DetectCliRequest, DetectCliResponse, GetConfigOptionsResponse,
+    GetModelInfoResponse, ModelInfoEntry, ModelInfoPayload, ProbeModelRequest, SetConfigOptionRequest,
+    SetConfigOptionResponse, SetModeRequest, SetModelRequest, SideQuestionRequest, SideQuestionResponse,
+    TryConnectCustomAgentRequest, TryConnectCustomAgentResponse, WorkspaceBrowseQuery, WorkspaceEntry,
 };
 pub use acp_prompt_hook::AcpPromptHookWarningPayload;
+pub use aelix_profile::{AelixProfileRef, BUILTIN_AELIX_AGENT_ID};
 pub use agent_build_extra::{
     AcpBuildExtra, AcpModelInfo, AionrsBuildExtra, ForkSpec, NativeForkPoint, SessionMcpServer, SessionMcpTransport,
     SlashCommandCompletionBehavior, SlashCommandItem,

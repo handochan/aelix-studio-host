@@ -8,6 +8,7 @@ use aionui_ai_agent::types::BuildTaskOptions;
 use aionui_ai_agent::{
     ActiveLeaseRegistry, AgentAvailabilityFeedbackPort, AgentError, AgentInstance, AgentSendError, IWorkerTaskManager,
     RuntimeTokenScope, RuntimeTokenService, TEAM_RUNTIME_TOKEN_SESSION_GENERATION, ViewDeparture,
+    without_injected_rules,
 };
 
 use crate::message_cursor::{decode_message_cursor, encode_message_cursor};
@@ -15,17 +16,18 @@ use crate::runtime_completion::RuntimeCompletionPublisher;
 use crate::runtime_persistence::{RuntimePersistenceCoordinator, RuntimeWriteKind};
 use crate::runtime_state::{ConversationRuntimeStateService, IdleOpening};
 use aionui_api_types::{
-    ASSISTANT_MCP_BINDING_CHANGED_EVENT, ApprovalCheckResponse, AssistantConversationOverridesRequest,
-    AssistantMcpBindingChanged, CancelConversationResponse, CloneConversationRequest, ConfirmRequest,
-    ConfirmationListResponse, ConversationArtifactKind, ConversationArtifactListResponse, ConversationArtifactResponse,
-    ConversationArtifactStatus, ConversationListResponse, ConversationMcpStatus, ConversationMcpStatusKind,
-    ConversationNameUpdatedPayload, ConversationResponse, ConversationRuntimeSummary, CreateConversationRequest,
-    EnsureConversationRuntimeResponse, ForkCapabilityView, ForkConversationRequest, ListConversationsQuery,
-    ListMessagesQuery, McpRuntimeSnapshot, MessageListResponse, MessageResponse, MessageSearchResponse,
-    NativeForkPoint, PromptCapabilityView, RuntimeReleaseOutcome, SearchMessagesQuery, SendMessageRequest,
-    SendMessageResponse, SessionMcpServer, SessionMcpTransport, TEAM_MCP_SERVER_NAME, TeamMcpSelection,
-    TeamSessionBinding, UpdateConversationArtifactRequest, UpdateConversationRequest, WebSocketMessage,
-    assistant_avatar_response_value, assistant_avatar_response_value_with_version, assistant_mcp_binding_fingerprint,
+    ASSISTANT_MCP_BINDING_CHANGED_EVENT, AelixProfileRef, ApprovalCheckResponse, AssistantConversationOverridesRequest,
+    AssistantMcpBindingChanged, BUILTIN_AELIX_AGENT_ID, CancelConversationResponse, CloneConversationRequest,
+    ConfirmRequest, ConfirmationListResponse, ConversationArtifactKind, ConversationArtifactListResponse,
+    ConversationArtifactResponse, ConversationArtifactStatus, ConversationListResponse, ConversationMcpStatus,
+    ConversationMcpStatusKind, ConversationNameUpdatedPayload, ConversationResponse, ConversationRuntimeSummary,
+    CreateConversationRequest, EnsureConversationRuntimeResponse, ForkCapabilityView, ForkConversationRequest,
+    ListConversationsQuery, ListMessagesQuery, McpRuntimeSnapshot, MessageListResponse, MessageResponse,
+    MessageSearchResponse, NativeForkPoint, PromptCapabilityView, RuntimeReleaseOutcome, SearchMessagesQuery,
+    SendMessageRequest, SendMessageResponse, SessionMcpServer, SessionMcpTransport, TEAM_MCP_SERVER_NAME,
+    TeamMcpSelection, TeamSessionBinding, UpdateConversationArtifactRequest, UpdateConversationRequest,
+    WebSocketMessage, assistant_avatar_response_value, assistant_avatar_response_value_with_version,
+    assistant_mcp_binding_fingerprint,
 };
 use aionui_api_types::{ChatFileRef, SessionRef};
 use aionui_common::{
@@ -40,8 +42,8 @@ use aionui_db::{
     AgentBindingResolution, ConversationFilters, ConversationRowUpdate, CreateAcpSessionParams, IAcpSessionRepository,
     IAgentMetadataRepository, IAssistantDefinitionRepository, IAssistantOverlayRepository,
     IAssistantPreferenceRepository, IConversationRepository, IMcpServerRepository, IProviderRepository,
-    MessagePageCursor, MessagePageDirection, MessagePageParams, NativeForkReference, SaveRuntimeStateParams,
-    UpsertConversationAssistantSnapshotParams, resolve_agent_binding_from_rows,
+    MessagePageCursor, MessagePageDirection, MessagePageParams, MessageRowUpdate, NativeForkReference,
+    SaveRuntimeStateParams, UpsertConversationAssistantSnapshotParams, resolve_agent_binding_from_rows,
 };
 use aionui_extension::AssistantRuleDispatcher;
 use aionui_mcp::{AcpMcpCapabilities, parse_acp_mcp_capabilities};
@@ -158,6 +160,8 @@ pub(crate) struct AssistantSnapshot {
     #[serde(default)]
     default_modes: AssistantSnapshotDefaultModes,
     pub(crate) resolved_defaults: AssistantSnapshotResolvedDefaults,
+    #[serde(default)]
+    aelix_profile: Option<AelixProfileRef>,
     created_at: i64,
 }
 
@@ -732,7 +736,7 @@ impl ConversationService {
             conversation_id: conversation_id.to_owned(),
             user_id: user_id.to_owned(),
             repo: self.conversation_repo.clone(),
-            broadcaster: self.broadcaster.clone(),
+            broadcaster: crate::bound_stream::for_agent(&self.broadcaster, agent),
             persistence: self.runtime_persistence(),
             runtime_state: Arc::clone(&self.runtime_state),
             title_only,
@@ -1080,7 +1084,7 @@ impl ConversationService {
         // `extra.fork` is server-minted by the fork API only. A client-supplied
         // value would let anyone fork an arbitrary `parent_session_id` they do
         // not own — strip it unconditionally on the create path.
-        strip_request_fork_spec(&mut extra);
+        strip_request_server_fields(&mut extra);
 
         let assistant_id = req
             .assistant
@@ -1101,8 +1105,13 @@ impl ConversationService {
             .unwrap_or_default();
         let assistant_snapshot = match assistant_id.as_deref() {
             Some(id) => {
-                self.resolve_assistant_snapshot(user_id, id, assistant_locale.as_deref(), &assistant_overrides, &extra)
-                    .await?
+                let snapshot = self
+                    .resolve_assistant_snapshot(user_id, id, assistant_locale.as_deref(), &assistant_overrides, &extra)
+                    .await?;
+                if snapshot.is_none() {
+                    self.refuse_deleted_profile_assistant(user_id, id).await?;
+                }
+                snapshot
             }
             None => None,
         };
@@ -1232,6 +1241,13 @@ impl ConversationService {
                 );
             } else {
                 obj.remove("agent_source");
+            }
+            if let Some(profile) = snapshot.aelix_profile.as_ref() {
+                obj.insert(
+                    "aelix_profile".to_owned(),
+                    serde_json::to_value(profile)
+                        .map_err(|e| ConversationError::internal(format!("Failed to serialize Aelix profile: {e}")))?,
+                );
             }
             if let Some(model_id) = snapshot.resolved_defaults.model.as_ref() {
                 obj.insert(
@@ -1752,12 +1768,21 @@ impl ConversationService {
                 .unwrap_or_default(),
         };
 
+        let aelix_profile = definition
+            .aelix_profile
+            .as_deref()
+            .map(serde_json::from_str::<AelixProfileRef>)
+            .transpose()
+            .map_err(|e| ConversationError::internal(format!("invalid Aelix profile of assistant: {e}")))?;
+        // A profile can bring its own model and reasoning level. The last used
+        // ones would replace them as soon as the session is open.
+        let last_used = preference.as_ref().filter(|_| aelix_profile.is_none());
         let model = overrides
             .model
             .clone()
             .or_else(|| match definition.default_model_mode.as_str() {
                 "fixed" => definition.default_model_value.clone(),
-                "auto" => preference.as_ref().and_then(|row| row.last_model_id.clone()),
+                "auto" => last_used.and_then(|row| row.last_model_id.clone()),
                 _ => None,
             });
         let permission = overrides
@@ -1774,7 +1799,7 @@ impl ConversationService {
                 .clone()
                 .or_else(|| match definition.default_thought_level_mode.as_str() {
                     "fixed" => definition.default_thought_level_value.clone(),
-                    "auto" => preference.as_ref().and_then(|row| row.last_thought_level_value.clone()),
+                    "auto" => last_used.and_then(|row| row.last_thought_level_value.clone()),
                     _ => None,
                 });
 
@@ -1801,6 +1826,11 @@ impl ConversationService {
             .ok_or_else(|| ConversationError::BadRequest {
                 reason: format!("assistant agent `{effective_agent_id}` is not registered in agent_metadata"),
             })?;
+        if aelix_profile.is_some() && agent_binding.agent_id != BUILTIN_AELIX_AGENT_ID {
+            return Err(ConversationError::BadRequest {
+                reason: format!("assistant `{assistant_id}` has an Aelix profile, which its agent cannot apply"),
+            });
+        }
         let agent_type = parse_agent_type_from_metadata(&agent_binding.agent_type)?;
 
         Ok(Some(AssistantSnapshot {
@@ -1836,8 +1866,32 @@ impl ConversationService {
                 disabled_builtin_skill_ids,
                 mcp_ids,
             },
+            aelix_profile,
             created_at: now_ms(),
         }))
+    }
+
+    /// A request that names an assistant which no longer exists goes on with its
+    /// explicit `type`. One that had an Aelix profile must not: the conversation
+    /// would run as plain Aelix, without the restrictions the user chose.
+    async fn refuse_deleted_profile_assistant(
+        &self,
+        user_id: &str,
+        assistant_id: &str,
+    ) -> Result<(), ConversationError> {
+        let Some(definition_repo) = self.assistant_definition_repo() else {
+            return Ok(());
+        };
+        let deleted = definition_repo
+            .get_by_assistant_id_including_deleted_for_user(user_id, assistant_id)
+            .await
+            .map_err(|e| ConversationError::internal(format!("assistant definition lookup failed: {e}")))?;
+        if deleted.is_some_and(|definition| definition.aelix_profile.is_some()) {
+            return Err(ConversationError::BadRequest {
+                reason: format!("assistant `{assistant_id}` was deleted, so its Aelix profile cannot be applied"),
+            });
+        }
+        Ok(())
     }
 
     async fn persist_assistant_preferences_from_snapshot(
@@ -2369,7 +2423,7 @@ impl ConversationService {
             let mut existing_extra: serde_json::Value =
                 serde_json::from_str(&existing.extra).unwrap_or_else(|_| serde_json::json!({}));
             let mut patch = new_extra.clone();
-            strip_request_fork_spec(&mut patch);
+            strip_request_server_fields(&mut patch);
             merge_json(&mut existing_extra, &patch);
             strip_request_owner_user_id(&mut existing_extra);
             if existing_type == AgentType::Aionrs
@@ -2501,7 +2555,7 @@ impl ConversationService {
 
         let mut merged: serde_json::Value =
             serde_json::from_str(&existing.extra).unwrap_or_else(|_| serde_json::json!({}));
-        strip_request_fork_spec(&mut patch);
+        strip_request_server_fields(&mut patch);
         merge_json(&mut merged, &patch);
         if patch.get("workspace").is_some() {
             normalize_workspace_extra(&mut merged)?;
@@ -2925,6 +2979,10 @@ impl ConversationService {
             });
         };
 
+        if parent.r#type == AgentType::Acp.serde_name() {
+            self.repair_injected_rules(user_id, &parent).await?;
+        }
+
         // ── All checks passed: build the fork row ──────────────────────
         let new_id = generate_short_id();
         let now = now_ms();
@@ -3245,6 +3303,60 @@ fn message_locator_count(query: &ListMessagesQuery) -> usize {
 }
 
 impl ConversationService {
+    /// The rows that an earlier release stored from a replay with the Host's rules
+    /// still in front of the prompt: their indexes, and their content without the
+    /// rules. The next load of the session repairs such rows, but Studio can show
+    /// and fork the conversation before that.
+    async fn rows_with_injected_rules(
+        &self,
+        user_id: &str,
+        conversation: &ConversationRow,
+        rows: &[MessageRow],
+    ) -> Result<Vec<(usize, String)>, ConversationError> {
+        let extra: serde_json::Value = serde_json::from_str(&conversation.extra).unwrap_or_default();
+        let preset_context = extra["preset_context"].as_str().map(str::trim);
+        let repo = self.conversation_repo.as_ref();
+        let mut changed = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            if let Some(content) = without_injected_rules(repo, user_id, preset_context, row).await? {
+                changed.push((index, content));
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Repair the stored rows of a conversation as the next load of its session would.
+    ///
+    /// A fork needs this first. The copies become its own record, which cannot tell
+    /// the Host's rules from text that the user sent.
+    async fn repair_injected_rules(
+        &self,
+        user_id: &str,
+        conversation: &ConversationRow,
+    ) -> Result<(), ConversationError> {
+        let everything = MessagePageParams {
+            limit: u32::MAX,
+            direction: MessagePageDirection::InitialLatest,
+        };
+        let history = self
+            .conversation_repo
+            .list_messages_page(user_id, &conversation.id, &everything)
+            .await?;
+        for (index, content) in self
+            .rows_with_injected_rules(user_id, conversation, &history.items)
+            .await?
+        {
+            let repaired = MessageRowUpdate {
+                content: Some(content),
+                ..Default::default()
+            };
+            self.conversation_repo
+                .update_message(user_id, &conversation.id, &history.items[index].id, &repaired)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// List messages for a conversation with cursor-based pagination.
     pub async fn list_messages(
         &self,
@@ -3283,10 +3395,18 @@ impl ConversationService {
         };
         let compact_content = matches!(query.content_mode.as_deref(), Some("compact"));
 
-        let page = self
+        let mut page = self
             .conversation_repo
             .list_messages_page(user_id, conversation_id, &MessagePageParams { limit, direction })
             .await?;
+        if conversation.r#type == AgentType::Acp.serde_name() {
+            for (index, content) in self
+                .rows_with_injected_rules(user_id, &conversation, &page.items)
+                .await?
+            {
+                page.items[index].content = content;
+            }
+        }
 
         let mut compacted_count = 0usize;
         let mut total_original_content_bytes = 0usize;
@@ -5504,12 +5624,18 @@ fn strip_request_owner_user_id(extra: &mut serde_json::Value) {
     }
 }
 
-/// Only the fork API can write this lineage and its recorded HEAD.
-fn strip_request_fork_spec(extra: &mut serde_json::Value) {
-    if let Some(obj) = extra.as_object_mut()
-        && obj.remove("fork").is_some()
-    {
-        warn!("Ignoring client-supplied `extra.fork`");
+/// Drop what only the server writes: the lineage and recorded HEAD of the fork
+/// API, and the Aelix profile that `create` copies from the assistant. A client
+/// that could clear the profile before the first `session/new` would open the
+/// conversation without its restrictions.
+fn strip_request_server_fields(extra: &mut serde_json::Value) {
+    let Some(obj) = extra.as_object_mut() else {
+        return;
+    };
+    for key in ["fork", "aelix_profile"] {
+        if obj.remove(key).is_some() {
+            warn!(key, "Ignoring a client-supplied server field of conversation.extra");
+        }
     }
 }
 

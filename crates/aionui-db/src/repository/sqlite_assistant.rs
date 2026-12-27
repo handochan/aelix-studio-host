@@ -289,10 +289,12 @@ impl SqliteAssistantDefinitionRepository {
         Self { pool }
     }
 
+    /// `aelix_profile: None` keeps the stored profile, `Some(None)` clears it.
     async fn upsert_with_user_id(
         &self,
         user_id: Option<&str>,
         params: &UpsertAssistantDefinitionParams<'_>,
+        aelix_profile: Option<Option<&str>>,
     ) -> Result<AssistantDefinitionRow, DbError> {
         let now = now_ms();
 
@@ -306,9 +308,9 @@ impl SqliteAssistantDefinitionRepository {
                 default_permission_mode, default_permission_value,
                 default_thought_level_mode, default_thought_level_value,
                 default_skills_mode, default_skill_ids, custom_skill_names, default_disabled_builtin_skill_ids,
-                default_mcps_mode, default_mcp_ids,
+                default_mcps_mode, default_mcp_ids, aelix_profile,
                 created_at, updated_at, deleted_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
             ON CONFLICT(id) DO UPDATE SET
                 assistant_id = excluded.assistant_id,
                 source = excluded.source,
@@ -337,6 +339,7 @@ impl SqliteAssistantDefinitionRepository {
                 default_disabled_builtin_skill_ids = excluded.default_disabled_builtin_skill_ids,
                 default_mcps_mode = excluded.default_mcps_mode,
                 default_mcp_ids = excluded.default_mcp_ids,
+                aelix_profile = CASE WHEN ? THEN excluded.aelix_profile ELSE assistant_definitions.aelix_profile END,
                 updated_at = excluded.updated_at,
                 deleted_at = NULL
              WHERE assistant_definitions.user_id IS excluded.user_id",
@@ -370,8 +373,10 @@ impl SqliteAssistantDefinitionRepository {
         .bind(params.default_disabled_builtin_skill_ids)
         .bind(params.default_mcps_mode)
         .bind(params.default_mcp_ids)
+        .bind(aelix_profile.flatten())
         .bind(now)
         .bind(now)
+        .bind(aelix_profile.is_some())
         .execute(&self.pool)
         .await?;
 
@@ -774,14 +779,24 @@ impl IAssistantDefinitionRepository for SqliteAssistantDefinitionRepository {
         user_id: &str,
         params: &UpsertAssistantDefinitionParams<'_>,
     ) -> Result<AssistantDefinitionRow, DbError> {
-        self.upsert_with_user_id(Some(user_id), params).await
+        self.upsert_with_user_id(Some(user_id), params, None).await
+    }
+
+    async fn upsert_for_user_with_aelix_profile(
+        &self,
+        user_id: &str,
+        params: &UpsertAssistantDefinitionParams<'_>,
+        aelix_profile: Option<&str>,
+    ) -> Result<AssistantDefinitionRow, DbError> {
+        self.upsert_with_user_id(Some(user_id), params, Some(aelix_profile))
+            .await
     }
 
     async fn upsert_global(
         &self,
         params: &UpsertAssistantDefinitionParams<'_>,
     ) -> Result<AssistantDefinitionRow, DbError> {
-        self.upsert_with_user_id(None, params).await
+        self.upsert_with_user_id(None, params, None).await
     }
 
     async fn update_avatar_fields_preserving_deleted(
@@ -1057,6 +1072,43 @@ mod tests {
         .execute(db.pool())
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_the_profile_upsert_changes_a_stored_aelix_profile() {
+        let (definitions, _, _, _db) = setup_v2().await;
+        let profile = r#"{"name":"quiet","scope":"user","revision":"sha256:00"}"#;
+        let stored = |row: AssistantDefinitionRow| (row.name, row.aelix_profile);
+
+        let plain = definitions
+            .upsert_for_user(USER_A, &definition_params("u1", "Plain"))
+            .await
+            .unwrap();
+        assert_eq!(stored(plain), ("Plain".into(), None));
+        let quiet = definitions
+            .upsert_for_user_with_aelix_profile(USER_A, &definition_params("u1", "Quiet"), Some(profile))
+            .await
+            .unwrap();
+        assert_eq!(stored(quiet), ("Quiet".into(), Some(profile.into())));
+        let renamed = definitions
+            .upsert_for_user(USER_A, &definition_params("u1", "Renamed"))
+            .await
+            .unwrap();
+        assert_eq!(stored(renamed), ("Renamed".into(), Some(profile.into())));
+
+        // A deleted assistant still tells that it had one. Its ID starts afresh.
+        assert!(definitions.soft_delete_for_user(USER_A, "asstdef_u1", 5).await.unwrap());
+        let deleted = definitions
+            .get_by_assistant_id_including_deleted_for_user(USER_A, "u1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(deleted.aelix_profile.as_deref(), Some(profile));
+        let again = definitions
+            .upsert_for_user_with_aelix_profile(USER_A, &definition_params("u1", "Again"), None)
+            .await
+            .unwrap();
+        assert_eq!(stored(again), ("Again".into(), None));
     }
 
     fn params<'a>(id: &'a str, name: &'a str) -> CreateAssistantParams<'a> {

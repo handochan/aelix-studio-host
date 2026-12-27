@@ -582,3 +582,101 @@ async fn an_unreadable_reply_is_not_quoted() {
         writer.await.unwrap();
     }
 }
+
+/// A connection error can hold a URL with its query, a header value or what
+/// the server sent. The log names the cause instead.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_connection_logs_its_cause_not_its_text() {
+    use std::sync::{Arc, Mutex};
+
+    const CANARY: &str = "HOST90_MCP_CONNECT_CANARY";
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let stdio = |command: &str, script: &str| McpServerConfig {
+        transport: TransportType::Stdio,
+        command: Some(command.into()),
+        args: Some(vec!["-c".into(), script.replace("CANARY", CANARY)]),
+        env: None,
+        url: None,
+        headers: None,
+        deferred: None,
+        startup_timeout_ms: None,
+    };
+    let http = |url: String, authorization: String| McpServerConfig {
+        transport: TransportType::StreamableHttp,
+        url: Some(url),
+        headers: Some(HashMap::from([("authorization".into(), authorization)])),
+        ..stdio("unused", "")
+    };
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let unauthorized = format!("http://{}/mcp?token={CANARY}", peer.local_addr().unwrap());
+    let refusal = tokio::spawn(async move {
+        let (mut stream, _) = peer.accept().await.unwrap();
+        read_http_request(&mut stream).await;
+        stream
+            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    let mut slow = stdio("/bin/sh", "sleep 30; echo CANARY");
+    slow.startup_timeout_ms = Some(50);
+
+    for (config, kind) in [
+        (stdio(&format!("/nonexistent/{CANARY}"), ""), "not_started"),
+        (stdio("/bin/sh", "read -r _"), "server_closed"),
+        (stdio("/bin/sh", "read -r _; echo CANARY"), "malformed_reply"),
+        (
+            stdio(
+                "/bin/sh",
+                r#"read -r _; echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"CANARY"}}'"#,
+            ),
+            "json_rpc_-32001",
+        ),
+        (slow, "startup_timeout"),
+        (
+            http(format!("http://{closed}/mcp?token={CANARY}"), "ok".into()),
+            "request_failed",
+        ),
+        (http(unauthorized, "ok".into()), "http_status_401"),
+        (
+            http(format!("http://{closed}/mcp"), format!("{CANARY}\n")),
+            "invalid_header",
+        ),
+    ] {
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        let configs = HashMap::from([("server".to_owned(), config)]);
+        tokio::time::timeout(PEER_DEADLINE, McpManager::connect_all(&configs))
+            .await
+            .unwrap()
+            .unwrap();
+        drop(subscriber);
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(!log.contains(CANARY), "{log}");
+        assert!(
+            log.contains(&format!("mcp server connection failed server=server error_kind={kind}")),
+            "{kind}: {log}"
+        );
+    }
+    refusal.await.unwrap();
+}

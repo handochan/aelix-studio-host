@@ -2669,6 +2669,7 @@ fn word_creator_definition() -> AssistantDefinitionRow {
         created_at: 0,
         updated_at: 0,
         deleted_at: None,
+        aelix_profile: None,
     }
 }
 
@@ -3204,6 +3205,7 @@ async fn tc_create_team_prefers_assistant_avatar_over_backend_logo() {
             created_at: 0,
             updated_at: 0,
             deleted_at: None,
+            aelix_profile: None,
         },
     });
     let (svc, _team_repo, _task_manager, _conv_repo) = setup_with_factory_metadata_assistants_and_conversation_repo(
@@ -3274,6 +3276,7 @@ async fn tc_create_team_carries_assistant_identity_into_lead_conversation_extra(
             created_at: 0,
             updated_at: 0,
             deleted_at: None,
+            aelix_profile: None,
         },
     });
     let (svc, _team_repo, _task_manager, conv_repo) = setup_with_factory_metadata_assistants_and_conversation_repo(
@@ -3349,6 +3352,7 @@ async fn tc_create_team_derives_backend_from_assistant_when_backend_missing() {
             created_at: 0,
             updated_at: 0,
             deleted_at: None,
+            aelix_profile: None,
         },
     });
     let overlay_repo: Arc<dyn IAssistantOverlayRepository> = Arc::new(SingleAssistantOverlayRepo {
@@ -3435,6 +3439,7 @@ async fn tc_create_team_ignores_requested_backend_when_assistant_id_present() {
             created_at: 0,
             updated_at: 0,
             deleted_at: None,
+            aelix_profile: None,
         },
     });
     let overlay_repo: Arc<dyn IAssistantOverlayRepository> = Arc::new(SingleAssistantOverlayRepo {
@@ -4092,6 +4097,7 @@ async fn ta_add_agent_derives_backend_from_assistant_when_backend_missing() {
             created_at: 0,
             updated_at: 0,
             deleted_at: None,
+            aelix_profile: None,
         },
     });
     let overlay_repo: Arc<dyn IAssistantOverlayRepository> = Arc::new(SingleAssistantOverlayRepo {
@@ -4186,6 +4192,7 @@ async fn ta_add_agent_ignores_requested_backend_when_assistant_id_present() {
             created_at: 0,
             updated_at: 0,
             deleted_at: None,
+            aelix_profile: None,
         },
     });
     let overlay_repo: Arc<dyn IAssistantOverlayRepository> = Arc::new(SingleAssistantOverlayRepo {
@@ -6408,6 +6415,7 @@ async fn spawn_agent_in_session_succeeds_without_active_team_run() {
             created_at: 0,
             updated_at: 0,
             deleted_at: None,
+            aelix_profile: None,
         },
     });
     let overlay_repo: Arc<dyn IAssistantOverlayRepository> = Arc::new(SingleAssistantOverlayRepo {

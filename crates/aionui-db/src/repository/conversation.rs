@@ -201,6 +201,16 @@ pub trait IConversationRepository: Send + Sync {
         Err(DbError::Init("ACP transcript storage is unavailable".into()))
     }
 
+    /// Whether the user submitted exactly `text` in this conversation.
+    async fn acp_input_was_submitted(
+        &self,
+        _user_id: &str,
+        _conversation_id: &str,
+        _text: &str,
+    ) -> Result<bool, DbError> {
+        Err(DbError::Init("ACP transcript storage is unavailable".into()))
+    }
+
     /// Replace only the replay-owned display history using a complete projection.
     async fn apply_acp_transcript(
         &self,

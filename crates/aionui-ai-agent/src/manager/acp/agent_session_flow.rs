@@ -1,3 +1,4 @@
+use crate::capability::first_message_injector::{compose_injected_prefix, without_injected_rules};
 use crate::error::AgentError;
 use crate::manager::acp::AcpAgentManager;
 use crate::manager::acp::mode_normalize::agent_metadata_uses_meta_resume;
@@ -7,11 +8,12 @@ use crate::protocol::events::{
     TipsEventData,
 };
 use crate::protocol::send_error::AgentSendError;
+use crate::protocol::{session_instructions, session_profile};
 use crate::shared_kernel::SessionId as DomainSessionId;
 use crate::types::SendMessageData;
 use agent_client_protocol::schema::v1::{
-    AudioContent, AuthMethod, ContentBlock, ForkSessionRequest, ImageContent, LoadSessionRequest, PromptRequest,
-    PromptResponse, SessionId, StopReason, Usage, UsageUpdate,
+    AudioContent, AuthMethod, ContentBlock, ForkSessionRequest, ImageContent, LoadSessionRequest, Meta,
+    NewSessionRequest, PromptRequest, PromptResponse, SessionId, StopReason, Usage, UsageUpdate,
 };
 use aionui_api_types::{
     AELIX_EXPECTED_FORK_HEAD, AELIX_FORK_POINT, AgentSource, FORK_HEAD_CHANGED, FORK_POINT_UNAVAILABLE,
@@ -23,6 +25,7 @@ use tokio::sync::broadcast::error::TryRecvError;
 use super::agent::sdk_to_snake_value;
 use super::agent_close::STDERR_PEEK_LINES;
 use super::error_mapping::{AcpSendFailure, is_acp_session_not_found, is_missing_resumed_session};
+use super::hooks::injection_config;
 use super::legacy_session_model::LegacySessionModelState;
 use super::session::SessionNewPrelude;
 use tracing::warn;
@@ -157,6 +160,46 @@ impl AcpAgentManager {
         Ok(())
     }
 
+    /// The rules and skills as metadata for the request that opens a session,
+    /// when the agent takes them there. Otherwise `SessionNewPreludeHook` puts
+    /// the same block in front of the first prompt, where it becomes part of the
+    /// user's message in the agent's own history.
+    async fn session_instructions(&self) -> Option<Meta> {
+        if !session_instructions::offered(self.protocol.agent_capabilities().as_ref()) {
+            return None;
+        }
+        let block = compose_injected_prefix(&self.skill_manager, injection_config(&self.params)).await?;
+        let meta = session_instructions::request_meta(&block);
+        tracing::info!(
+            conversation_id = %self.params.conversation_id,
+            bytes = block.len(),
+            with_open_request = meta.is_some(),
+            "Composed the rules and skills of an ACP session"
+        );
+        meta
+    }
+
+    /// Every `session/new` of this conversation. With an Aelix profile it names
+    /// the profile or fails: a first open and a replacement of a lost session
+    /// are both refused rather than opened without it.
+    fn new_session_request(&self, meta: Option<Meta>) -> Result<NewSessionRequest, AgentError> {
+        let meta = match &self.params.config.aelix_profile {
+            Some(profile) => {
+                let capabilities = self.protocol.agent_capabilities();
+                Some(
+                    session_profile::require(meta, profile, capabilities.as_ref()).inspect_err(|_| {
+                        warn!(
+                            conversation_id = %self.params.conversation_id,
+                            "The agent takes no Aelix profile at session start; not opening the session without it"
+                        );
+                    })?,
+                )
+            }
+            None => meta,
+        };
+        Ok(self.params.new_session_request().meta(meta))
+    }
+
     /// Establish a fresh ACP session (session/new) and apply desired
     /// mode/model/config via reconcile. Does NOT send a prompt and
     /// does NOT emit Start/Finish — callers wrap that around if needed.
@@ -167,7 +210,9 @@ impl AcpAgentManager {
     }
 
     async fn open_fresh_session(&self, stale_session_id: Option<&str>) -> Result<String, AgentError> {
-        let req = self.params.new_session_request();
+        let instructions = self.session_instructions().await;
+        let has_instructions = instructions.is_some();
+        let req = self.new_session_request(instructions)?;
         let (session_response, legacy_models) = self.protocol.new_session(req).await?;
 
         let sid = session_response.session_id.to_string();
@@ -190,6 +235,7 @@ impl AcpAgentManager {
             // Mark that the next prompt should carry the first-prompt prelude
             // (preset_context + skill index). Consumed by SessionNewPreludeHook.
             session.mark_pending_session_new_prelude();
+            session.set_session_instructions(has_instructions);
             self.commit_session_changes(&mut session).await;
         }
         self.emit_snapshot_events().await;
@@ -271,7 +317,7 @@ impl AcpAgentManager {
             claude_code.insert("options".into(), Value::Object(options));
             meta.insert("claudeCode".into(), Value::Object(claude_code));
 
-            let req = self.params.new_session_request().meta(meta);
+            let req = self.new_session_request(Some(meta))?;
             let (new_response, legacy_models) = match self.protocol.new_session(req).await {
                 Ok(r) => r,
                 Err(e) if is_missing_resumed_session(&e, session_id) => {
@@ -329,7 +375,10 @@ impl AcpAgentManager {
         };
 
         if supports_load {
-            let mut load_req = LoadSessionRequest::new(SessionId::new(session_id), &self.params.workspace.path);
+            let instructions = self.session_instructions().await;
+            let has_instructions = instructions.is_some();
+            let mut load_req =
+                LoadSessionRequest::new(SessionId::new(session_id), &self.params.workspace.path).meta(instructions);
             if !self.params.mcp_servers.is_empty() {
                 load_req = load_req.mcp_servers(self.params.mcp_servers.clone());
             }
@@ -362,6 +411,7 @@ impl AcpAgentManager {
                 }
                 session.apply_restored_configuration(load_response.modes, load_response.config_options);
                 session.set_session_id(DomainSessionId::new(session_id.to_owned()));
+                session.set_session_instructions(has_instructions);
                 if pending_prelude {
                     session.mark_deferred_aelix_prelude();
                 }
@@ -386,7 +436,11 @@ impl AcpAgentManager {
 
         // Legacy path: backend advertised neither claude-meta-resume nor
         // session/load. Seed the aggregate with the stored id and let the
-        // caller prompt — matches pre-refactor behaviour.
+        // caller prompt — matches pre-refactor behaviour. Nothing would tell
+        // such an agent which Aelix profile the session runs under.
+        if self.params.config.aelix_profile.is_some() {
+            return Err(session_profile::unenforceable().into());
+        }
         let pending_prelude = self.restore_deferred_prelude(session_id, session_id).await?;
         {
             let mut session = self.session.write().await;
@@ -433,6 +487,8 @@ impl AcpAgentManager {
             )));
         };
 
+        let mut meta = self.session_instructions().await;
+        let has_instructions = meta.is_some();
         let mut req = ForkSessionRequest::new(
             SessionId::new(fork.parent_session_id.as_str()),
             &self.params.workspace.path,
@@ -454,19 +510,17 @@ impl AcpAgentManager {
             }
             let point = serde_json::to_value(point)
                 .map_err(|error| AgentError::internal(format!("Failed to serialize the fork point: {error}")))?;
-            req = req.meta(serde_json::Map::from_iter([(AELIX_FORK_POINT.to_owned(), point)]));
+            meta.get_or_insert_default().insert(AELIX_FORK_POINT.to_owned(), point);
         } else if requires_head || is_aelix || fork.expected_native_head.is_some() {
             let expected = fork
                 .expected_native_head
                 .as_ref()
                 .filter(|value| requires_head && !value.is_empty())
                 .ok_or_else(|| AgentError::conflict("FORK_HEAD_UNAVAILABLE: no common native HEAD reference"))?;
-            req = req.meta(serde_json::Map::from_iter([(
-                AELIX_EXPECTED_FORK_HEAD.to_owned(),
-                Value::String(expected.clone()),
-            )]));
+            meta.get_or_insert_default()
+                .insert(AELIX_EXPECTED_FORK_HEAD.to_owned(), Value::String(expected.clone()));
         }
-        let fork_response = match self.protocol.fork_session(req).await {
+        let fork_response = match self.protocol.fork_session(req.meta(meta)).await {
             Ok(r) => r,
             Err(e) if is_acp_session_not_found(&e) => {
                 // NOT rebuild_after_session_not_found: an initial fork must not
@@ -495,6 +549,7 @@ impl AcpAgentManager {
                 session.apply_advertised_config_options(config_options);
             }
             session.set_session_id(DomainSessionId::new(new_sid.clone()));
+            session.set_session_instructions(has_instructions);
             self.commit_session_changes(&mut session).await;
         }
         self.emit_snapshot_events().await;
@@ -546,7 +601,7 @@ impl AcpAgentManager {
                 return Ok(());
             }
         }
-        let rows = match super::transcript_display::project(snapshot, conversation_id) {
+        let mut rows = match super::transcript_display::project(snapshot, conversation_id) {
             Ok(rows) => rows,
             Err(reason) => {
                 warn!(
@@ -556,24 +611,35 @@ impl AcpAgentManager {
                 return Ok(());
             }
         };
+        let store_error = |_: DbError| {
+            tracing::error!(conversation_id, "Failed to store ACP transcript replay");
+            AgentError::internal("Could not store session history")
+        };
+        let user_id = &self.params.user_id;
+        let preset_context = self.params.preset_context.as_deref();
+        for row in &mut rows {
+            let changed = without_injected_rules(repo.as_ref(), user_id, preset_context, &row.message)
+                .await
+                .map_err(store_error)?;
+            if let Some(content) = changed {
+                row.message.content = content;
+            }
+        }
         match repo
-            .apply_acp_transcript(&self.params.user_id, conversation_id, session_id, rows)
+            .apply_acp_transcript(user_id, conversation_id, session_id, rows)
             .await
+            .map_err(store_error)?
         {
-            Ok(aionui_db::AcpTranscriptApply::Applied { displayed, archived }) => {
+            aionui_db::AcpTranscriptApply::Applied { displayed, archived } => {
                 tracing::info!(conversation_id, displayed, archived, "Applied ACP transcript replay");
             }
-            Ok(aionui_db::AcpTranscriptApply::UnidentifiedHiddenInput) => {
+            aionui_db::AcpTranscriptApply::UnidentifiedHiddenInput => {
                 tracing::info!(
                     conversation_id,
                     "Kept stored ACP history because a hidden input lacks a native receipt"
                 );
             }
-            Ok(aionui_db::AcpTranscriptApply::Unchanged | aionui_db::AcpTranscriptApply::DisplayReset) => {}
-            Err(_) => {
-                tracing::error!(conversation_id, "Failed to store ACP transcript replay");
-                return Err(AgentError::internal("Could not store session history"));
-            }
+            aionui_db::AcpTranscriptApply::Unchanged | aionui_db::AcpTranscriptApply::DisplayReset => {}
         }
         Ok(())
     }

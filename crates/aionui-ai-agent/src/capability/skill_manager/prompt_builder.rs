@@ -1,5 +1,9 @@
 use super::{SkillDefinition, SkillIndex};
 
+const RULES_OPENING: &str = "[Assistant Rules]";
+const RULES_CLOSING: &str = "[/Assistant Rules]";
+const SKILLS_HEADING: &str = "## Available Skills";
+
 /// Per-skill description budget, in CHARS.
 ///
 /// The injection block was measured at roughly 1545 characters with a SINGLE
@@ -45,7 +49,7 @@ pub fn build_skills_index_text(skills: &[SkillIndex]) -> String {
     ordered.sort_by(|a, b| a.name.cmp(&b.name));
 
     let mut lines = Vec::with_capacity(ordered.len() + 5);
-    lines.push("## Available Skills".to_string());
+    lines.push(SKILLS_HEADING.to_string());
     lines.push(String::new());
     for skill in ordered {
         lines.push(format!(
@@ -113,7 +117,7 @@ pub fn prepare_first_message_with_skills_index(
     let has_rules = !index_text.is_empty() || preset_context.is_some();
 
     if has_rules {
-        parts.push("[Assistant Rules]".to_string());
+        parts.push(RULES_OPENING.to_string());
 
         if let Some(ctx) = preset_context
             && !ctx.is_empty()
@@ -125,12 +129,33 @@ pub fn prepare_first_message_with_skills_index(
             parts.push(index_text);
         }
 
-        parts.push("[/Assistant Rules]".to_string());
+        parts.push(RULES_CLOSING.to_string());
         parts.push(String::new());
     }
 
     parts.push(content.to_string());
     parts.join("\n")
+}
+
+/// The content behind the block that [`prepare_first_message_with_skills_index`]
+/// put in front of a message, or `None` when `text` does not start with one.
+///
+/// Only the block of a conversation with this `preset_context` matches: that
+/// context, a skills index, or both. Rules-shaped text with anything else in it
+/// was written by someone else, such as a user who pasted an example.
+pub(crate) fn content_after_injected_rules<'a>(text: &'a str, preset_context: Option<&str>) -> Option<&'a str> {
+    let preset_context = preset_context.filter(|ctx| !ctx.is_empty());
+    let mut rest = text.strip_prefix(RULES_OPENING)?.strip_prefix('\n')?;
+    if let Some(ctx) = preset_context {
+        rest = rest.strip_prefix(ctx)?.strip_prefix('\n')?;
+    }
+    if rest.starts_with(&format!("{SKILLS_HEADING}\n\n- **")) {
+        let closing = rest.find(&format!("\n{RULES_CLOSING}\n\n"))?;
+        rest = &rest[closing + 1..];
+    } else if preset_context.is_none() {
+        return None;
+    }
+    rest.strip_prefix(RULES_CLOSING)?.strip_prefix("\n\n")
 }
 
 /// Build system instructions with skills index only (for Gemini index-only mode).
@@ -343,6 +368,61 @@ mod tests {
         assert!(result.contains("[Assistant Rules]"));
         assert!(result.contains("Rules here."));
         assert!(result.ends_with("Hello"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Finding the content behind the injected block
+    // -----------------------------------------------------------------------
+
+    /// tests/fixtures/aelix-context-controls.json in aelix-studio.
+    const PASTED: &str =
+        "[Assistant Rules]\nExample configuration for discussion.\n[/Assistant Rules]\n\n/compact example notes";
+
+    #[test]
+    fn content_after_injected_rules_reads_back_every_block_the_host_composes() {
+        let skills = [SkillIndex {
+            name: "cron".into(),
+            description: "Schedule stuff".into(),
+        }];
+        let quoting = "Quote this:\n[/Assistant Rules]\n\n## Available Skills\n\nas is";
+        for content in ["Hello", "", "\n[/Assistant Rules]\n\ntail", PASTED] {
+            for (skills, context) in [
+                (&skills[..], None),
+                (&skills[..], Some("Rule A")),
+                (&skills[..], Some(quoting)),
+                (&[], Some("Rule A")),
+                (&[], Some(quoting)),
+            ] {
+                let message = prepare_first_message_with_skills_index(content, skills, context);
+                assert_eq!(
+                    content_after_injected_rules(&message, context),
+                    Some(content),
+                    "{message:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn content_after_injected_rules_leaves_other_text_alone() {
+        let of_another_conversation = prepare_first_message_with_skills_index("Hello", &[], Some("Rule B"));
+        for text in [
+            "Hello",
+            PASTED,
+            &format!("Look: {PASTED}"),
+            &of_another_conversation,
+            "[Assistant Rules]\n[/Assistant Rules]\n\nHello",
+            "[Assistant Rules]\n## Available Skills\n\n- **cron**: never closed",
+            "[Assistant Rules]\n## Available Skills are listed elsewhere.\n[/Assistant Rules]\n\nHello",
+        ] {
+            for context in [None, Some(""), Some("Rule A")] {
+                assert_eq!(
+                    content_after_injected_rules(text, context),
+                    None,
+                    "{context:?}: {text:?}"
+                );
+            }
+        }
     }
 
     // -----------------------------------------------------------------------

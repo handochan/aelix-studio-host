@@ -9,6 +9,8 @@ use serde_json::Value;
 
 pub(crate) const META: &str = "aelix/transcript";
 pub(crate) const CAPABILITY: &str = "aelix/transcriptCapability";
+/// What a replay shows for each image of a stored message.
+pub(crate) const IMAGE_PLACEHOLDER: &str = "[Image omitted from recovered history.]";
 const SETTLED: &str = "_aelix/transcript/settled";
 // ACP bounds native and adapter updates separately. Also bound the staging
 // overhead from wire envelopes and tool metadata on the Host side.
@@ -390,7 +392,7 @@ impl TranscriptCapture {
             }
         }
         let mut expected_text = text.join("\n\n");
-        expected_text.push_str(&"[Image omitted from recovered history.]".repeat(images));
+        expected_text.push_str(&IMAGE_PLACEHOLDER.repeat(images));
         CaptureGuard::start(
             &self.hidden,
             session.clone(),

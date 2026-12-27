@@ -1,7 +1,9 @@
-//! Session startup refusal data from aelix-acp@31928497.
+//! Session startup refusal data from aelix-acp@31928497, with the reselection
+//! `detail` from aelix-acp@2fca8d21.
 
 use std::sync::LazyLock;
 
+use aionui_api_types::AelixProfileRef;
 use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::Value;
@@ -14,6 +16,12 @@ enum Refusal {
     },
     ProfileReselectionRequired {
         reason: String,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present_string"
+        )]
+        detail: Option<String>,
         #[serde(deserialize_with = "object")]
         recovery: Recovery,
     },
@@ -47,16 +55,8 @@ struct Recovery {
 #[derive(Deserialize, Serialize)]
 #[serde(untagged)]
 enum OriginalProfile {
-    Ref(#[serde(deserialize_with = "object")] ProfileRef),
+    Ref(#[serde(deserialize_with = "object")] AelixProfileRef),
     Missing(()),
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct ProfileRef {
-    name: String,
-    scope: String,
-    revision: String,
 }
 
 pub(super) fn is_kind(kind: &str) -> bool {
@@ -85,7 +85,11 @@ pub(super) fn from_public_value(data: &Value) -> Option<Value> {
 fn project(refusal: Refusal, on_wire: bool) -> Option<Value> {
     let valid = match &refusal {
         Refusal::ProfileUnavailable { profile } => valid_profile_name(profile),
-        Refusal::ProfileReselectionRequired { reason, recovery } => {
+        Refusal::ProfileReselectionRequired {
+            reason,
+            detail,
+            recovery,
+        } => {
             // runtime/profile_reselection.py and runtime/studio_resources.py
             matches!(
                 reason.as_str(),
@@ -96,13 +100,14 @@ fn project(refusal: Refusal, on_wire: bool) -> Option<Value> {
                     | "invalid-record"
                     | "guard-unavailable"
                     | "outcome-unknown"
-            ) && recovery.action == "restore-original-and-reopen"
+            )
+                // runtime/manual_approval.py: ACP could not send a card at all.
+                && detail
+                    .as_deref()
+                    .is_none_or(|detail| detail == "undisplayable-change" && reason == "unanswered")
+                && recovery.action == "restore-original-and-reopen"
                 && match &recovery.original {
-                    OriginalProfile::Ref(profile) => {
-                        valid_profile_name(&profile.name)
-                            && matches!(profile.scope.as_str(), "bundled" | "user" | "project")
-                            && valid_revision(&profile.revision)
-                    }
+                    OriginalProfile::Ref(profile) => profile.is_valid() && valid_profile_name(&profile.name),
                     OriginalProfile::Missing(()) => reason == "invalid-record",
                 }
         }
@@ -150,15 +155,6 @@ pub(super) fn valid_profile_name(name: &str) -> bool {
         && !matches!(name, "." | ".." | "--none")
         && !name.contains(['/', '\\', ':'])
         && !UNSAFE_NAME.is_match(name)
-}
-
-fn valid_revision(revision: &str) -> bool {
-    revision.strip_prefix("sha256:").is_some_and(|hash| {
-        hash.len() == 64
-            && hash
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    })
 }
 
 // src/aelix_acp/runtime/managed_extensions.py: IDENTIFIER.
@@ -243,6 +239,50 @@ mod tests {
             assert_eq!(from_wire(&data.to_string()), None, "{name:?}");
             assert_eq!(from_public_value(&data), None, "{name:?}");
         }
+    }
+
+    #[test]
+    fn an_undisplayable_change_keeps_its_recovery() {
+        // aelix-acp@2fca8d21/tests/fixtures/acp-manual-approval-v1.json: undisplayableLoad.data
+        let data = json!({
+            "kind": "profile_reselection_required",
+            "reason": "unanswered",
+            "detail": "undisplayable-change",
+            "recovery": {
+                "action": "restore-original-and-reopen",
+                "original": {
+                    "name": "quiet",
+                    "scope": "user",
+                    "revision": "sha256:1db1f5963ef9139b31457b3d0d9ca7cf56ccda47688c029724745b86195f0c2a"
+                }
+            }
+        });
+        assert_eq!(from_wire(&data.to_string()), Some(data.clone()));
+        assert_eq!(from_public_value(&data), Some(data.clone()));
+
+        let with = |field: &str, value: Value| {
+            let mut data = data.clone();
+            data[field] = value;
+            data
+        };
+        for refused in [
+            with("detail", json!("another-detail")),
+            with("detail", json!("")),
+            with("detail", Value::Null),
+            with("detail", json!(["undisplayable-change"])),
+            with("reason", json!("declined")),
+            with("reason", json!("invalid-record")),
+        ] {
+            assert_eq!(from_wire(&refused.to_string()), None, "{refused}");
+            assert_eq!(from_public_value(&refused), None, "{refused}");
+        }
+        let repeated = data.to_string().replacen(
+            r#""detail":"undisplayable-change""#,
+            r#""detail":"undisplayable-change","detail":"undisplayable-change""#,
+            1,
+        );
+        assert_eq!(repeated.matches("undisplayable-change").count(), 2);
+        assert_eq!(from_wire(&repeated), None);
     }
 
     #[test]

@@ -33,7 +33,7 @@ impl StdioTransport {
 
         let mut child = cmd
             .spawn()
-            .map_err(|e| McpError::Transport(format!("Failed to spawn '{}': {}", command, e)))?;
+            .map_err(|e| McpError::connection("not_started", format!("Failed to spawn '{}': {}", command, e)))?;
 
         let stdin = child
             .stdin
@@ -92,18 +92,24 @@ impl StdioTransport {
                 .map_err(|e| McpError::Transport(format!("Read from stdout failed: {}", e)))?;
 
             if bytes_read == 0 {
-                return Err(McpError::Transport("Child process stdout closed".into()));
+                return Err(McpError::connection(
+                    "server_closed",
+                    "Child process stdout closed".into(),
+                ));
             }
 
             let trimmed = line.trim();
             if !trimmed.is_empty() {
                 // Name the place, not the content: serde quotes values as well.
                 let response: JsonRpcResponse = serde_json::from_str(trimmed).map_err(|e| {
-                    McpError::Transport(format!(
-                        "Failed to parse JSON-RPC response: {} bytes, error at column {}",
-                        trimmed.len(),
-                        e.column()
-                    ))
+                    McpError::connection(
+                        "malformed_reply",
+                        format!(
+                            "Failed to parse JSON-RPC response: {} bytes, error at column {}",
+                            trimmed.len(),
+                            e.column()
+                        ),
+                    )
                 })?;
                 return Ok(response);
             }

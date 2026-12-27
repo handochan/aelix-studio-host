@@ -91,6 +91,9 @@ pub struct AcpSession {
     /// One-shot first-prompt injection, set on session/new or restored for an
     /// Aelix session whose initial /compact deferred delivery.
     pending_session_new_prelude: Option<SessionNewPrelude>,
+    /// The request that opened the session carried the rules and skills, so no
+    /// prompt has to.
+    session_instructions: bool,
     /// Why the session most recently terminated, if at all.
     ///
     /// Lifecycle (see also `CloseReason` doc comment):
@@ -150,6 +153,7 @@ impl AcpSession {
             session_id: None,
             opened: false,
             pending_session_new_prelude: None,
+            session_instructions: false,
             desired: Desired {
                 mode_id: initial_mode,
                 model_id: initial_model,
@@ -270,6 +274,14 @@ impl AcpSession {
 
     pub(super) fn pending_session_new_prelude(&self) -> Option<SessionNewPrelude> {
         self.pending_session_new_prelude
+    }
+
+    pub(super) fn set_session_instructions(&mut self, sent: bool) {
+        self.session_instructions = sent;
+    }
+
+    pub(super) fn has_session_instructions(&self) -> bool {
+        self.session_instructions
     }
 
     /// Consume the prelude flag. Returns `true` exactly once after

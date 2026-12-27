@@ -128,6 +128,11 @@ impl TeamSessionService {
                 .flatten()
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty());
+            // An Aelix profile can bring its own model, which any default here
+            // would replace. An empty id leaves the choice to the agent.
+            if definition.aelix_profile.is_some() {
+                return Ok((backend, requested_model.or(fixed_model).unwrap_or_default()));
+            }
             let backend_default_model = self.default_model_for_backend(user_id, &backend).await;
             let model = requested_model
                 .or(fixed_model)
@@ -876,6 +881,7 @@ mod tests {
             created_at: 0,
             updated_at: 0,
             deleted_at: None,
+            aelix_profile: None,
         }
     }
 
@@ -1163,6 +1169,7 @@ mod tests {
                     created_at: 0,
                     updated_at: 0,
                     deleted_at: None,
+                    aelix_profile: None,
                 },
             }),
             Arc::new(SingleAssistantOverlayRepo {
@@ -1195,5 +1202,36 @@ mod tests {
 
         assert_eq!(backend, "aionrs");
         assert_eq!(model, "gpt-5-mini");
+    }
+
+    #[tokio::test]
+    async fn a_spawned_assistant_with_an_aelix_profile_gets_no_default_model() {
+        let definition = |profile: Option<&str>, fixed_model: Option<&str>| AssistantDefinitionRow {
+            aelix_profile: profile.map(Into::into),
+            default_model_mode: if fixed_model.is_some() { "fixed" } else { "auto" }.into(),
+            default_model_value: fixed_model.map(Into::into),
+            ..assistant_definition("reviewer", "builtin-aelix")
+        };
+        let quiet = Some(r#"{"name":"quiet"}"#);
+        for (definition, requested_model, expected) in [
+            (definition(None, None), None, "caller-model"),
+            (definition(quiet, None), None, ""),
+            (definition(quiet, Some("fixed-model")), None, "fixed-model"),
+            (
+                definition(quiet, Some("fixed-model")),
+                Some("asked-model"),
+                "asked-model",
+            ),
+        ] {
+            let svc = service_with_selectable_catalog(
+                vec![team_assistant_entry("reviewer", "Reviewer", "aelix")],
+                vec![definition],
+            );
+            let resolved = svc
+                .resolve_spawn_backend_and_model("user1", Some("reviewer"), requested_model, "aelix", "caller-model")
+                .await
+                .unwrap();
+            assert_eq!(resolved, ("aelix".to_owned(), expected.to_owned()));
+        }
     }
 }

@@ -7,44 +7,51 @@
 
 use crate::capability::first_message_injector::{InjectionConfig, inject_first_message_prefix};
 use crate::capability::prompt_pipeline::{PreSendHook, PromptCtx};
+use crate::factory::acp_assembler::AcpSessionParams;
 use crate::protocol::events::AgentStreamEvent;
 use aionui_api_types::AcpPromptHookWarningPayload;
 
+/// The rules and skills a session of this conversation starts with, whichever
+/// way they reach the agent.
+pub(super) fn injection_config(params: &AcpSessionParams) -> InjectionConfig<'_> {
+    InjectionConfig {
+        user_id: &params.user_id,
+        preset_context: params.preset_context.as_deref(),
+        skills: &params.config.skills,
+        // Read from `skill_delivery`, not `native_skills_dirs`. The old
+        // signal meant "declares a workspace skills directory", which is not
+        // the same as "can discover skills", and it is the field this
+        // refactor retires from delivery decisions entirely.
+        //
+        // A missing declaration falls to `injected`: the safe default, since
+        // an unprobed vendor getting the index still works while one wrongly
+        // marked layer-1 would get no skills at all.
+        delivery_mode: params
+            .metadata
+            .skill_delivery
+            .as_ref()
+            .map(|delivery| delivery.mode.clone())
+            .unwrap_or(aionui_api_types::SkillDeliveryMode::Injected),
+    }
+}
+
+/// Puts the rules and skills in front of the first ordinary prompt, unless the
+/// request that opened the session already carried them.
 #[derive(Default)]
 pub struct SessionNewPreludeHook;
 
 #[async_trait::async_trait]
 impl PreSendHook for SessionNewPreludeHook {
     async fn pre_send(&self, ctx: &mut PromptCtx<'_>, prompt: String) -> String {
-        if !ctx.session.take_pending_session_new_prelude() {
+        if !ctx.session.take_pending_session_new_prelude() || ctx.session.has_session_instructions() {
             return prompt;
         }
-
-        let metadata = &ctx.params.metadata;
-        let config = InjectionConfig {
-            user_id: &ctx.params.user_id,
-            preset_context: ctx.params.preset_context.as_deref(),
-            skills: &ctx.params.config.skills,
-            // Read from `skill_delivery`, not `native_skills_dirs`. The old
-            // signal meant "declares a workspace skills directory", which is not
-            // the same as "can discover skills", and it is the field this
-            // refactor retires from delivery decisions entirely.
-            //
-            // A missing declaration falls to `injected`: the safe default, since
-            // an unprobed vendor getting the index still works while one wrongly
-            // marked layer-1 would get no skills at all.
-            delivery_mode: metadata
-                .skill_delivery
-                .as_ref()
-                .map(|delivery| delivery.mode.clone())
-                .unwrap_or(aionui_api_types::SkillDeliveryMode::Injected),
-        };
 
         // inject_first_message_prefix currently swallows I/O errors and
         // downgrades internally; any failure surfaces as an unchanged
         // prompt. Wrap a catch_unwind-style boundary so once we add
         // explicit failure signalling, this hook stays the policy owner.
-        inject_first_message_prefix(&prompt, ctx.skill_manager, config).await
+        inject_first_message_prefix(&prompt, ctx.skill_manager, injection_config(ctx.params)).await
     }
 }
 

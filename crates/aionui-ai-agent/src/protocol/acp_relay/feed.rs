@@ -1,0 +1,178 @@
+//! Agent notifications of one live binding, relayed to subscribed sockets.
+//! The Host reads the envelope only; the payload crosses unread.
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use aionui_realtime::{ConnectionId, ScopedFeed, ScopedQueue, SubscribeError};
+use serde_json::{Value, json};
+use tokio::time::Instant;
+
+use super::inbound::json as peer_json;
+use super::{EXT_FRAME_LIMIT, RelayConnection, RelayError, valid_json_bounds};
+
+const PER_SECOND: f64 = 30.0;
+const BURST: f64 = 60.0;
+
+pub(super) struct ExtensionFeed {
+    conversation: String,
+    binding: String,
+    sockets: Arc<ScopedFeed>,
+    /// Remaining frames and when they were last counted.
+    budget: Mutex<(f64, Instant)>,
+}
+
+impl ExtensionFeed {
+    pub(super) fn new(conversation: &str, binding: &str) -> Self {
+        let resync = json!({"name":"conversation.acpExtensionError","data":{
+            "conversationId":conversation, "bindingId":binding, "code":"EXT_RESYNC_REQUIRED"
+        }});
+        Self {
+            conversation: conversation.into(),
+            binding: binding.into(),
+            sockets: ScopedFeed::new(conversation, resync.to_string()),
+            budget: Mutex::new((BURST, Instant::now())),
+        }
+    }
+
+    fn subscribe(&self, conn: ConnectionId, queue: &Arc<ScopedQueue>) -> Result<(), SubscribeError> {
+        self.sockets.subscribe(conn, queue, |sequence| {
+            json!({"name":"conversation.acpExtensionsSubscribed","data":{
+                "conversationId":self.conversation, "bindingId":self.binding, "relaySeq":sequence
+            }})
+            .to_string()
+        })
+    }
+
+    /// Relay one frame. `false` when the binding exceeded its rate: the frame
+    /// is lost, so every subscription has to resynchronize.
+    fn relay(&self, method: &str, payload: Value) -> bool {
+        if !self.charge() {
+            self.sockets.resync("rate");
+            return false;
+        }
+        self.sockets.publish_next(|sequence| {
+            json!({"name":"conversation.acpExtension","data":{
+                "conversationId":self.conversation, "bindingId":self.binding, "relaySeq":sequence,
+                "method":method, "payload":payload
+            }})
+            .to_string()
+        });
+        true
+    }
+
+    fn charge(&self) -> bool {
+        let mut budget = self.budget.lock().unwrap();
+        let now = Instant::now();
+        let left = (budget.0 + now.duration_since(budget.1).as_secs_f64() * PER_SECOND).min(BURST);
+        let admitted = left >= 1.0;
+        *budget = (if admitted { left - 1.0 } else { left }, now);
+        admitted
+    }
+
+    pub(super) fn close(&self) {
+        self.sockets.close();
+    }
+}
+
+impl RelayConnection {
+    /// Register one socket under the live binding and queue its ACK.
+    pub(crate) fn subscribe(
+        &self,
+        binding: &str,
+        conn: ConnectionId,
+        queue: &Arc<ScopedQueue>,
+    ) -> Result<(), RelayError> {
+        let session = self.session.lock().unwrap();
+        if !session.open {
+            return Err(RelayError::NoLiveTask);
+        }
+        let live = session.binding.as_ref().ok_or(RelayError::Unavailable)?;
+        if live.id != binding {
+            return Err(RelayError::StaleBinding);
+        }
+        let feed = live.feed.as_ref().ok_or(RelayError::Unavailable)?;
+        feed.subscribe(conn, queue).map_err(|error| match error {
+            SubscribeError::Closed => RelayError::StaleBinding,
+            SubscribeError::TooMany => RelayError::RateLimited,
+        })
+    }
+
+    /// Release one socket. A replaced binding has released it already.
+    pub(crate) fn unsubscribe(&self, binding: &str, conn: ConnectionId) {
+        let session = self.session.lock().unwrap();
+        if let Some(live) = session.binding.as_ref().filter(|live| live.id == binding)
+            && let Some(feed) = &live.feed
+        {
+            feed.sockets.unsubscribe(conn);
+        }
+    }
+
+    /// Relay an agent notification of the extension namespace. `false` when it
+    /// was refused. A frame of the live binding that cannot be relayed whole
+    /// is a gap in the sequence, so subscribers have to resynchronize. A frame
+    /// of another binding belongs to a retired generation and leaves no trace.
+    pub(super) fn relay_notification(
+        &self,
+        raw: &str,
+        fields: &BTreeMap<String, &str>,
+        version: Option<&str>,
+        method: &str,
+    ) -> bool {
+        // A line can be long, and other requests wait for the session lock.
+        // Read everything before taking it.
+        let params = fields
+            .get("params")
+            .and_then(|params| peer_json::fields(params))
+            .unwrap_or_default();
+        let scope = |name: &str| {
+            params
+                .get(name)
+                .and_then(|value| serde_json::from_str::<String>(value).ok())
+        };
+        let (session_id, binding) = (scope("sessionId"), scope("bindingId"));
+        let whole = version == Some("2.0")
+            && fields.len() == 3
+            && params.len() == 3
+            && session_id.is_some()
+            && binding.is_some()
+            && raw.len() <= EXT_FRAME_LIMIT
+            && valid_json_bounds(raw.as_bytes());
+        let payload = params
+            .get("payload")
+            .filter(|_| whole)
+            .and_then(|payload| peer_json::value(payload));
+
+        // The lock orders the frame with a replacement of the binding.
+        let session = self.session.lock().unwrap();
+        let Some(live) = &session.binding else { return true };
+        let Some(feed) = &live.feed else { return true };
+        if !live.methods.notifications.iter().any(|known| known == method)
+            || session_id.as_deref().is_some_and(|id| id != live.session.0.as_ref())
+            || binding.as_deref().is_some_and(|id| id != live.id)
+        {
+            return false;
+        }
+        match payload {
+            Some(payload) => feed.relay(method, payload),
+            None => {
+                feed.sockets.resync("frame not relayed whole");
+                false
+            }
+        }
+    }
+
+    /// Input that cannot be read, or a request under a notification's name,
+    /// may have been a relayed frame.
+    pub(super) fn notification_gap(&self, method: Option<&str>) {
+        let session = self.session.lock().unwrap();
+        if let Some(live) = &session.binding
+            && let Some(feed) = &live.feed
+            && method.is_none_or(|method| live.methods.notifications.iter().any(|known| known == method))
+        {
+            feed.sockets.resync("unreadable input");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

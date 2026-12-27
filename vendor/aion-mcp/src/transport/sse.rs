@@ -33,9 +33,10 @@ impl SseTransport {
         let mut header_map = HeaderMap::new();
         for (k, v) in headers {
             let name = reqwest::header::HeaderName::from_bytes(k.as_bytes())
-                .map_err(|e| McpError::Transport(format!("Invalid header name '{}': {}", k, e)))?;
-            let value = HeaderValue::from_str(v)
-                .map_err(|e| McpError::Transport(format!("Invalid header value '{}': {}", v, e)))?;
+                .map_err(|e| McpError::connection("invalid_header", format!("Invalid header name '{}': {}", k, e)))?;
+            let value = HeaderValue::from_str(v).map_err(|e| {
+                McpError::connection("invalid_header", format!("Invalid value of header '{}': {}", k, e))
+            })?;
             header_map.insert(name, value);
         }
 
@@ -48,13 +49,10 @@ impl SseTransport {
             .header("Accept", "text/event-stream")
             .send()
             .await
-            .map_err(|e| McpError::Transport(format!("SSE connection failed: {}", e)))?;
+            .map_err(|e| McpError::connection("request_failed", format!("SSE connection failed: {}", e)))?;
 
         if !response.status().is_success() {
-            return Err(McpError::Transport(format!(
-                "SSE connection returned status: {}",
-                response.status()
-            )));
+            return Err(McpError::http_status("SSE connection", response.status()));
         }
 
         let responses = SseResponses::default();
@@ -137,12 +135,9 @@ impl McpTransport for SseTransport {
             let response = request
                 .send()
                 .await
-                .map_err(|e| McpError::Transport(format!("POST request failed: {e}")))?;
+                .map_err(|e| McpError::connection("request_failed", format!("POST request failed: {e}")))?;
             if !response.status().is_success() {
-                return Err(McpError::Transport(format!(
-                    "POST returned status: {}",
-                    response.status()
-                )));
+                return Err(McpError::http_status("POST", response.status()));
             }
             Ok(())
         };

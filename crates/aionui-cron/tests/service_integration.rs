@@ -2821,6 +2821,46 @@ async fn create_for_conversation_helper_uses_codex_canonical_full_auto_mode_from
     assert_eq!(config.mode.as_deref(), Some("agent-full-access"));
 }
 
+/// Without its assistant, a conversation leaves only its agent to schedule, or
+/// the default assistant. Neither has the conversation's Aelix profile.
+#[tokio::test]
+async fn create_for_conversation_helper_schedules_no_other_assistant_for_a_profile_conversation() {
+    let (svc, cron_repo, _, conv_repo, conv_service) = setup_with_conv_runtime().await;
+    let runtime_state = conv_service.runtime_state();
+    let quiet = serde_json::json!({
+        "name": "quiet", "scope": "user", "revision": format!("sha256:{}", "1d".repeat(32))
+    });
+    for (id, extra, plain_assistant) in [
+        (
+            "conv_agent_label",
+            serde_json::json!({ "backend": "codex" }),
+            "bare:8e1acf31",
+        ),
+        ("conv_default_assistant", serde_json::json!({}), "assistant-default"),
+    ] {
+        let _claim = runtime_state.try_claim_turn(id, "turn").expect("claim conversation");
+        let mut with_profile = extra.clone();
+        with_profile["aelix_profile"] = quiet.clone();
+        conv_repo.set_conversation_extra(id, with_profile);
+        let refused = svc
+            .create_for_conversation_helper("u1", id, conversation_cron_request("hello"))
+            .await;
+        assert!(
+            matches!(refused, Err(aionui_cron::error::CronError::InvalidAgentConfig(_))),
+            "{id}: {refused:?}"
+        );
+
+        conv_repo.set_conversation_extra(id, extra);
+        let created = svc
+            .create_for_conversation_helper("u1", id, conversation_cron_request("hello"))
+            .await
+            .unwrap();
+        let row = cron_repo.get_by_id_system(&created.job_id).await.unwrap().unwrap();
+        let config: CronAgentConfig = serde_json::from_str(row.agent_config.as_deref().unwrap()).unwrap();
+        assert_eq!(config.assistant_id.as_deref(), Some(plain_assistant));
+    }
+}
+
 #[tokio::test]
 async fn create_for_conversation_helper_fails_when_conversation_binding_fails() {
     let (svc, cron_repo, _, conv_repo, conv_service) = setup_with_conv_runtime().await;

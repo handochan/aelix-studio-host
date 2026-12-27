@@ -62,7 +62,7 @@ pub(in crate::protocol) fn batch(raw: &str) -> Option<Vec<&str>> {
     }
 }
 
-pub(super) fn value(raw: &str) -> Option<Value> {
+pub(in crate::protocol) fn value(raw: &str) -> Option<Value> {
     serde_json::from_str::<UniqueValue>(raw).ok().map(|v| v.0)
 }
 

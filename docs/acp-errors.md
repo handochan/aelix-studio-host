@@ -47,6 +47,7 @@ Other agents keep the existing authentication and generic protocol error behavio
 The inventory below comes from ACP main `319284971d5d0320bfd5a4cb79faa99e8221736c`.
 Session open reaches the same startup checks through `session/load` and
 `session/new`. Saved profile and tool restoration requires a saved session.
+A new session names a profile only for [an assistant that has one](#assistants-with-an-aelix-profile).
 [Session dispatch](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/server.py#L687-L754) ·
 [Startup checks](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/session.py#L468-L524) ·
 [D16 v1 fixture](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/tests/fixtures/studio-7-d16-v1.json)
@@ -54,7 +55,7 @@ Session open reaches the same startup checks through `session/load` and
 | ACP `-32004` kind | Exact ACP data beyond `kind` | Host before #86 with `aelix/hostBytes` | Studio-facing data |
 | --- | --- | --- | --- |
 | `profile_unavailable` | `profile`, saved profile name string | Fixed label `saved session profile` | `{"kind":"profile_unavailable","profile":"quiet"}` |
-| `profile_reselection_required` | `reason`, one of the seven strings below, and `recovery`, object with `action:"restore-original-and-reopen"` and `original` (ProfileRef or null) | Omitted | Example below |
+| `profile_reselection_required` | `reason`, one of the seven strings below, optional `detail:"undisplayable-change"` with `reason:"unanswered"` only, and `recovery`, object with `action:"restore-original-and-reopen"` and `original` (ProfileRef or null) | Omitted | Example below |
 | `restrictions_unenforceable` | `methods`, array of unique strings from `agents/use`, `tools/set_active`, `permissions/set` | Filtered the array and could keep a partial or empty list | `{"kind":"restrictions_unenforceable","methods":["agents/use","tools/set_active"]}` |
 | `runtime_control_required` | `required`, integer `1` | Kind only | `{"kind":"runtime_control_required","required":1}` |
 | `managed_extension_conflict` | No other fields | Omitted | `{"kind":"managed_extension_conflict"}` |
@@ -63,6 +64,11 @@ Session open reaches the same startup checks through `session/load` and
 
 The seven reselection reasons are `declined`, `cancelled`, `unanswered`,
 `changed-again`, `invalid-record`, `guard-unavailable` and `outcome-unknown`.
+`detail:"undisplayable-change"` means that ACP sent no card, because its fields
+cannot describe the change or it exceeds a size limit. It comes only with
+`unanswered`, and the Host forwards it. With any other value or reason the Host
+drops the whole `data` member.
+[Refusal fields](https://github.com/handochan/aelix-acp/blob/2fca8d21b7b02635164274da3bb7e0aa159dc5cc/src/aelix_acp/runtime/manual_approval.py#L39-L43)
 The original is required and is nullable for `invalid-record`. ProfileRef has
 exactly `name`, `scope` (`bundled|user|project`) and `revision` (`sha256:`
 followed by 64 lowercase hexadecimal characters). Both the original ref name
@@ -194,6 +200,44 @@ and other startup diagnostics such as `-32007` with
 fall outside the profile recovery contract.
 [ACP error definitions](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/wire/errors.py) ·
 [Saved mode validation](https://github.com/handochan/aelix-acp/blob/319284971d5d0320bfd5a4cb79faa99e8221736c/src/aelix_acp/session.py#L290-L299)
+
+### Assistants with an Aelix profile
+
+`aelix_profile` of an assistant is a ProfileRef or `null`. The assistant list and
+detail always contain it. `POST` and `PUT /api/assistants` accept it for user
+assistants that run `builtin-aelix`. An update without the field keeps the stored
+profile, `null` clears it, and so does a change to another agent.
+
+A new conversation gets a copy as `extra.aelix_profile`, whichever way it is
+created. Only the Host writes that field; values in requests are ignored. Every
+`session/new` of the conversation carries it, also when it replaces a session
+that the agent lost:
+
+```json
+{"_meta":{"aelix/sessionProfile":{"version":1,"profile":{"name":"quiet","scope":"user","revision":"sha256:1db1f5963ef9139b31457b3d0d9ca7cf56ccda47688c029724745b86195f0c2a"}}}}
+```
+
+ACP applies the profile before it answers, or refuses the session with
+`profile_unavailable` or `profile_reselection_required`. `session/load` and
+`session/fork` do not name it, because ACP records the profile of each session.
+The Host sends no `session/new` when the agent does not advertise
+`aelix/sessionProfile` v1, or when the conversation would run on an agent that is
+not an ACP peer. It then answers in the envelope above with
+`{"kind":"restrictions_unenforceable","methods":["agents/use"]}`.
+
+The profile can bring its own model and reasoning level. `auto` therefore does not
+fall back to the last used ones for such an assistant. A fixed default and a
+choice for the conversation still apply.
+
+A refused start says nothing about the agent, so the Host does not mark it
+unavailable. Its other assistants keep working.
+
+A profile with a `tools:` list gives the session only those tools. It leaves out
+MCP tools, and with them the Team tools: such an assistant can work in a Team, but
+it cannot message members, spawn one or use the task list. A profile without a
+`tools:` list keeps them.
+[Studio #146](https://github.com/handochan/aelix-studio/issues/146) ·
+[ACP contract](https://github.com/handochan/aelix-acp/blob/main/docs/studio-integration.md#session-profile-at-start-studio-146)
 
 ### Profile, tool and selection relay
 

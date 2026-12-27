@@ -241,7 +241,7 @@ index 0000000000000000000000000000000000000000..b3c7c4765ead45fbc6832f2087d0b491
 +   limitations under the License.
 diff --git a/aion-mcp-host/UPSTREAM.md b/aion-mcp-host/UPSTREAM.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..b7356a9086580cf23fd85ece93cc3e08279633bb
+index 0000000000000000000000000000000000000000..afb113e09c564e4aab449eb33de077c3bac76404
 --- /dev/null
 +++ b/aion-mcp-host/UPSTREAM.md
 @@ -0,0 +1,28 @@
@@ -254,11 +254,11 @@ index 0000000000000000000000000000000000000000..b7356a9086580cf23fd85ece93cc3e08
 +| File | Changed hunks |
 +| --- | --- |
 +| `Cargo.toml` | Resolve inherited package fields and workspace dependencies from the pinned aionrs manifest. Keep sibling crates on the same tag and depend on the shared Host HTTP readers. |
-+| `src/transport/stdio.rs` | Apply the Host child-environment policy after stdio overrides. Discard the server's stderr instead of inheriting the Host's, and report a malformed reply by size and position instead of quoting it (host #90). |
-+| `src/transport/types.rs` | Add the typed transport read error. |
-+| `src/transport/streamable_http.rs` | Use the body/frame readers for Streamable HTTP, retaining session headers and RPC handling. Use bounded, payload-free errors for failed reads and report malformed JSON by its position only. |
-+| `src/transport/sse.rs` | Cap endpoint negotiation and active RPC windows. Dispatch only matching replies and surface terminal read errors during POST acknowledgement. Stop the listener when its transport is dropped. |
-+| `src/manager.rs` | Allocate distinct JSON-RPC IDs for tool calls so overlapping requests retain independent response budgets. |
++| `src/transport/stdio.rs` | Apply the Host child-environment policy after stdio overrides. Discard the server's stderr instead of inheriting the Host's, and report a malformed reply by size and position instead of quoting it (host #90). Give connection errors a typed cause. |
++| `src/transport/types.rs` | Add the typed transport read error, typed connection causes and `kind()`, which names a cause without its text. |
++| `src/transport/streamable_http.rs` | Use the body/frame readers for Streamable HTTP, retaining session headers and RPC handling. Use bounded, payload-free errors for failed reads and report malformed JSON by its position only. Give connection errors a typed cause, and name an invalid header without its value. |
++| `src/transport/sse.rs` | Cap endpoint negotiation and active RPC windows. Dispatch only matching replies and surface terminal read errors during POST acknowledgement. Stop the listener when its transport is dropped. Give connection errors a typed cause, and name an invalid header without its value. |
++| `src/manager.rs` | Allocate distinct JSON-RPC IDs for tool calls so overlapping requests retain independent response budgets. Log the kind of a connection error, not its text, which can hold a URL with its query or what the server sent (host #90). |
 +
 +The Host workspace excludes this package so the existing `AIONRS` developer override can select the local SDK without a duplicate path package in Cargo.lock. Default release builds use the vendored patch. The shared readers and boundary tests live in `crates/aionui-mcp-http`; the Host transport integration tests cover handshake, tool discovery and calls through both runtime SSE paths.
 +
@@ -272,16 +272,34 @@ index 0000000000000000000000000000000000000000..b7356a9086580cf23fd85ece93cc3e08
 +
 +The script fetches the pinned tag read-only, verifies its commit, and excludes the generated diff itself. It can reuse a local aionrs repository with `--upstream-checkout`. CI runs the same command with `--check` and tests the vendored crate against a standalone lockfile seeded from the Host lockfile.
 +
-+During an aionrs upgrade, carry over the hunks and shared-reader code still needed by the new tag. Reconcile the Cargo patch, lockfile, source/license pin in `scripts/release/license-sources.json`, and root NOTICE. Verify that Cargo resolves a single `aion-mcp` for both Host and `aion-agent`.
++During an aionrs upgrade, carry over the hunks and shared-reader code still needed by the new tag. Reconcile the Cargo patch, lockfile, source/license pin in `scripts/release/license-sources.json`, and root NOTICE. Verify that Cargo resolves a single `aion-mcp` for both Host and `aion-agent`. Check that `aion-agent` still logs the output of tool and stop hooks under the field `hook_message` (v0.2.11: `src/orchestration.rs:223` and `src/engine.rs:1582`). The Host's global log filter drops events by that field (`crates/aionui-app/src/bootstrap/tracing_init.rs`), so a new name would put hook output back into the log.
 diff --git a/aion-mcp-v0.2.11/src/manager.rs b/aion-mcp-host/src/manager.rs
-index f2b10532cfe9591e1178b418b58bfa4bd3de1943..b4b87a1ab4fdfc32d23e02c3b4a7b6d514f2c6a5 100644
+index f2b10532cfe9591e1178b418b58bfa4bd3de1943..934feec496b041573ef3279c50d0956d99f16de2 100644
 --- a/aion-mcp-v0.2.11/src/manager.rs
 +++ b/aion-mcp-host/src/manager.rs
-@@ -245 +245 @@ impl McpManager {
+@@ -76 +76 @@ impl McpManager {
+-                    tracing::warn!(target: "aion_mcp", server = %name, error = %e, "mcp server connection failed");
++                    tracing::warn!(target: "aion_mcp", server = %name, error_kind = %e.kind(), "mcp server connection failed");
+@@ -102,4 +102,7 @@ impl McpManager {
+-            Err(_) => Err(McpError::Transport(format!(
+-                "MCP server '{name}' startup timed out after {}ms; set startup_timeout_ms to increase it",
+-                timeout.as_millis()
+-            ))),
++            Err(_) => Err(McpError::connection(
++                "startup_timeout",
++                format!(
++                    "MCP server '{name}' startup timed out after {}ms; set startup_timeout_ms to increase it",
++                    timeout.as_millis()
++                ),
++            )),
+@@ -245 +248 @@ impl McpManager {
 -            0, // id doesn't matter for stdio, will be used for SSE/HTTP
 +            self.next_id.fetch_add(1, Ordering::Relaxed),
+@@ -343 +346 @@ impl McpManager {
+-                tracing::warn!(target: "aion_mcp", server = %name, error = %e, "error closing mcp server");
++                tracing::warn!(target: "aion_mcp", server = %name, error_kind = %e.kind(), "error closing mcp server");
 diff --git a/aion-mcp-v0.2.11/src/transport/sse.rs b/aion-mcp-host/src/transport/sse.rs
-index a88ed6e32c4c62fe72bf12abe962bd300c332bb9..4a6ec63f5c1c4754f11e9ccdebc4954e92d41a92 100644
+index a88ed6e32c4c62fe72bf12abe962bd300c332bb9..98ca43979eb32b13b09f3f0dc54e4239f47fc263 100644
 --- a/aion-mcp-v0.2.11/src/transport/sse.rs
 +++ b/aion-mcp-host/src/transport/sse.rs
 @@ -2 +1,0 @@ use std::collections::HashMap;
@@ -301,14 +319,31 @@ index a88ed6e32c4c62fe72bf12abe962bd300c332bb9..4a6ec63f5c1c4754f11e9ccdebc4954e
 +    }
 +}
 +
-@@ -56 +60 @@ impl SseTransport {
+@@ -32,3 +36,4 @@ impl SseTransport {
+-                .map_err(|e| McpError::Transport(format!("Invalid header name '{}': {}", k, e)))?;
+-            let value = HeaderValue::from_str(v)
+-                .map_err(|e| McpError::Transport(format!("Invalid header value '{}': {}", v, e)))?;
++                .map_err(|e| McpError::connection("invalid_header", format!("Invalid header name '{}': {}", k, e)))?;
++            let value = HeaderValue::from_str(v).map_err(|e| {
++                McpError::connection("invalid_header", format!("Invalid value of header '{}': {}", k, e))
++            })?;
+@@ -47 +52 @@ impl SseTransport {
+-            .map_err(|e| McpError::Transport(format!("SSE connection failed: {}", e)))?;
++            .map_err(|e| McpError::connection("request_failed", format!("SSE connection failed: {}", e)))?;
+@@ -50,4 +55 @@ impl SseTransport {
+-            return Err(McpError::Transport(format!(
+-                "SSE connection returned status: {}",
+-                response.status()
+-            )));
++            return Err(McpError::http_status("SSE connection", response.status()));
+@@ -56 +58 @@ impl SseTransport {
 -        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<JsonRpcResponse>>>> = Arc::new(Mutex::new(HashMap::new()));
 +        let responses = SseResponses::default();
-@@ -58,2 +62 @@ impl SseTransport {
+@@ -58,2 +60 @@ impl SseTransport {
 -        // Parse the SSE stream to find the endpoint URL
 -        // The server sends an "endpoint" event with the POST URL
 +        // The server sends an "endpoint" event with the POST URL.
-@@ -61,30 +64,13 @@ impl SseTransport {
+@@ -61,34 +62,13 @@ impl SseTransport {
 -        let mut bytes_stream = response.bytes_stream();
 -        let mut buffer = String::new();
 -        let mut post_url: Option<String> = None;
@@ -339,6 +374,10 @@ index a88ed6e32c4c62fe72bf12abe962bd300c332bb9..4a6ec63f5c1c4754f11e9ccdebc4954e
 -                    post_url = Some(endpoint);
 -                    break;
 -                }
+-            }
+-
+-            if post_url.is_some() {
+-                break;
 +        let mut reader = SseReader::for_rpc(response);
 +        let post_url = loop {
 +            let frame = reader
@@ -352,14 +391,10 @@ index a88ed6e32c4c62fe72bf12abe962bd300c332bb9..4a6ec63f5c1c4754f11e9ccdebc4954e
 +                } else {
 +                    format!("{base_url}{event_data}")
 +                };
-@@ -91,0 +78 @@ impl SseTransport {
-+        };
-@@ -93,9 +80,3 @@ impl SseTransport {
--            if post_url.is_some() {
--                break;
--            }
+@@ -96 +76 @@ impl SseTransport {
 -        }
--
++        };
+@@ -98,4 +78,3 @@ impl SseTransport {
 -        let post_url = post_url.ok_or_else(|| McpError::Transport("No endpoint event received from SSE".into()))?;
 -
 -        // Spawn background task to listen for SSE responses
@@ -367,7 +402,7 @@ index a88ed6e32c4c62fe72bf12abe962bd300c332bb9..4a6ec63f5c1c4754f11e9ccdebc4954e
 +        // Continue with any buffered events following the endpoint in the same chunk.
 +        reader.finish_response();
 +        let listener_responses = responses.clone();
-@@ -103,21 +84,12 @@ impl SseTransport {
+@@ -103,21 +82,12 @@ impl SseTransport {
 -            let mut buf = buffer; // carry over remaining buffer
 -            while let Some(chunk) = bytes_stream.next().await {
 -                let Ok(chunk) = chunk else { break };
@@ -401,14 +436,14 @@ index a88ed6e32c4c62fe72bf12abe962bd300c332bb9..4a6ec63f5c1c4754f11e9ccdebc4954e
 +                    && let Some(id) = response.id
 +                {
 +                    listener_responses.deliver(id, response);
-@@ -125 +97,2 @@ impl SseTransport {
+@@ -125 +95,2 @@ impl SseTransport {
 -            }
 +            };
 +            listener_responses.close(error);
-@@ -132 +105 @@ impl SseTransport {
+@@ -132 +103 @@ impl SseTransport {
 -            pending,
 +            responses,
-@@ -150,13 +123,2 @@ impl McpTransport for SseTransport {
+@@ -150,13 +121,2 @@ impl McpTransport for SseTransport {
 -        // Set up response channel before sending
 -        let (tx, rx) = oneshot::channel::<JsonRpcResponse>();
 -        {
@@ -424,7 +459,7 @@ index a88ed6e32c4c62fe72bf12abe962bd300c332bb9..4a6ec63f5c1c4754f11e9ccdebc4954e
 -        let response = self
 +        let body = serde_json::to_string(req).map_err(|e| McpError::Transport(format!("JSON serialize error: {e}")))?;
 +        let request = self
-@@ -167,18 +129,25 @@ impl McpTransport for SseTransport {
+@@ -167,18 +127,22 @@ impl McpTransport for SseTransport {
 -            .body(body)
 -            .send()
 -            .await
@@ -454,12 +489,9 @@ index a88ed6e32c4c62fe72bf12abe962bd300c332bb9..4a6ec63f5c1c4754f11e9ccdebc4954e
 +            let response = request
 +                .send()
 +                .await
-+                .map_err(|e| McpError::Transport(format!("POST request failed: {e}")))?;
++                .map_err(|e| McpError::connection("request_failed", format!("POST request failed: {e}")))?;
 +            if !response.status().is_success() {
-+                return Err(McpError::Transport(format!(
-+                    "POST returned status: {}",
-+                    response.status()
-+                )));
++                return Err(McpError::http_status("POST", response.status()));
 +            }
 +            Ok(())
 +        };
@@ -468,9 +500,9 @@ index a88ed6e32c4c62fe72bf12abe962bd300c332bb9..4a6ec63f5c1c4754f11e9ccdebc4954e
 +            async { waiting.receive().await.map_err(McpError::from) },
 +            post,
 +        )?;
-@@ -213,0 +183 @@ impl McpTransport for SseTransport {
+@@ -213,0 +178 @@ impl McpTransport for SseTransport {
 +        self.responses.close(ResponseReadError::ReadFailed);
-@@ -244,0 +215,38 @@ fn extract_base_url(url: &str) -> String {
+@@ -244,0 +210,38 @@ fn extract_base_url(url: &str) -> String {
 +
 +#[cfg(test)]
 +mod tests {
@@ -510,7 +542,7 @@ index a88ed6e32c4c62fe72bf12abe962bd300c332bb9..4a6ec63f5c1c4754f11e9ccdebc4954e
 +    }
 +}
 diff --git a/aion-mcp-v0.2.11/src/transport/stdio.rs b/aion-mcp-host/src/transport/stdio.rs
-index 599f25dcf499f2cbff681ae72a3adc6537ac5d68..22f8fcf0ea5caf86601a002ff5a0c52a17689239 100644
+index 599f25dcf499f2cbff681ae72a3adc6537ac5d68..4fe769b21e695be26e873d60a3f29eb97ab6441c 100644
 --- a/aion-mcp-v0.2.11/src/transport/stdio.rs
 +++ b/aion-mcp-host/src/transport/stdio.rs
 @@ -28 +28,3 @@ impl StdioTransport {
@@ -520,22 +552,42 @@ index 599f25dcf499f2cbff681ae72a3adc6537ac5d68..22f8fcf0ea5caf86601a002ff5a0c52a
 +            .stderr(std::process::Stdio::null())
 @@ -29,0 +32 @@ impl StdioTransport {
 +        aionui_common::host_env::strip_from_command(cmd.as_std_mut());
-@@ -96,0 +100 @@ impl StdioTransport {
+@@ -33 +36 @@ impl StdioTransport {
+-            .map_err(|e| McpError::Transport(format!("Failed to spawn '{}': {}", command, e)))?;
++            .map_err(|e| McpError::connection("not_started", format!("Failed to spawn '{}': {}", command, e)))?;
+@@ -92 +95,4 @@ impl StdioTransport {
+-                return Err(McpError::Transport("Child process stdout closed".into()));
++                return Err(McpError::connection(
++                    "server_closed",
++                    "Child process stdout closed".into(),
++                ));
+@@ -96,0 +103 @@ impl StdioTransport {
 +                // Name the place, not the content: serde quotes values as well.
-@@ -98 +102,5 @@ impl StdioTransport {
+@@ -98 +105,8 @@ impl StdioTransport {
 -                    McpError::Transport(format!("Failed to parse JSON-RPC response: {} — raw: {}", e, trimmed))
-+                    McpError::Transport(format!(
-+                        "Failed to parse JSON-RPC response: {} bytes, error at column {}",
-+                        trimmed.len(),
-+                        e.column()
-+                    ))
++                    McpError::connection(
++                        "malformed_reply",
++                        format!(
++                            "Failed to parse JSON-RPC response: {} bytes, error at column {}",
++                            trimmed.len(),
++                            e.column()
++                        ),
++                    )
 diff --git a/aion-mcp-v0.2.11/src/transport/streamable_http.rs b/aion-mcp-host/src/transport/streamable_http.rs
-index 609ec1bd5bb68e6a6550c02f43c714cd12cf6baa..19a336da6d7046dd11f86ba8bf9f886a28afd946 100644
+index 609ec1bd5bb68e6a6550c02f43c714cd12cf6baa..622be41dfd3342a2baee07235bf1d884abb9c78b 100644
 --- a/aion-mcp-v0.2.11/src/transport/streamable_http.rs
 +++ b/aion-mcp-host/src/transport/streamable_http.rs
 @@ -0,0 +1 @@
 +use aionui_mcp_http::{MAX_RESPONSE_BYTES, SseReader, read_body};
-@@ -83,6 +84,10 @@ impl StreamableHttpTransport {
+@@ -27,3 +28,4 @@ impl StreamableHttpTransport {
+-                .map_err(|e| McpError::Transport(format!("Invalid header name '{}': {}", k, e)))?;
+-            let value = HeaderValue::from_str(v)
+-                .map_err(|e| McpError::Transport(format!("Invalid header value '{}': {}", v, e)))?;
++                .map_err(|e| McpError::connection("invalid_header", format!("Invalid header name '{}': {}", k, e)))?;
++            let value = HeaderValue::from_str(v).map_err(|e| {
++                McpError::connection("invalid_header", format!("Invalid value of header '{}': {}", k, e))
++            })?;
+@@ -83,6 +85,9 @@ impl StreamableHttpTransport {
 -            let text = response
 -                .text()
 -                .await
@@ -546,11 +598,10 @@ index 609ec1bd5bb68e6a6550c02f43c714cd12cf6baa..19a336da6d7046dd11f86ba8bf9f886a
 +            let text = String::from_utf8_lossy(&body);
 +            serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text)).map_err(|e| {
 +                // Name the place, not the content: serde quotes values.
-+                McpError::Transport(format!(
-+                    "Parse JSON response failed at line {} column {}",
-+                    e.line(),
-+                    e.column()
-+                ))
++                McpError::connection(
++                    "malformed_reply",
++                    format!("Parse JSON response failed at line {} column {}", e.line(), e.column()),
++                )
 +            })
 @@ -94,10 +99,3 @@ impl StreamableHttpTransport {
 -        use futures::StreamExt;
@@ -566,13 +617,59 @@ index 609ec1bd5bb68e6a6550c02f43c714cd12cf6baa..19a336da6d7046dd11f86ba8bf9f886a
 +        let mut reader = SseReader::for_rpc(response);
 +        while let Some(frame) = reader.next_frame().await? {
 +            if let Some(rpc_response) = extract_jsonrpc_from_sse_buffer(&String::from_utf8_lossy(frame)) {
+@@ -152 +150 @@ impl McpTransport for StreamableHttpTransport {
+-            .map_err(|e| McpError::Transport(format!("HTTP request failed: {}", e)))?;
++            .map_err(|e| McpError::connection("request_failed", format!("HTTP request failed: {}", e)))?;
+@@ -155,4 +153 @@ impl McpTransport for StreamableHttpTransport {
+-            return Err(McpError::Transport(format!(
+-                "HTTP request returned status: {}",
+-                response.status()
+-            )));
++            return Err(McpError::http_status("HTTP request", response.status()));
 diff --git a/aion-mcp-v0.2.11/src/transport/types.rs b/aion-mcp-host/src/transport/types.rs
-index c3134d675ff1a79b5a3585d196bba25512fe69cd..87970096b46eb3931d8ea974ad418639d8f7f811 100644
+index c3134d675ff1a79b5a3585d196bba25512fe69cd..e2f315c322e605375696e97a3842f7af0b229f20 100644
 --- a/aion-mcp-v0.2.11/src/transport/types.rs
 +++ b/aion-mcp-host/src/transport/types.rs
 @@ -3,0 +4 @@ use crate::protocol::{JsonRpcRequest, JsonRpcResponse};
 +use aionui_mcp_http::ResponseReadError;
-@@ -23,0 +25,3 @@ pub enum McpError {
+@@ -23,0 +25,10 @@ pub enum McpError {
++    /// A transport error with a cause that the log can name.
++    #[error("Transport error: {message}")]
++    Connection { kind: &'static str, message: String },
++
++    #[error("Transport error: {message}")]
++    HttpStatus { status: u16, message: String },
++
 +    #[error(transparent)]
 +    ResponseRead(#[from] ResponseReadError),
 +
+@@ -38,0 +50,29 @@ pub enum McpError {
++
++impl McpError {
++    pub(crate) fn connection(kind: &'static str, message: String) -> Self {
++        Self::Connection { kind, message }
++    }
++
++    pub(crate) fn http_status(what: &str, status: reqwest::StatusCode) -> Self {
++        Self::HttpStatus {
++            status: status.as_u16(),
++            message: format!("{what} returned status: {status}"),
++        }
++    }
++
++    /// The cause without its text, for logs. The text can hold a URL with its
++    /// query, a command, or what the server sent.
++    pub fn kind(&self) -> String {
++        match self {
++            Self::Transport(_) => "transport".into(),
++            Self::Connection { kind, .. } => (*kind).into(),
++            Self::HttpStatus { status, .. } => format!("http_status_{status}"),
++            Self::ResponseRead(_) => "response_read".into(),
++            Self::JsonRpc { code, .. } => format!("json_rpc_{code}"),
++            Self::ServerNotFound(_) => "server_not_found".into(),
++            Self::ToolNotFound { .. } => "tool_not_found".into(),
++            Self::InitFailed(_) => "init_failed".into(),
++            Self::Io(_) => "io".into(),
++        }
++    }
++}

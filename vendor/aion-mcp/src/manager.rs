@@ -73,7 +73,7 @@ impl McpManager {
                 }
                 Err(e) => {
                     // Non-fatal: continue with other servers
-                    tracing::warn!(target: "aion_mcp", server = %name, error = %e, "mcp server connection failed");
+                    tracing::warn!(target: "aion_mcp", server = %name, error_kind = %e.kind(), "mcp server connection failed");
                 }
             }
         }
@@ -99,10 +99,13 @@ impl McpManager {
         let timeout = Self::startup_timeout(config);
         match tokio::time::timeout(timeout, connect).await {
             Ok(result) => result,
-            Err(_) => Err(McpError::Transport(format!(
-                "MCP server '{name}' startup timed out after {}ms; set startup_timeout_ms to increase it",
-                timeout.as_millis()
-            ))),
+            Err(_) => Err(McpError::connection(
+                "startup_timeout",
+                format!(
+                    "MCP server '{name}' startup timed out after {}ms; set startup_timeout_ms to increase it",
+                    timeout.as_millis()
+                ),
+            )),
         }
     }
 
@@ -340,7 +343,7 @@ impl McpManager {
     pub async fn shutdown(&self) {
         for (name, server) in &self.servers {
             if let Err(e) = server.transport.close().await {
-                tracing::warn!(target: "aion_mcp", server = %name, error = %e, "error closing mcp server");
+                tracing::warn!(target: "aion_mcp", server = %name, error_kind = %e.kind(), "error closing mcp server");
             }
         }
     }

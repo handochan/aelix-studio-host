@@ -32,6 +32,11 @@ config_timeout_fixture = counter.with_suffix(".config-timeout").exists()
 config_pending = None
 config_options = [{"id": "fixture-choice", "name": "Fixture choice", "type": "select", "currentValue": "one",
                    "options": [{"value": "one", "name": "One"}, {"value": "two", "name": "Two"}]}]
+permission_fixture = counter.with_suffix(".permission-option").exists()
+if permission_fixture:
+    config_options = [{"id": "permission_mode", "name": "Permissions", "category": "mode", "type": "select",
+                       "currentValue": "default", "options": [{"value": "default", "name": "Ask"},
+                                                              {"value": "yolo", "name": "Yolo"}]}]
 resource_methods = {
     "_aelix/session/profiles/use", "_aelix/session/tools/set-active", "_aelix/session/selections/set",
 } if counter.with_suffix(".resource-refusals").exists() else set()
@@ -48,6 +53,13 @@ def encode(frame):
 def send(frame):
     with output_lock:
         print(encode({"jsonrpc": "2.0", **frame}), flush=True)
+
+
+def log_request(method, params):
+    """The order of opens and prompts, each with the Aelix profile it names."""
+    profile = (params.get("_meta") or {}).get("aelix/sessionProfile")
+    with counter.with_suffix(".requests").open("a", encoding="utf-8") as requests:
+        requests.write(encode([method, profile]) + "\n")
 
 
 def result(rpc_id, value):
@@ -159,10 +171,16 @@ while True:
     if method == "initialize":
         relay = params["clientCapabilities"].get("_meta", {}).get("aelix/sessionRelay")
         counter.with_suffix(".initialize").write_text("relay" if relay else "standard")
-        if relay is not None:
-            assert relay == {"version": 1, "notifications": False}
+        # A trusted Studio launch of this script is the standalone task of a
+        # conversation, or a team member while the test says so. A command
+        # override gets no offer.
+        trusted = studio_launch and not counter.with_name("overridden-launch").exists()
+        standalone = not counter.with_suffix(".team-launches").exists()
+        assert relay == ({"version": 1, "notifications": standalone} if trusted else None), relay
         capabilities = params["clientCapabilities"].get("_meta", {})
         byte_meta = {}
+        if counter.with_suffix(".session-profile").exists():
+            byte_meta["aelix/sessionProfile"] = {"version": 1}
         byte_methods = []
         if host_bytes_enabled and relay:
             assert capabilities["aelix/hostBytes"] == {"version": 1}
@@ -183,8 +201,9 @@ while True:
                 "notifications": []}}},
         })
     elif method in ("session/new", "session/load", "session/fork"):
-        refusal = counter.with_suffix(".load-refusal")
-        if method == "session/load" and refusal.exists():
+        log_request(method, params)
+        refusal = counter.with_suffix(".new-refusal" if method == "session/new" else ".load-refusal")
+        if method != "session/fork" and refusal.exists():
             if counter.with_suffix(".oversized-line").exists():
                 print("private-h1-standard-oversized" + "x" * (32 * 1024 * 1024), flush=True)
             print(refusal.read_text(encoding="utf-8").replace('"fixture-rpc-id"', encode(rpc_id)), flush=True)
@@ -228,13 +247,16 @@ while True:
             replay["params"]["update"]["content"]["resource"]["text"] = "r" * (16777274 - len(encode(replay)))
             print(encode(replay), flush=True)
         out = {"sessionId": session} if method != "session/load" else {}
-        if config_timeout_fixture:
+        if config_timeout_fixture or permission_fixture:
             out["configOptions"] = config_options
         if meta:
             out["_meta"] = {"aelix/sessionRelay": meta}
         if diagnostic_fixture:
             out.setdefault("_meta", {})["fixtureDiagnostic"] = [raw_marker, escaped_marker]
         result(rpc_id, out)
+    elif method == "session/set_config_option" and permission_fixture:
+        config_options[0]["currentValue"] = params["value"]
+        result(rpc_id, {"configOptions": config_options})
     elif method == "session/set_config_option" and config_timeout_fixture:
         if not counter.with_suffix(".config-waiting").exists():
             config_pending = rpc_id
@@ -246,6 +268,7 @@ while True:
         send({"id": config_pending, "error": {"code": -32603, "message": "private-h1-standard-late-config"}})
         counter.with_suffix(".late-config-sent").touch()
     elif method == "session/prompt":
+        log_request(method, params)
         with counter.with_suffix(".prompt-requests").open("a", encoding="utf-8") as requests:
             requests.write(f"{os.getpid()}\n")
         raw_reply = counter.with_suffix(".provider-raw-prompt-reply")

@@ -879,6 +879,14 @@ async fn native_fork_persists_the_selected_head_and_rejects_a_stale_renderer_ref
     let db = init_database_memory().await.unwrap();
     let (svc, repo, acp_repo, broadcaster) = setup_fork_in_pool(db.pool());
     let parent = svc.create(USER_ID, fork_create_req("gemini")).await.unwrap();
+    // As `create` copies it from an assistant with an Aelix profile.
+    let profile = json!({"name": "quiet", "scope": "user", "revision": "sha256:00"});
+    sqlx::query("UPDATE conversations SET extra = json_set(extra, '$.aelix_profile', json(?)) WHERE id = ?")
+        .bind(profile.to_string())
+        .bind(&parent.id)
+        .execute(db.pool())
+        .await
+        .unwrap();
     acp_repo
         .update_session_id_for_user(USER_ID, &parent.id, "parent-sid")
         .await
@@ -905,6 +913,7 @@ async fn native_fork_persists_the_selected_head_and_rejects_a_stale_renderer_ref
     let error = svc.fork(USER_ID, &parent.id, request).await.unwrap_err();
     assert!(matches!(error, ConversationError::Busy { reason } if reason.starts_with("FORK_HEAD_CHANGED")));
     let selected = svc.fork(USER_ID, &parent.id, fork_req(&message.id)).await.unwrap();
+    assert_eq!(selected.extra["aelix_profile"], profile);
     let reset = svc.reset(USER_ID, &selected.id).await.unwrap_err();
     assert!(matches!(reset, ConversationError::Busy { reason } if reason.starts_with("FORK_PENDING")));
     let mut later = make_message(&parent.id, "later reply", 2);
@@ -1221,6 +1230,98 @@ async fn guarded_fork_latest_page_includes_the_first_input_after_a_large_replay_
         .expect("the first child input belongs on the latest page");
     assert_eq!(input.created_at, inherited.created_at + 1);
     assert!((fork_started..=now_ms()).contains(&saved_fork.updated_at));
+}
+
+#[tokio::test]
+async fn rules_that_an_earlier_release_stored_from_a_replay_stay_hidden_in_a_fork() {
+    use aionui_db::{AcpTranscriptRow, IAgentMetadataRepository, NativeMessageKey, UpdateAgentHandshakeParams};
+
+    const RULES: &str = "[Assistant Rules]\nRule A\n[/Assistant Rules]\n\n";
+    // tests/fixtures/aelix-context-controls.json in aelix-studio.
+    const PASTED: &str =
+        "[Assistant Rules]\nExample configuration for discussion.\n[/Assistant Rules]\n\n/compact example notes";
+    let db = init_database_memory().await.unwrap();
+    let (svc, repo, acp_repo, _) = setup_fork_in_pool(db.pool());
+    let parent = svc.create(USER_ID, fork_create_req("gemini")).await.unwrap();
+    acp_repo
+        .update_session_id_for_user(USER_ID, &parent.id, "parent-sid")
+        .await
+        .unwrap();
+    let agent = acp_repo.get_for_user(USER_ID, &parent.id).await.unwrap().unwrap();
+    aionui_db::SqliteAgentMetadataRepository::new(db.pool().clone())
+        .apply_handshake(
+            &agent.agent_id,
+            &UpdateAgentHandshakeParams {
+                agent_capabilities: Some(Some(
+                    r#"{"session_capabilities":{"fork":{"_meta":{"aelix/expectedHead":1,"aelix/forkPoint":1}}}}"#,
+                )),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query("UPDATE conversations SET extra = json_set(extra, '$.preset_context', ' Rule A\n') WHERE id = ?")
+        .bind(&parent.id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+    let first = format!("{RULES}Compare the reports");
+    let copied = format!("{RULES}Why is this shown?");
+    let sent = ["Compare the reports", "Done", PASTED, &copied];
+    let row = |conversation: &str, index: usize, text: &str| MessageRow {
+        id: format!("{conversation}-{index}"),
+        content: json!({ "content": text }).to_string(),
+        position: Some(if text == "Done" { "left" } else { "right" }.into()),
+        ..make_message(conversation, "", index as i64)
+    };
+    // An earlier release stored a replay as the agent returned it.
+    let replay = async |conversation: &str, count: usize| {
+        let stored = [first.as_str(), "Done", PASTED, &copied];
+        let rows = stored[..count]
+            .iter()
+            .enumerate()
+            .map(|(index, text)| AcpTranscriptRow {
+                message: row(conversation, index, text),
+                native: Some(NativeMessageKey {
+                    session_id: format!("native-{conversation}"),
+                    entry_id: format!("entry-{index}"),
+                }),
+            })
+            .collect();
+        repo.apply_acp_transcript(USER_ID, conversation, "acp", rows)
+            .await
+            .unwrap();
+    };
+    let assert_shows = async |conversation: &str, expected: &[&str]| {
+        let page = svc
+            .list_messages(USER_ID, conversation, ListMessagesQuery::default())
+            .await
+            .unwrap();
+        let shown: Vec<_> = page.items.iter().map(|item| &item.content["content"]).collect();
+        assert_eq!(shown, expected);
+        page.items.into_iter().map(|item| item.id).collect::<Vec<_>>()
+    };
+    for (index, text) in sent.into_iter().enumerate() {
+        let typed = MessageRow {
+            id: format!("typed-{index}"),
+            ..row(&parent.id, index, text)
+        };
+        repo.insert_message(USER_ID, &typed).await.unwrap();
+    }
+
+    // Fork at an earlier reply and at the end, both before anything loads the
+    // parent's session, which would repair its rows.
+    for count in [2, sent.len()] {
+        replay(&parent.id, sent.len()).await;
+        let ids = assert_shows(&parent.id, &sent).await;
+        let fork = svc.fork(USER_ID, &parent.id, fork_req(&ids[count - 1])).await.unwrap();
+        assert_shows(&fork.id, &sent[..count]).await;
+        // The fork's own session has the same stored prompts.
+        replay(&fork.id, count).await;
+        assert_shows(&fork.id, &sent[..count]).await;
+    }
 }
 
 #[tokio::test]
