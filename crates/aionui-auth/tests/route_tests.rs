@@ -982,6 +982,31 @@ async fn t11_4_qr_login_already_used() {
 }
 
 #[tokio::test]
+async fn qr_login_is_refused_when_its_token_is_withdrawn_while_the_user_is_read() {
+    let (app, ctx) = test_app().await;
+    let qr_token = ctx.qr_token_store.generate();
+
+    // The sign-in stops at its first database read, because the test holds the
+    // only connection. A password change withdraws the token at that point.
+    let connection = ctx._db.pool().acquire().await.unwrap();
+    let request = json_post("/api/auth/qr-login", &format!(r#"{{"qr_token":"{qr_token}"}}"#));
+    let mut sign_in = std::pin::pin!(app.oneshot(request));
+    tokio::select! {
+        biased;
+        response = &mut sign_in => panic!("answered without the database: {:?}", response.unwrap().status()),
+        () = std::future::ready(()) => {}
+    }
+    ctx.qr_token_store.clear();
+    drop(connection);
+
+    let resp = sign_in.await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert!(resp.headers().get(header::SET_COOKIE).is_none());
+    let json = body_json(resp).await;
+    assert_eq!(json["code"], "UNAUTHORIZED");
+}
+
+#[tokio::test]
 async fn t11_5_qr_login_missing_token() {
     let (app, _ctx) = test_app().await;
 

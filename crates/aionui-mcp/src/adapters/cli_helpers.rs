@@ -36,12 +36,12 @@ pub async fn run_cli(program: &str, args: &[&str], timeout: Duration) -> Result<
     let output = match result {
         Ok(Ok(output)) => output,
         Ok(Err(e)) => {
-            return Err(McpError::AgentOperationFailed(format!(
+            return Err(McpError::AgentCliNotStarted(format!(
                 "`{program}` failed to start: {e}"
             )));
         }
         Err(_) => {
-            return Err(McpError::AgentOperationFailed(format!(
+            return Err(McpError::AgentCliTimedOut(format!(
                 "`{program} {}` timed out after {}s",
                 args.join(" "),
                 timeout.as_secs()
@@ -65,12 +65,12 @@ pub async fn run_cli_strict(program: &str, args: &[&str], timeout: Duration) -> 
     let output = match result {
         Ok(Ok(output)) => output,
         Ok(Err(e)) => {
-            return Err(McpError::AgentOperationFailed(format!(
+            return Err(McpError::AgentCliNotStarted(format!(
                 "`{program}` failed to start: {e}"
             )));
         }
         Err(_) => {
-            return Err(McpError::AgentOperationFailed(format!(
+            return Err(McpError::AgentCliTimedOut(format!(
                 "`{program} {}` timed out after {}s",
                 args.join(" "),
                 timeout.as_secs()
@@ -82,7 +82,7 @@ pub async fn run_cli_strict(program: &str, args: &[&str], timeout: Duration) -> 
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(McpError::AgentOperationFailed(format!(
+        return Err(McpError::AgentCliExited(format!(
             "`{program} {}` exited with {}: {}",
             args.join(" "),
             output.status,
@@ -250,6 +250,26 @@ pub fn build_header_args(headers: &HashMap<String, String>, flag: &str) -> Vec<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Host #90: the log has only the code, so each cause needs its own.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn each_cli_failure_has_its_own_code() {
+        for (program, script, timeout, kind) in [
+            (
+                "/nonexistent/agent-cli",
+                "exit 0",
+                DETECT_TIMEOUT,
+                "agent_cli_not_started",
+            ),
+            ("/bin/sh", "sleep 30", Duration::from_millis(50), "agent_cli_timed_out"),
+            ("/bin/sh", "exit 3", DETECT_TIMEOUT, "agent_cli_exited"),
+        ] {
+            let error = run_cli_strict(program, &["-c", script], timeout).await.unwrap_err();
+            assert_eq!(error.kind(), kind, "{error}");
+            assert!(error.to_string().starts_with("Agent operation failed: "), "{error}");
+        }
+    }
 
     #[tokio::test]
     async fn is_cli_installed_finds_known_binary() {

@@ -7,8 +7,8 @@ use aionui_common::AgentKillReason;
 /// next user-facing toast can render something better than "session closed"
 /// or "Bad gateway". `summary` is the redacted, user-safe message — stderr
 /// MUST be filtered through `stderr_error_extractor::extract_error_message`
-/// before reaching this type. Raw stderr is logged via `tracing` only and
-/// must never land here.
+/// before reaching this type. Raw stderr stays in the process's ring buffer
+/// and must never land here or in a log.
 ///
 /// Lifecycle:
 /// - writer: `AcpSession::record_close_reason`, called by the manager when
@@ -30,7 +30,7 @@ pub enum CloseReason {
     Killed { reason: Option<AgentKillReason> },
 
     /// CLI process exited unexpectedly. Mirrors `AcpError::Disconnected`
-    /// but with a redacted summary; stderr stays in tracing logs only.
+    /// but with a redacted summary; raw stderr stays in the ring buffer.
     ProcessExited {
         exit_code: Option<i32>,
         signal: Option<String>,

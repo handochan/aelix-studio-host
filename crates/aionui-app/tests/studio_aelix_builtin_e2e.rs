@@ -440,7 +440,7 @@ marker = 'ACP_STANDALONE_PEER_PRIVACY_CANARY'
 witness = pathlib.Path(__file__).with_name('legacy-trace-' + mode + '.written')
 replies = pathlib.Path(__file__).with_name('legacy-trace-' + mode + '.replies')
 # Any other agent name selects the Host's existing decoder instead of Aelix admission.
-agent = 'fixture-agent' if mode == 'other-malformed' else 'aelix-acp'
+agent = 'fixture-agent' if mode.startswith('other-') else 'aelix-acp'
 
 def write(frame):
     sys.stdout.buffer.write(frame + b'\n')
@@ -482,8 +482,12 @@ for line in sys.stdin:
             write(('{"jsonrpc":"2.0","method":"fixture/status","params":'
                    '{"probe":"' + marker + '","value":1e400}}').encode())
         witness.write_text(mode)
-        write(json.dumps({'jsonrpc': '2.0', 'id': request_id,
-                          'result': {'sessionId': 'fixture-session'}}).encode())
+        result = {'sessionId': 'fixture-session'}
+        if mode == 'other-skipped-entry':
+            # The schema crate skips this entry and warns with serde's error,
+            # which quotes it. The Host decodes the reply outside the SDK future.
+            result['configOptions'] = [marker]
+        write(json.dumps({'jsonrpc': '2.0', 'id': request_id, 'result': result}).encode())
 "#;
 
 /// Lines of a Host log whose `[ACP]` summary records the agent's reply to
@@ -507,7 +511,7 @@ async fn standalone_legacy_acp_diagnostics_exclude_peer_frames() {
         true,
         JWT_SECRET,
         &binary,
-        "trace,agent_client_protocol::jsonrpc=trace",
+        "trace,agent_client_protocol::jsonrpc=trace,agent_client_protocol_schema=trace",
     )
     .await;
     let peer = root.path().join("legacy-trace-peer.py");
@@ -518,6 +522,7 @@ async fn standalone_legacy_acp_diagnostics_exclude_peer_frames() {
         "valid",
         "malformed",
         "other-malformed",
+        "other-skipped-entry",
         "duplicate",
         "large-number",
         "invalid-utf8",
@@ -627,14 +632,18 @@ async fn standalone_legacy_acp_diagnostics_exclude_peer_frames() {
     .expect("startup failure must reach the Host log file");
     assert!(file_logs.contains("feedback.runtime.acp_initialize_success"));
     for log in [&console, &file_logs] {
-        assert!(!log.contains(marker), "the peer frame reached Host diagnostics");
+        let leaked = log.lines().filter(|line| line.contains(marker)).collect::<Vec<_>>();
+        assert!(
+            leaked.is_empty(),
+            "the peer frame reached Host diagnostics: {leaked:#?}"
+        );
         assert!(
             !log.contains("Received JSON-RPC message"),
             "SDK ingress tracing was enabled"
         );
         // The Host's events inside the SDK connection future: an initialize
         // summary per handshake and the inbound admission warnings.
-        assert!(initialize_summaries(log) >= 7, "initialize summaries are missing");
+        assert!(initialize_summaries(log) >= 8, "initialize summaries are missing");
         assert!(
             log.lines()
                 .any(|line| line.contains("WARN") && line.contains("Rejected Aelix inbound frame")),

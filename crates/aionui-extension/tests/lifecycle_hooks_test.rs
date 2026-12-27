@@ -245,8 +245,7 @@ async fn hook_nonzero_exit_returns_hook_failed() {
         } => {
             assert_eq!(extension_name, "failing-ext");
             assert_eq!(hook, "onInstall");
-            assert!(reason.contains("42"), "should include exit code");
-            assert!(reason.contains("setup failed"), "should include stderr");
+            assert_eq!(reason, "exit code 42", "the callers log this; it must not quote stderr");
         }
         other => panic!("expected HookFailed, got {other:?}"),
     }

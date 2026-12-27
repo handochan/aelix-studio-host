@@ -132,22 +132,23 @@ pub async fn execute_hook(
                 );
                 Ok(())
             } else {
-                let stderr = String::from_utf8_lossy(&output.stderr);
                 let code = output
                     .status
                     .code()
                     .map_or_else(|| "signal".to_owned(), |c| c.to_string());
+                // The hook can print keys or file contents. Its text stays out
+                // of this log and of the error, which the callers log.
                 warn!(
                     extension = extension_name,
                     hook = label,
                     exit_code = %code,
-                    stderr = %stderr,
+                    stderr_bytes = output.stderr.len(),
                     "lifecycle hook exited with error"
                 );
                 Err(ExtensionError::HookFailed {
                     extension_name: extension_name.to_owned(),
                     hook: label.to_owned(),
-                    reason: format!("exit code {code}: {}", stderr.trim()),
+                    reason: format!("exit code {code}"),
                 })
             }
         }
@@ -304,10 +305,53 @@ mod tests {
             } => {
                 assert_eq!(extension_name, "test-ext");
                 assert_eq!(hook, "onInstall");
-                assert!(reason.contains("something broke"));
+                assert_eq!(reason, "exit code 1", "the hook's stderr must stay out of the error");
             }
             other => panic!("expected HookFailed, got {other:?}"),
         }
+    }
+
+    /// Host #90: a hook can print keys or file contents.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_hook_logs_the_size_of_its_stderr_not_the_text() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, Mutex};
+
+        const CANARY: &str = "HOST90_HOOK_CANARY";
+
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let writer = log.clone();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fail.sh");
+        std::fs::write(&script, format!("#!/bin/sh\necho {CANARY} >&2\nexit 1\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let error = execute_hook(dir.path(), "fail.sh", HookKind::OnInstall, "test-ext")
+            .await
+            .unwrap_err();
+        assert!(!error.to_string().contains(CANARY), "{error}");
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(!log.contains(CANARY), "{log}");
+        let expected = format!("exit_code=1 stderr_bytes={}", CANARY.len() + 1);
+        assert!(log.contains(&expected), "{log}");
     }
 
     #[tokio::test]
