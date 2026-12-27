@@ -6,4 +6,5 @@ disallowed-methods = [
     { path = "std::env::var_os", reason = "Use the typed host or shared environment policy in aionui-common." },
     { path = "std::env::vars", reason = "Use the child environment policy in aionui-common." },
     { path = "std::env::vars_os", reason = "Use the child environment policy in aionui-common." },
+    { path = "git2::DiffBinaryFile::data", reason = "Unsound before git2 0.22 (RUSTSEC-2026-0706). deny.toml accepts the advisory only while the host never calls this." },
 ]

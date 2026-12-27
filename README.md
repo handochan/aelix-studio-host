@@ -417,6 +417,13 @@ python3 -I -B -m unittest discover -s scripts/deny -p 'test_*.py' -v
   pin and Apache NOTICE audit binding are refreshed from the checksum-verified
   crate and its published upstream revision; the build recipe and original
   license notices are unchanged.
+- **User-approved exception until after the first Beta (2026-12-28):**
+  RUSTSEC-2026-0706 is an unsoundness in `git2::DiffBinaryFile::data()`. The
+  host never calls that function, and [`clippy.toml`](clippy.toml) refuses
+  every call, so the lint job fails before the exception could matter. The only
+  fixed version, `git2` 0.22.0, moves to libgit2 2.0.0; that update and the
+  removal of both entries follow after the first Beta
+  ([#94](https://github.com/handochan/aelix-studio-host/issues/94)).
 
 ### Third-party release notices
 
