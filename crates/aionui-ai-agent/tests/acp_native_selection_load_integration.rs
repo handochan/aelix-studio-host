@@ -66,6 +66,11 @@ for line in sys.stdin:
             response['result']['agentCapabilities']['_meta'] = {'aelix/transcript': {'version': 1}}
         if load_surface == 'media-wire':
             response['result']['agentCapabilities']['promptCapabilities'] = {'image': True}
+        if load_surface.endswith('instructions'):
+            response['result']['agentCapabilities']['_meta'] = {'aelix/sessionInstructions': {'version': 1}}
+        if load_surface == 'fork-instructions':
+            response['result']['agentCapabilities']['sessionCapabilities'] = {
+                'fork': {'_meta': {'aelix/expectedHead': 1}}}
         if load_surface == 'fork-recovery':
             response['result']['agentCapabilities']['sessionCapabilities'] = {'fork': {}}
         if load_surface.startswith('fork-point'):
@@ -89,7 +94,14 @@ for line in sys.stdin:
         response['result'] = {'configOptions': options()}
         if load_surface.startswith('transcript-'):
             sid = params['sessionId']
-            if load_surface == 'transcript-after-hidden':
+            if load_surface == 'transcript-file':
+                with open(trace + '.replay.json') as source:
+                    rows = json.load(source)
+                for sequence, (kind, text) in enumerate(rows, 1):
+                    notification(sid, replay(str(sequence), sequence, text, kind))
+                marker = {'version': 1, 'nativeSessionId': 'native', 'leafId': str(len(rows)),
+                          'totalMessages': len(rows), 'totalFrames': len(rows), 'recovered': False}
+            elif load_surface == 'transcript-after-hidden':
                 notification(sid, replay('hidden-live', 1, 'Hidden input'))
                 notification(sid, replay('cli-input', 2, 'From CLI'))
                 notification(sid, replay('cli-answer', 3, 'CLI reply', 'agent_message_chunk'))
@@ -135,7 +147,8 @@ for line in sys.stdin:
         entry += f' {key}={value}'
         selections[key] = value
         response['result'] = {'configOptions': options()}
-    elif method == 'session/prompt' and params['sessionId'] in ('selector-session', 'replacement-session'):
+    elif method == 'session/prompt' and params['sessionId'] in (
+            'selector-session', 'replacement-session', 'forked-session'):
         if load_surface == 'media-wire':
             with open(trace + '.blocks', 'a') as output:
                 output.write(json.dumps(params['prompt']) + '\n')
@@ -203,6 +216,9 @@ for line in sys.stdin:
             'availableCommands': [{'name': name, 'description': name} for name in name_list]}}}), flush=True)
     with open(trace, 'a') as output:
         output.write(entry + '\n')
+    if method in ('session/new', 'session/load', 'session/fork'):
+        with open(trace + '.opens', 'a') as output:
+            output.write(json.dumps([method, params.get('_meta')]) + '\n')
     frame = json.dumps(response)
     if refusal_data is not None:
         frame = frame.replace('"fixture raw data"', refusal_data)
@@ -265,13 +281,20 @@ async fn build_session(
         AcpBuildExtra {
             current_model_id: Some("fixture/one".into()),
             thought_level: Some("low".into()),
-            preset_context: (load_surface != "no-rules").then(|| "Fixture conversation rules".into()),
+            preset_context: match load_surface {
+                "no-rules" => None,
+                "oversized-instructions" => Some(oversized_rules()),
+                _ => Some("Fixture conversation rules".into()),
+            },
             fork: load_surface.starts_with("fork-").then(|| aionui_api_types::ForkSpec {
                 parent_conversation_id: "parent".into(),
                 parent_message_id: "message".into(),
                 parent_session_id: "parent-session".into(),
                 last_turn_id: None,
-                expected_native_head: load_surface.starts_with("fork-point").then(|| "entry".into()),
+                expected_native_head: match load_surface {
+                    "fork-instructions" => Some("parent-turn".into()),
+                    _ => load_surface.starts_with("fork-point").then(|| "entry".into()),
+                },
                 native_point: load_surface.starts_with("fork-point").then(|| {
                     aionui_api_types::NativeForkPoint::Entry {
                         native_session_id: "native".into(),
@@ -1115,6 +1138,123 @@ async fn first_absolute_path_is_ordinary_text_without_a_configured_prelude() {
     agent.kill_and_wait(None).await;
 }
 
+const RULES: &str = "[Assistant Rules]\nFixture conversation rules\n[/Assistant Rules]";
+
+/// With the markers around them, longer than the 1 MiB that the agent takes with
+/// the request that opens a session.
+fn oversized_rules() -> String {
+    "x".repeat(1024 * 1024)
+}
+
+/// The requests that opened a session, with their metadata.
+fn opens(directory: &Path, name: &str) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(directory.join(format!("{name}.opens")))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn rules_travel_with_every_open_and_prompts_stay_verbatim_when_the_agent_takes_them_there() {
+    let instructions = serde_json::json!({ "aelix/sessionInstructions": { "version": 1, "text": RULES } });
+    let (temp, registry, sync) = setup().await;
+    let fresh = open_session(temp.path(), &registry, &sync, "aelix-acp", "new.txt", "instructions").await;
+    for input in ["Compare the two reports", "/compact", "Continue"] {
+        prompt(&fresh, input).await.unwrap();
+    }
+    fresh.kill_and_wait(None).await;
+    assert_eq!(
+        opens(temp.path(), "new.txt"),
+        [serde_json::json!(["session/new", instructions])]
+    );
+    assert_eq!(
+        prompt_trace(temp.path(), "new.txt"),
+        ["Compare the two reports", "/compact", "Continue"]
+    );
+
+    let resumed = open_session(temp.path(), &registry, &sync, "aelix-acp", "load.txt", "instructions").await;
+    prompt(&resumed, "After reopening").await.unwrap();
+    resumed.kill_and_wait(None).await;
+    assert_eq!(
+        opens(temp.path(), "load.txt"),
+        [serde_json::json!(["session/load", instructions])]
+    );
+    assert_eq!(prompt_trace(temp.path(), "load.txt"), ["After reopening"]);
+    assert!(!prelude_pending(&sync).await);
+}
+
+#[tokio::test]
+async fn a_guarded_fork_carries_the_rules_beside_its_native_reference() {
+    let point = serde_json::json!({ "nativeSessionId": "native", "entryId": "entry" });
+    for (surface, key, reference) in [
+        ("fork-instructions", "aelix/expectedHead", "parent-turn".into()),
+        ("fork-point-instructions", "aelix/forkPoint", point),
+    ] {
+        let (temp, registry, sync) = setup().await;
+        let fork = open_session(temp.path(), &registry, &sync, "aelix-acp", "fork.txt", surface).await;
+        prompt(&fork, "In the fork").await.unwrap();
+        fork.kill_and_wait(None).await;
+        assert_eq!(
+            opens(temp.path(), "fork.txt"),
+            [serde_json::json!(["session/fork", {
+                "aelix/sessionInstructions": { "version": 1, "text": RULES },
+                key: reference,
+            }])]
+        );
+        assert_eq!(prompt_trace(temp.path(), "fork.txt"), ["In the fork"]);
+    }
+}
+
+#[tokio::test]
+async fn the_first_prompt_carries_the_rules_that_the_open_request_does_not() {
+    let oversized = RULES.replace("Fixture conversation rules", &oversized_rules());
+    for (surface, first_prompt) in [
+        ("generic", format!("{RULES}\n\nHello")),
+        ("oversized-instructions", format!("{oversized}\n\nHello")),
+        ("no-rules", "Hello".to_owned()),
+    ] {
+        let (temp, registry, sync) = setup().await;
+        let agent = open_session(temp.path(), &registry, &sync, "aelix-acp", "plain.txt", surface).await;
+        prompt(&agent, "Hello").await.unwrap();
+        agent.kill_and_wait(None).await;
+        assert_eq!(
+            opens(temp.path(), "plain.txt"),
+            [serde_json::json!(["session/new", null])],
+            "{surface}"
+        );
+        assert!(prompt_trace(temp.path(), "plain.txt") == [first_prompt], "{surface}");
+    }
+}
+
+#[tokio::test]
+async fn rules_an_earlier_release_deferred_reach_the_session_only_once() {
+    let (temp, registry, sync) = setup().await;
+    let earlier = open_session(temp.path(), &registry, &sync, "aelix-acp", "earlier.txt", "generic").await;
+    prompt(&earlier, "/compact").await.unwrap();
+    earlier.kill_and_wait(None).await;
+    assert!(prelude_pending(&sync).await);
+
+    let updated = open_session(
+        temp.path(),
+        &registry,
+        &sync,
+        "aelix-acp",
+        "updated.txt",
+        "instructions",
+    )
+    .await;
+    prompt(&updated, "/Users/fixture/Documents").await.unwrap();
+    prompt(&updated, "Continue").await.unwrap();
+    updated.kill_and_wait(None).await;
+    // The first ordinary input is still kept from looking like a command.
+    assert_eq!(
+        prompt_trace(temp.path(), "updated.txt"),
+        ["\n/Users/fixture/Documents", "Continue"]
+    );
+    assert!(!prelude_pending(&sync).await);
+}
+
 #[tokio::test]
 async fn explicit_slash_input_defers_rules_without_any_advertisement() {
     for (agent_name, load_surface) in [("aelix-acp", "generic"), ("other-acp", "no-catalog")] {
@@ -1438,4 +1578,103 @@ async fn verify_hidden_outcome(surface: &str) {
         );
         AgentInstance::Acp(Arc::new(manager)).kill_and_wait(None).await;
     }
+}
+
+/// tests/fixtures/aelix-context-controls.json in aelix-studio.
+const PASTED: &str =
+    "[Assistant Rules]\nExample configuration for discussion.\n[/Assistant Rules]\n\n/compact example notes";
+
+/// Load a session whose native transcript is `stored`, after the user sent
+/// `submitted` in Studio. Return the texts that the conversation then shows.
+async fn shown_after_replay(submitted: &[&str], stored: &[(&str, &str)]) -> Vec<String> {
+    use aionui_db::{IConversationRepository, SqliteConversationRepository, models::MessageRow};
+
+    let (temp, registry, sync, db) = setup_with_db().await;
+    sync.repo()
+        .update_session_id_for_user(USER, CONVERSATION, SESSION)
+        .await
+        .unwrap();
+    std::fs::write(
+        temp.path().join("load.txt.replay.json"),
+        serde_json::to_string(stored).unwrap(),
+    )
+    .unwrap();
+    let repo = Arc::new(SqliteConversationRepository::new(db.pool().clone()));
+    for (index, text) in submitted.iter().enumerate() {
+        repo.insert_message(
+            USER,
+            &MessageRow {
+                id: format!("submitted-{index}"),
+                conversation_id: CONVERSATION.into(),
+                msg_id: Some(format!("submitted-{index}")),
+                r#type: "text".into(),
+                content: serde_json::json!({ "content": text }).to_string(),
+                position: Some("right".into()),
+                status: Some("finish".into()),
+                hidden: false,
+                created_at: index as i64 + 1,
+                backend_turn_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let mut loads = Vec::new();
+    for _ in 0..2 {
+        let (manager, domain_rx) = build_session(
+            temp.path(),
+            &registry,
+            &sync,
+            "aelix-acp",
+            "load.txt",
+            "transcript-file",
+        )
+        .await;
+        let manager = manager.with_conversation_repository(Some(repo.clone()));
+        sync.attach(USER.into(), CONVERSATION.into(), domain_rx).await;
+        manager.warmup_session().await.unwrap();
+        AgentInstance::Acp(Arc::new(manager)).kill_and_wait(None).await;
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT json_extract(content, '$.content') FROM messages
+             WHERE acp_transcript_source = 'native' ORDER BY created_at, id",
+        )
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        loads.push(rows);
+        // An earlier release showed the first prompt as native stored it.
+        sqlx::query("UPDATE messages SET content = ? WHERE acp_native_entry_id = '1'")
+            .bind(serde_json::json!({ "content": stored[0].1 }).to_string())
+            .execute(db.pool())
+            .await
+            .unwrap();
+    }
+    assert_eq!(loads[0], loads[1], "the next load must repair a row stored earlier");
+    loads.remove(0)
+}
+
+#[tokio::test]
+async fn a_replay_shows_the_first_prompt_without_the_rules_the_host_added() {
+    let prompt = format!("{RULES}\n\nCompare the two reports");
+    let from_the_cli = format!("{RULES}\n\nPasted in the terminal");
+    let shown = shown_after_replay(
+        &["Compare the two reports", PASTED],
+        &[
+            ("user_message_chunk", &prompt),
+            ("agent_message_chunk", "Done"),
+            ("user_message_chunk", PASTED),
+            ("user_message_chunk", &from_the_cli),
+        ],
+    )
+    .await;
+    assert_eq!(shown, ["Compare the two reports", "Done", PASTED, &from_the_cli]);
+}
+
+#[tokio::test]
+async fn a_replay_keeps_the_rules_text_that_the_user_sent() {
+    // Copied from an earlier display, into a session that never had it injected.
+    let copied = format!("{RULES}\n\nWhy do I see this?");
+    let shown = shown_after_replay(&[&copied], &[("user_message_chunk", &copied)]).await;
+    assert_eq!(shown, [copied]);
 }

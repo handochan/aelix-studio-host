@@ -15,3 +15,4 @@ pub mod events;
 pub(crate) mod npx_cache_repair;
 mod sdk_tracing;
 pub mod send_error;
+pub(crate) mod session_instructions;

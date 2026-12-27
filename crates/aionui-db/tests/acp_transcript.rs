@@ -154,6 +154,43 @@ async fn migration_preserves_legacy_hidden_rows_and_display() {
 }
 
 #[tokio::test]
+async fn only_messages_the_host_stored_itself_show_what_the_user_submitted() {
+    let (repo, _db) = setup().await;
+    create(&repo, "child").await;
+    let submitted = async |conversation, text| repo.acp_input_was_submitted(OWNER, conversation, text).await.unwrap();
+    repo.insert_message(OWNER, &row("typed", false, "Typed in Studio"))
+        .await
+        .unwrap();
+    assert!(submitted("conversation", "Typed in Studio").await);
+    assert!(!submitted("conversation", "Typed in").await);
+    assert!(!submitted("child", "Typed in Studio").await);
+    assert!(
+        !repo
+            .acp_input_was_submitted("another-user", "conversation", "Typed in Studio")
+            .await
+            .unwrap()
+    );
+
+    // The replay archives the typed row and shows the agent's text instead.
+    repo.apply_acp_transcript(
+        OWNER,
+        "conversation",
+        "acp",
+        vec![replay("replayed", "1", "Stored by the agent")],
+    )
+    .await
+    .unwrap();
+    assert!(submitted("conversation", "Typed in Studio").await);
+    assert!(!submitted("conversation", "Stored by the agent").await);
+
+    // A fork starts with copies of the displayed rows as its own record.
+    repo.copy_messages_up_to(OWNER, "conversation", "child", (i64::MAX, "unused"), true)
+        .await
+        .unwrap();
+    assert!(submitted("child", "Stored by the agent").await);
+}
+
+#[tokio::test]
 async fn hidden_receipt_controls_visibility_with_identical_cli_input_and_old_echoes() {
     let (repo, db) = setup().await;
     let hidden = row("new-hidden", true, "same text");

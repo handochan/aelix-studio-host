@@ -403,6 +403,35 @@ fn preserve_verified_meta(previous: &MessageRow, message: &mut MessageRow) -> Re
     Ok(())
 }
 
+/// Whether the messages that the Host stored for this conversation itself,
+/// displayed or archived, include a submitted one with exactly this text.
+/// Replayed rows are no evidence: they repeat what the agent stored.
+pub(super) async fn input_was_submitted(
+    pool: &SqlitePool,
+    user_id: &str,
+    conversation_id: &str,
+    text: &str,
+) -> Result<bool, DbError> {
+    let submitted = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM (
+                SELECT conversation_id, content FROM messages
+                WHERE conversation_id = ?1 AND type = 'text' AND position = 'right' AND acp_transcript_source IS NULL
+                UNION ALL
+                SELECT conversation_id, content FROM acp_transcript_display_archive
+                WHERE conversation_id = ?1 AND type = 'text' AND position = 'right' AND acp_transcript_source IS NULL
+            ) own
+            JOIN conversations c ON c.id = own.conversation_id AND c.user_id = ?2
+            WHERE json_extract(CASE WHEN json_valid(own.content) THEN own.content ELSE '{}' END, '$.content') = ?3)",
+    )
+    .bind(conversation_id)
+    .bind(user_id)
+    .bind(text)
+    .fetch_one(pool)
+    .await?;
+    Ok(submitted)
+}
+
 pub(super) async fn bind_hidden_input(
     pool: &SqlitePool,
     user_id: &str,

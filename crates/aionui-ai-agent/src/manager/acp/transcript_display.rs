@@ -6,7 +6,7 @@ use aionui_db::{AcpTranscriptRow, NativeMessageKey};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::protocol::acp_transcript::{Coordinate, Role, Snapshot};
+use crate::protocol::acp_transcript::{Coordinate, IMAGE_PLACEHOLDER, Role, Snapshot};
 use crate::protocol::events::{AgentStreamEvent, session_notification_to_events};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -93,7 +93,7 @@ pub(super) fn project(snapshot: Snapshot, conversation_id: &str) -> Result<Vec<A
                 ContentBlock::Text(content) => content.text.as_str(),
                 // The native projection emits text placeholders. ACP-only
                 // image echoes can still arrive as ordinary ACP image blocks.
-                ContentBlock::Image(_) if native.is_none() => "[Image omitted from recovered history.]",
+                ContentBlock::Image(_) if native.is_none() => IMAGE_PLACEHOLDER,
                 _ => return Err("unsupported_transcript_content"),
             };
             if !text.is_empty() {

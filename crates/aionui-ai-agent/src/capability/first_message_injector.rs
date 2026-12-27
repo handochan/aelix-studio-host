@@ -8,8 +8,13 @@
 use std::sync::Arc;
 
 use aionui_api_types::SkillDeliveryMode;
+use aionui_db::models::MessageRow;
+use aionui_db::{DbError, IConversationRepository};
 
-use crate::capability::skill_manager::{AcpSkillManager, prepare_first_message_with_skills_index};
+use crate::capability::skill_manager::{
+    AcpSkillManager, content_after_injected_rules, prepare_first_message_with_skills_index,
+};
+use crate::protocol::acp_transcript::IMAGE_PLACEHOLDER;
 
 /// Configuration for the first-message injector.
 pub struct InjectionConfig<'a> {
@@ -77,6 +82,45 @@ pub async fn compose_injected_prefix(manager: &Arc<AcpSkillManager>, config: Inj
         Some(prefix) if prefix.trim().is_empty() => None,
         Some(prefix) => Some(prefix.trim_end().to_owned()),
     }
+}
+
+/// The content of a prompt row without the block that [`inject_first_message_prefix`]
+/// put in front of it, or `None` when the row has to stay as it is.
+///
+/// The agent stored such a prompt as the user's message, so a replay returns the
+/// whole text. Only a text that starts with a block composed for `preset_context`
+/// can change, and only when the messages the Host stored itself have the rest,
+/// and not the whole text, as something the user submitted. Rules-shaped text
+/// that the user typed or pasted therefore stays, in Studio and in the terminal.
+pub async fn without_injected_rules(
+    repo: &dyn IConversationRepository,
+    user_id: &str,
+    preset_context: Option<&str>,
+    row: &MessageRow,
+) -> Result<Option<String>, DbError> {
+    // Most rows are answers and tool cards. Parse only a possible match.
+    if row.r#type != "text" || row.position.as_deref() != Some("right") || !row.content.contains("[/Assistant Rules]") {
+        return Ok(None);
+    }
+    let Ok(mut content) = serde_json::from_str::<serde_json::Value>(&row.content) else {
+        return Ok(None);
+    };
+    let Some(whole) = content["content"].as_str() else {
+        return Ok(None);
+    };
+    let Some(users_part) = content_after_injected_rules(whole, preset_context) else {
+        return Ok(None);
+    };
+    // The Host stored the text it sent, without the notes that a replay adds for images.
+    let submitted = async |text: &str| {
+        repo.acp_input_was_submitted(user_id, &row.conversation_id, text.trim_end_matches(IMAGE_PLACEHOLDER))
+            .await
+    };
+    if !submitted(users_part).await? || submitted(whole).await? {
+        return Ok(None);
+    }
+    content["content"] = users_part.to_owned().into();
+    Ok(Some(content.to_string()))
 }
 
 fn is_light_mode(mode: &SkillDeliveryMode) -> bool {
@@ -175,6 +219,77 @@ mod tests {
         assert!(out.contains("Available Skills"));
         assert!(out.contains("skills show"));
         assert!(out.contains("[LOAD_SKILL:"));
+    }
+
+    /// Only the Host's record can tell an injected block from the same text sent
+    /// by the user, so every case names what the user submitted.
+    #[tokio::test]
+    async fn without_injected_rules_keeps_what_the_user_sent() {
+        use aionui_db::{SqliteConversationRepository, init_database_memory};
+
+        const USER: &str = "system_default_user";
+        /// tests/fixtures/aelix-context-controls.json in aelix-studio.
+        const PASTED: &str =
+            "[Assistant Rules]\nExample configuration for discussion.\n[/Assistant Rules]\n\n/compact example notes";
+        let rules = |context: &str| format!("[Assistant Rules]\n{context}\n[/Assistant Rules]\n\n");
+        let injected = |text: &str| rules("Rule A") + text;
+        let message = |id: String, position: &str, text: &str| MessageRow {
+            id: id.clone(),
+            conversation_id: "conversation".into(),
+            msg_id: Some(id),
+            r#type: "text".into(),
+            content: serde_json::json!({ "content": text }).to_string(),
+            position: Some(position.into()),
+            status: Some("finish".into()),
+            hidden: false,
+            created_at: 1,
+            backend_turn_id: None,
+        };
+
+        for (submitted, stored, changed) in [
+            // The Host added the block.
+            (
+                vec!["Compare".to_owned()],
+                injected("Compare"),
+                Some("Compare".to_owned()),
+            ),
+            (vec![PASTED.into()], injected(PASTED), Some(PASTED.into())),
+            (
+                vec!["Describe".into()],
+                injected("Describe") + IMAGE_PLACEHOLDER,
+                Some(format!("Describe{IMAGE_PLACEHOLDER}")),
+            ),
+            // The user sent the text as it is.
+            (vec![PASTED.into()], PASTED.into(), None),
+            (vec![injected("Why?")], injected("Why?"), None),
+            (vec!["Why?".into(), injected("Why?")], injected("Why?"), None),
+            // It came from the terminal, or belongs to other rules.
+            (vec!["Hello".into()], injected("Typed there"), None),
+            (vec!["Hello".into()], rules("Rule B") + "Hello", None),
+        ] {
+            let db = init_database_memory().await.unwrap();
+            sqlx::query(
+                "INSERT INTO conversations (id, user_id, name, type, extra, status, pinned, created_at, updated_at)
+                 VALUES ('conversation', ?, 'Rules', 'acp', '{}', 'finished', 0, 1, 1)",
+            )
+            .bind(USER)
+            .execute(db.pool())
+            .await
+            .unwrap();
+            let repo = SqliteConversationRepository::new(db.pool().clone());
+            for (index, text) in submitted.iter().enumerate() {
+                let row = message(format!("submitted-{index}"), "right", text);
+                repo.insert_message(USER, &row).await.unwrap();
+            }
+
+            let changes = async |position| {
+                let row = message("replayed".into(), position, &stored);
+                without_injected_rules(&repo, USER, Some("Rule A"), &row).await.unwrap()
+            };
+            let changed = changed.map(|text| serde_json::json!({ "content": text }).to_string());
+            assert_eq!(changes("right").await, changed, "{submitted:?}");
+            assert_eq!(changes("left").await, None, "an answer can quote the block");
+        }
     }
 
     /// `compose_injected_prefix` must produce the block WITHOUT the caller's
