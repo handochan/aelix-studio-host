@@ -686,6 +686,30 @@ impl AcpProtocol {
         self.relay.unsubscribe(binding, conn);
     }
 
+    pub(crate) fn questions(&self) -> Vec<(aionui_api_types::PendingConfirmation, bool)> {
+        self.relay.questions()
+    }
+
+    pub(crate) fn cancel_questions(&self) {
+        self.relay.cancel_questions();
+    }
+
+    pub(crate) fn answer_question(
+        &self,
+        id: &str,
+        call_id: &str,
+        option: &str,
+        admission: acp_relay::RelayWriteAdmission,
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<(), RelayError>>, RelayError> {
+        self.relay.answer_question(id, call_id, option, admission)
+    }
+
+    /// When the relay last delivered something, which counts as activity of
+    /// an agent whose children work between turns.
+    pub(crate) fn last_relayed_at(&self) -> aionui_common::TimestampMs {
+        self.relay.last_relayed_at()
+    }
+
     pub(crate) fn stop_idle_approvals(&self) -> Option<acp_relay::ManualStopWait> {
         self.relay.stop_idle_approvals()
     }
@@ -1257,6 +1281,10 @@ async fn run_sdk_background(
                             "notifications": handshake_relay.offers_notifications(),
                         }),
                     );
+                    if handshake_relay.offers_notifications() {
+                        // Subscribers can answer children's questions.
+                        meta.insert(acp_relay::CHILD_APPROVALS.into(), serde_json::json!(true));
+                    }
                     if handshake_relay.approvals.offered() {
                         meta.insert(super::bound_approval::META.into(), serde_json::json!({"version":1}));
                     }

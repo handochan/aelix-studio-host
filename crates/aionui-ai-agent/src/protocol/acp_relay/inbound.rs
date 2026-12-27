@@ -529,8 +529,20 @@ impl RelayConnection {
         if method == "$/cancel_request"
             && let Ok(request) = serde_json::from_value::<RequestId>(params["requestId"].clone())
         {
-            // The peer withdrew its request; a manual card for it goes too.
+            // The peer withdrew its request; a manual card or a question of
+            // the live binding goes too. The SDK never saw the latter.
             self.approvals.withdraw(&request);
+            if self.withdraw_question(&request) {
+                return Call::Consumed;
+            }
+        }
+        if self.candidate
+            && method == "session/request_permission"
+            && id
+                .as_ref()
+                .is_some_and(|id| self.admit_question(id, &params, raw.len()))
+        {
+            return Call::Consumed;
         }
         let mut call = json!({"jsonrpc":"2.0", "method":method, "params":params});
         if let Some(id) = id {

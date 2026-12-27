@@ -56,9 +56,9 @@ async fn queued_manual_reply_never_crosses_pipe_after_withdrawal() {
         let (mut writer, mut peer) = tokio::io::duplex(1);
         writer.write_all(b"x").await.unwrap();
         let delivery = queued
-            .manual
+            .answer
             .unwrap()
-            .write(&mut writer, &relay.approvals, &queued.line);
+            .write(&mut writer, &*relay.approvals, &queued.line);
         tokio::pin!(delivery);
         assert!(futures_util::poll!(&mut delivery).is_pending(), "pipe must be blocked");
         match reason {
@@ -133,9 +133,9 @@ async fn manual_reply_echoes_only_the_bound_card_nonce_and_choice() {
     let frame = rx.recv().await.unwrap();
     let mut bytes = Vec::new();
     frame
-        .manual
+        .answer
         .unwrap()
-        .write(&mut bytes, &relay.approvals, &frame.line)
+        .write(&mut bytes, &*relay.approvals, &frame.line)
         .await
         .unwrap();
     receipt.await.unwrap();
@@ -205,9 +205,9 @@ async fn malformed_current_replacement_withdraws_queued_reply() {
         );
         let f = rx.recv().await.unwrap();
         let mut bytes = Vec::new();
-        f.manual
+        f.answer
             .unwrap()
-            .write(&mut bytes, &relay.approvals, &f.line)
+            .write(&mut bytes, &*relay.approvals, &f.line)
             .await
             .unwrap();
         assert!(bytes.is_empty(), "{damage} delivered the previous selection");

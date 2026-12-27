@@ -1,4 +1,5 @@
 //! One-shot Studio permission cards share a generation lock with the physical ACP reply.
+//! [`Delivery`] writes that reply, and the answers of the scoped questions.
 use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
@@ -128,8 +129,10 @@ impl BoundApprovals {
         self.context.is_some()
     }
 
-    pub(super) fn conversation(&self) -> Option<&str> {
-        self.context.as_ref().map(|context| context.conversation.as_str())
+    /// Owner and conversation of a protected standalone task.
+    pub(super) fn audience(&self) -> Option<(&str, &str)> {
+        let context = self.context.as_ref()?;
+        Some((&context.owner, &context.conversation))
     }
 
     pub(super) fn attach_writer(&self, writer: mpsc::WeakSender<StandardFrame>) {
@@ -138,6 +141,10 @@ impl BoundApprovals {
 
     pub(super) fn writer(&self) -> Option<mpsc::Sender<StandardFrame>> {
         self.writer.get()?.upgrade()
+    }
+
+    pub(super) fn weak_writer(&self) -> Option<mpsc::WeakSender<StandardFrame>> {
+        self.writer.get().cloned()
     }
 
     pub(super) fn negotiate(&self, offer: Option<&Value>) {
@@ -439,15 +446,43 @@ impl BoundApprovals {
                 idle_cancel: None,
                 line,
                 request_id: None,
-                manual: Some(Delivery {
-                    id: id.into(),
-                    withdrawn: card.withdrawn.clone(),
-                    admission,
-                }),
+                answer: Some(Delivery::new(id, card.withdrawn.clone(), admission)),
             })
             .map_err(|_| RelayError::RateLimited)?;
         card.receipt = Some(tx);
         Ok(rx)
+    }
+}
+
+/// Pending requests of the peer whose answer is written under their lock, so
+/// that an answer and a withdrawal exclude each other.
+pub(super) trait AnswerTable: Sync {
+    /// Run `write` if `id` still waits for its answer. `write` returns whether
+    /// the whole answer is on the pipe, which settles the request.
+    fn write_answer(&self, id: &str, write: &mut dyn FnMut() -> bool);
+
+    /// No byte of the answer was written, or its line stayed incomplete.
+    fn unwritten(&self, id: &str, reason: RelayError);
+}
+
+impl AnswerTable for BoundApprovals {
+    fn write_answer(&self, id: &str, write: &mut dyn FnMut() -> bool) {
+        let mut state = self.binding.lock().unwrap();
+        let Some(binding) = state.as_mut() else { return };
+        let Some(card) = binding.cards.get_mut(id) else {
+            return;
+        };
+        if card.receipt.as_ref().is_none_or(|receipt| receipt.is_closed()) {
+            return;
+        }
+        if write() {
+            let _ = card.receipt.take().unwrap().send(());
+            binding.cards.remove(id);
+        }
+    }
+
+    fn unwritten(&self, id: &str, _reason: RelayError) {
+        self.remove(id);
     }
 }
 
@@ -458,10 +493,26 @@ pub(super) struct Delivery {
 }
 
 impl Delivery {
+    pub(super) fn new(
+        id: &str,
+        withdrawn: tokio_util::sync::CancellationToken,
+        admission: RelayWriteAdmission,
+    ) -> Self {
+        Self {
+            withdrawn,
+            id: id.into(),
+            admission,
+        }
+    }
+
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+
     pub(super) async fn write(
         self,
         writer: &mut (impl AsyncWrite + Unpin),
-        router: &BoundApprovals,
+        table: &dyn AnswerTable,
         line: &str,
     ) -> io::Result<()> {
         let mut sent = 0;
@@ -469,37 +520,44 @@ impl Delivery {
         loop {
             let lock = tokio::select! {
                 biased;
-                _ = self.withdrawn.cancelled() => None,
-                _ = tokio::time::sleep_until(deadline) => None,
-                lock = self.admission.acquire() => lock.ok(),
+                _ = self.withdrawn.cancelled() => Err(RelayError::StaleBinding),
+                _ = tokio::time::sleep_until(deadline) => Err(RelayError::DeadlineUnknown),
+                lock = self.admission.acquire() => lock,
             };
             let mut poll = None;
-            if let Some(_database_fence) = lock {
-                std::future::poll_fn(|cx| {
-                    self.admission.commit(&mut || {
-                        let mut state = router.binding.lock().unwrap();
-                        let Some(binding) = state.as_mut() else { return };
-                        let Some(card) = binding.cards.get_mut(&self.id) else {
-                            return;
-                        };
-                        if Instant::now() >= deadline || card.receipt.as_ref().is_none_or(|r| r.is_closed()) {
-                            return;
-                        }
-                        poll = Some(Pin::new(&mut *writer).poll_write(cx, &line.as_bytes()[sent..]));
-                        if let Some(Poll::Ready(Ok(n))) = poll
-                            && sent + n == line.len()
-                        {
-                            let _ = card.receipt.take().unwrap().send(());
-                            binding.cards.remove(&self.id);
-                        }
-                    });
-                    Poll::Ready(())
-                })
-                .await;
+            let mut reason = RelayError::StaleBinding;
+            match lock {
+                Ok(_database_fence) => {
+                    std::future::poll_fn(|cx| {
+                        self.admission.commit(&mut || {
+                            if Instant::now() >= deadline {
+                                return;
+                            }
+                            table.write_answer(&self.id, &mut || {
+                                let result = Pin::new(&mut *writer).poll_write(cx, &line.as_bytes()[sent..]);
+                                let whole = matches!(result, Poll::Ready(Ok(n)) if sent + n == line.len());
+                                poll = Some(result);
+                                whole
+                            });
+                        });
+                        Poll::Ready(())
+                    })
+                    .await;
+                    if self.admission.browser.as_ref().is_some_and(|guard| !guard.valid()) {
+                        reason = RelayError::AuthorizationRevoked;
+                    }
+                }
+                Err(refused) => reason = refused,
             }
             match poll {
                 None => {
-                    router.remove(&self.id);
+                    let reason = match reason {
+                        _ if sent > 0 => RelayError::TransportUnknown,
+                        // Nothing was sent, so nothing is unknown either.
+                        RelayError::DeadlineUnknown => RelayError::Unavailable,
+                        reason => reason,
+                    };
+                    table.unwritten(&self.id, reason);
                     // An unterminated partial frame must never be completed by a later write.
                     return if sent == 0 {
                         Ok(())

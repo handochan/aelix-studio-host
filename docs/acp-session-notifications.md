@@ -1,10 +1,10 @@
-# ACP session notifications
+# ACP session notifications and questions
 
-How the protected Studio listener relays agent notifications to the sockets that subscribed to one conversation. This is the Host side (H2) of the frozen S3 contract, on top of the [H1 request relay](host-32/README.md). [Contract](https://github.com/handochan/aelix-acp/blob/2fca8d21b7b02635164274da3bb7e0aa159dc5cc/docs/studio-93-s3-contract.md) · [Issue](https://github.com/handochan/aelix-studio-host/issues/73)
+How the protected Studio listener relays agent notifications to the sockets that subscribed to one conversation, and how it asks the operator the questions of a parent and its children. This is the Host side (H2) of the frozen S3 contract, on top of the [H1 request relay](host-32/README.md). [Contract](https://github.com/handochan/aelix-acp/blob/2fca8d21b7b02635164274da3bb7e0aa159dc5cc/docs/studio-93-s3-contract.md) · [Issue](https://github.com/handochan/aelix-studio-host/issues/73)
 
 ## Negotiation
 
-The Host offers `"aelix/sessionRelay":{"version":1,"notifications":true}` to the standalone built-in Aelix task of a conversation on the protected listener. A team member keeps the H1 offer (`notifications:false`), because it has no conversation of its own to deliver to.
+The Host offers `"aelix/sessionRelay":{"version":1,"notifications":true}` and `"aelix/childApprovals":true` to the standalone built-in Aelix task of a conversation on the protected listener. A team member keeps the H1 offer (`notifications:false`), because it has no conversation of its own to deliver to.
 
 The lists in the initialize response are upper bounds by direction. Every `session/new`, `session/load` and `session/fork` reply narrows them again for its own session:
 
@@ -38,7 +38,7 @@ An unprotected listener does not know these names and answers `REALTIME_UNSUPPOR
 | `EXT_STALE_BINDING` | The binding is not the live one. Discover again. |
 | `EXT_RATE_LIMITED` | The budget is used up, or the socket holds eight other subscriptions. |
 
-The stream frames of an ACP conversation (`message.stream`) go to every socket of the owner as before. They now also name the live `bindingId`, so a client notices a session that it has not discovered yet. Questions from the ordinary permission router do not carry it.
+The stream frames of an ACP conversation (`message.stream`) go to every socket of the owner as before. They now also name the live `bindingId`, so a client notices a session that it has not discovered yet. Questions from the ordinary permission router do not carry it. A `bindingId` on a question means that its answer takes the path below.
 
 ## What the Host reads
 
@@ -47,11 +47,33 @@ A relayed line is `{"jsonrpc":"2.0","method":…,"params":{"sessionId","bindingI
 - A line for another session or binding is dropped without a trace.
 - A line of the live binding that cannot be relayed whole, unreadable input, and a frame over the rate are gaps. Every subscriber gets one `EXT_RESYNC_REQUIRED` and loses its subscription. The binding stays, and a client recovers by discovering and subscribing again.
 
+## Questions
+
+Every `session/request_permission` of a binding that relays notifications enters one table, the parent's and the children's alike. The ordinary call-ID router and the automatic approval for team tools never see it. The manual cards of [manual approval](acp-manual-approval.md) keep their own path.
+
+A question is one opaque instance. The Host shows it to subscribed sockets only:
+
+| Surface | Shape |
+| --- | --- |
+| `message.stream` with `type:"acp_permission"` | `{user_id, conversation_id, bindingId, msg_id, turn_id, hidden:false, data:{session_id, tool_call, options}}` |
+| `GET /api/conversations/{id}/confirmations` | An ordinary row plus `bindingId` and `tool_call`, in the order of arrival |
+| `POST /api/conversations/{id}/confirmations/{callId}/confirm` | `{msg_id, data}` with the instance and one offered `option_id` |
+| `confirmation.remove` | `{conversation_id, bindingId, id}` |
+
+`msg_id` and the row's `id` are the instance. `turn_id` is the running prompt's host turn. It is empty for a background child and while no prompt runs. Such a question counts in the runtime's `pending_confirmations`, but the conversation stays idle and the operator can send the next message.
+
+- **Answer.** The confirmation needs the protected admission, and a browser also needs its double-submit token (403 `CSRF_INVALID`). It does not use up the budget for extension calls. The Host checks the owner, instance, call, offered option and live binding, and writes the reply under the same lock that retires the question. The first answer wins across all tabs. If the reply cannot be written, for example after a logout, the question waits again.
+- **End.** `$/cancel_request` ends the named question. Stop ends all questions of the session, and a retired binding takes its own along. ACP gets `cancelled` for each of them exactly once. A late, repeated or unknown answer gets 400 `Pending permission expired`, even if a new question about the same call waits in the ordinary router.
+- **No scope.** A question before the open reply is cancelled at once. The parent of a binding without notifications keeps the ordinary router, and a child's question there is cancelled, because nobody could subscribe to it.
+- **Bounds.** A binding holds at most 128 questions and 32 MiB of their requests. A further one is cancelled. A question that does not fit into a socket's queue ends the subscription with `EXT_RESYNC_REQUIRED` and is recovered by reading the confirmations.
+
+Losing a socket does not end a question. A new subscription does not repeat it either: a client reads the confirmations after each ACK.
+
 ## Limits and pressure
 
 | Limit | Value |
 | --- | --- |
-| Discovery, calls and subscription changes per principal | 10 per second, burst 20. A release is never refused. |
+| Discovery, calls and subscription changes per principal | 10 per second, burst 20. A release is never refused, and answers do not count. |
 | Relayed notifications per binding | 30 per second, burst 60 |
 | Subscriptions per socket | 8 |
 | Waiting frames per socket, over all its subscriptions | 32 frames or 512 KiB |
@@ -64,7 +86,7 @@ These frames wait in a queue of their own, apart from the ordinary channel of th
 | --- | --- |
 | Unsubscribe, disconnect | The subscriptions of that socket |
 | Logout, session expiry, a newer session generation | The sockets of that login |
-| Restart, replacement, deletion, another open request, loss of the agent | The binding |
+| Restart, replacement, deletion, another open request, loss of the agent | The binding with its questions |
 
 Each of these withdraws the frames that still wait. The send loop hands a frame to the socket under the lock of its queue and, for a browser, under the token issuer's revocation fence. A revocation therefore comes before the hand-off, and the frame is never sent, or after it.
 

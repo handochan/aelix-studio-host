@@ -1,6 +1,8 @@
-//! Agent notifications of one live binding, relayed to subscribed sockets.
-//! The Host reads the envelope only; the payload crosses unread.
+//! What one live binding delivers to its subscribed sockets alone. The Host
+//! reads only the envelope of a relayed notification; the payload crosses
+//! unread.
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use aionui_realtime::{ConnectionId, ScopedFeed, ScopedQueue, SubscribeError};
@@ -14,6 +16,7 @@ const PER_SECOND: f64 = 30.0;
 const BURST: f64 = 60.0;
 
 pub(super) struct ExtensionFeed {
+    owner: String,
     conversation: String,
     binding: String,
     sockets: Arc<ScopedFeed>,
@@ -22,11 +25,12 @@ pub(super) struct ExtensionFeed {
 }
 
 impl ExtensionFeed {
-    pub(super) fn new(conversation: &str, binding: &str) -> Self {
+    pub(super) fn new(owner: &str, conversation: &str, binding: &str) -> Self {
         let resync = json!({"name":"conversation.acpExtensionError","data":{
             "conversationId":conversation, "bindingId":binding, "code":"EXT_RESYNC_REQUIRED"
         }});
         Self {
+            owner: owner.into(),
             conversation: conversation.into(),
             binding: binding.into(),
             sockets: ScopedFeed::new(conversation, resync.to_string()),
@@ -67,6 +71,22 @@ impl ExtensionFeed {
         let admitted = left >= 1.0;
         *budget = (if admitted { left - 1.0 } else { left }, now);
         admitted
+    }
+
+    /// Deliver a frame of the ordinary conversation surface. It takes no
+    /// number of the relayed sequence.
+    pub(super) fn publish(&self, name: &str, mut data: Value) {
+        data["conversation_id"] = json!(self.conversation);
+        data["bindingId"] = json!(self.binding);
+        self.sockets.publish(json!({"name":name,"data":data}).to_string());
+    }
+
+    /// Deliver a `message.stream` frame.
+    pub(super) fn stream(&self, kind: &str, msg_id: &str, turn_id: &str, data: Value) {
+        self.publish(
+            "message.stream",
+            json!({"user_id":self.owner, "type":kind, "msg_id":msg_id, "turn_id":turn_id, "hidden":false, "data":data}),
+        );
     }
 
     pub(super) fn close(&self) {
@@ -153,12 +173,23 @@ impl RelayConnection {
             return false;
         }
         match payload {
-            Some(payload) => feed.relay(method, payload),
+            Some(payload) => {
+                self.note_activity();
+                feed.relay(method, payload)
+            }
             None => {
                 feed.sockets.resync("frame not relayed whole");
                 false
             }
         }
+    }
+
+    pub(super) fn note_activity(&self) {
+        self.relayed_at.store(aionui_common::now_ms(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn last_relayed_at(&self) -> aionui_common::TimestampMs {
+        self.relayed_at.load(Ordering::Relaxed)
     }
 
     /// Input that cannot be read, or a request under a notification's name,

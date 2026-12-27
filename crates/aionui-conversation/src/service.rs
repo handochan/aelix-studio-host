@@ -842,7 +842,14 @@ impl ConversationService {
         let agent = self.task_manager.get_task(conversation_id);
         let has_task = agent.is_some();
         let task_status = agent.as_ref().and_then(|agent| agent.status());
-        let pending_confirmations = agent.as_ref().map(|agent| agent.get_confirmations().len()).unwrap_or(0);
+        let ordinary = agent.as_ref().map(|agent| agent.get_confirmations().len()).unwrap_or(0);
+        let questions = match agent.as_ref() {
+            Some(AgentInstance::Acp(acp)) => acp.questions(),
+            _ => Vec::new(),
+        };
+        // A background child can ask while the conversation is idle. That
+        // must not keep the operator from sending the next message.
+        let blocking = ordinary + questions.iter().filter(|(_, in_turn)| *in_turn).count();
         // `supports_midturn_delivery` is a STATIC property of the backend TYPE:
         // a live agent reads it from its capabilities (authoritative), and
         // without one it MUST come from the conversation's backend identity —
@@ -858,9 +865,10 @@ impl ConversationService {
             conversation_id,
             task_status,
             has_task,
-            pending_confirmations,
+            blocking,
             supports_midturn_delivery,
         );
+        summary.pending_confirmations = ordinary + questions.len();
         // After an unconfirmed protected Stop the binding refuses prompts
         // until Restart replaces it. Do not advertise a Send that would fail.
         if agent.as_ref().is_some_and(AgentInstance::refuses_prompts) {
@@ -3537,11 +3545,14 @@ impl ConversationService {
 // ── Confirmation System ─────────────────────────────────────────────
 
 impl ConversationService {
-    /// Get the list of pending confirmations for a conversation.
+    /// Get the list of pending confirmations for a conversation. Questions of
+    /// a subscribed binding appear only with `questions`, which takes the
+    /// admission of the protected listener.
     pub async fn list_confirmations(
         &self,
         user_id: &str,
         conversation_id: &str,
+        questions: bool,
         task_manager: &Arc<dyn IWorkerTaskManager>,
     ) -> Result<ConfirmationListResponse, ConversationError> {
         self.conversation_repo
@@ -3553,8 +3564,14 @@ impl ConversationService {
 
         let mut cards = Vec::new();
         task_manager.visit_approval_task(conversation_id, &mut |agent, _opening| {
-            if !matches!(agent, AgentInstance::Acp(a) if !a.relay_owned_by(user_id)) {
-                cards = agent.get_confirmations();
+            if matches!(agent, AgentInstance::Acp(acp) if !acp.relay_owned_by(user_id)) {
+                return;
+            }
+            cards = agent.get_confirmations().into_iter().map(Into::into).collect();
+            if let AgentInstance::Acp(acp) = agent
+                && questions
+            {
+                cards.extend(acp.questions().into_iter().map(|(row, _)| row));
             }
         });
         Ok(cards)

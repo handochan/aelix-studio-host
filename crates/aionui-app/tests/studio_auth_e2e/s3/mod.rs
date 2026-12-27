@@ -11,6 +11,7 @@ use tokio::net::{TcpStream, UnixListener};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 
+mod approvals;
 mod delivery;
 mod replay;
 mod trace;
@@ -102,6 +103,12 @@ impl Rig {
         tokio::spawn(async move { request.send().await.unwrap() })
     }
 
+    /// Open a conversation whose binding relays everything of the contract.
+    async fn open_full(&self, conversation: &Conversation) -> (Agent, String) {
+        let (requests, notifications) = replay::full_lists();
+        self.open(conversation, "s-42", &requests, &notifications).await
+    }
+
     /// Open a conversation whose binding relays `requests` and `notifications`.
     /// One that has been open before loads its saved session.
     async fn open(
@@ -154,6 +161,29 @@ impl Rig {
             .execute(&self.pool)
             .await
             .unwrap();
+    }
+
+    /// The conversation opened this session in an earlier run of the Host.
+    async fn save_session(&self, conversation: &Conversation, session: &str) {
+        sqlx::query(
+            "INSERT INTO acp_session (conversation_id, agent_source, agent_id, session_id, session_status,
+                 session_config, last_active_at)
+             VALUES (?, 'builtin', 'builtin-aelix', ?, 'idle', '{}', 1)
+             ON CONFLICT (conversation_id) DO UPDATE SET session_id = excluded.session_id",
+        )
+        .bind(&conversation.id)
+        .bind(session)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
+    /// The pending confirmations as the desktop app reads them.
+    async fn pending(&self, conversation: &Conversation) -> Vec<Value> {
+        let url = format!("{}/confirmations", conversation.root);
+        let response = self.desktop(reqwest::Method::GET, &url).send().await.unwrap();
+        let mut body = read(response, StatusCode::OK).await;
+        serde_json::from_value(body["data"].take()).unwrap()
     }
 
     async fn discover(&self, conversation: &Conversation) -> Value {
@@ -414,10 +444,14 @@ impl Socket {
     }
 }
 
-/// Frames that belong to the subscriptions of this contract.
+/// Frames that belong to the subscriptions of this contract, or could be
+/// mistaken for one of them.
 fn scoped(frame: &Value) -> bool {
-    let name = frame["name"].as_str().unwrap_or_default();
-    name.starts_with("conversation.acpExtension") || name == "realtime.error"
+    match frame["name"].as_str().unwrap_or_default() {
+        "message.stream" => frame["data"]["type"] == "acp_permission",
+        "confirmation.remove" | "realtime.error" => true,
+        name => name.starts_with("conversation.acpExtension"),
+    }
 }
 
 /// The browser cookies of one login and its double-submit token.

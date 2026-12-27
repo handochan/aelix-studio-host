@@ -1620,7 +1620,7 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
     }
 
     fn last_activity_at(&self) -> TimestampMs {
-        self.runtime.last_activity_at()
+        self.runtime.last_activity_at().max(self.protocol.last_relayed_at())
     }
 
     fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent> {
@@ -1743,6 +1743,7 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
     #[tracing::instrument(skip_all, fields(conversation_id = %self.params.conversation_id))]
     async fn cancel(&self) -> Result<(), AgentError> {
         self.stop_bound_approvals();
+        self.protocol.cancel_questions();
         info!("Cancelling ACP session");
         let session_id = self.session.read().await.session_id().map(ToOwned::to_owned);
         if let Some(sid) = &session_id {
@@ -1897,6 +1898,26 @@ impl AcpAgentManager {
         let mut cards = self.permission_router.get_confirmations();
         cards.extend(self.protocol.bound_approvals().confirmations());
         cards
+    }
+
+    /// Questions of the live binding for its subscribers, and whether the
+    /// running prompt waits for each of them.
+    pub fn questions(&self) -> Vec<(aionui_api_types::PendingConfirmation, bool)> {
+        self.protocol.questions()
+    }
+
+    pub fn answer_question(
+        &self,
+        id: &str,
+        call_id: &str,
+        data: &Value,
+        admission: crate::protocol::acp_relay::RelayWriteAdmission,
+    ) -> Result<
+        tokio::sync::oneshot::Receiver<Result<(), crate::protocol::acp_relay::RelayError>>,
+        crate::protocol::acp_relay::RelayError,
+    > {
+        let option = confirm_option_id(data).ok_or(crate::protocol::acp_relay::RelayError::StaleBinding)?;
+        self.protocol.answer_question(id, call_id, &option, admission)
     }
 
     pub(crate) fn disable_bound_approvals(&self) {

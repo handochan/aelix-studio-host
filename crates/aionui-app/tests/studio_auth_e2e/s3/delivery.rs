@@ -14,13 +14,6 @@ fn activity(conversation: &Conversation, binding: &str, sequence: u64, payload: 
         "relaySeq":sequence,"method":ACTIVITY,"payload":payload}})
 }
 
-impl Rig {
-    async fn open_full(&self, conversation: &Conversation) -> (Agent, String) {
-        let (requests, notifications) = replay::full_lists();
-        self.open(conversation, "s-42", &requests, &notifications).await
-    }
-}
-
 /// Two parents may use the same session and child IDs.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_subscription_reaches_one_conversation_of_its_owner() {
@@ -458,6 +451,26 @@ async fn relayed_content_stays_out_of_the_logs() {
         .await;
     tab.next().await;
     tab.next().await;
+    // A question, its recovery, a refused answer and the answer.
+    tab.acknowledged(&conversation.id, &binding).await;
+    agent
+        .send(&json!({"jsonrpc":"2.0","id":"relay-secret","method":"session/request_permission","params":{
+            "sessionId":"s-42","toolCall":{"toolCallId":"call","title":"relay-secret","rawInput":{"text":"relay-secret"},
+                "locations":[{"path":"/relay-secret"}],"_meta":{"aelix/child":{"id":"relay-secret"}}},
+            "options":[{"optionId":"allow-once","name":"relay-secret","kind":"allow_once"}]}}))
+        .await;
+    assert_eq!(tab.next().await["data"]["type"], "acp_permission");
+    let question = rig.pending(&conversation).await.remove(0);
+    for (option, status) in [
+        ("relay-secret", StatusCode::BAD_REQUEST),
+        ("allow-once", StatusCode::OK),
+    ] {
+        let url = format!("{}/confirmations/call/confirm", conversation.root);
+        let answer = rig.desktop(reqwest::Method::POST, &url);
+        let answer = answer.json(&json!({"msg_id":question["id"],"data":option}));
+        read(answer.send().await.unwrap(), status).await;
+    }
+    assert_eq!(agent.next().await["id"], "relay-secret");
     agent.settled().await;
     assert!(!secret_in_logs.0.load(std::sync::atomic::Ordering::Relaxed));
 }

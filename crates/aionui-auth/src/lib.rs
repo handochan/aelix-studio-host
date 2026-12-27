@@ -60,7 +60,7 @@ pub use cookie::CookieConfig;
 pub use security::security_headers_middleware;
 
 // CSRF protection
-pub use csrf::csrf_middleware;
+pub use csrf::{csrf_middleware, csrf_token_matches};
 
 // Auth middleware
 pub use middleware::{

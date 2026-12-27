@@ -92,7 +92,9 @@ pub use channel::{
     SyncChannelSettingsRequest, TestPluginExtraConfig, TestPluginRequest, TestPluginResponse, UserAuthorizedPayload,
 };
 pub use chat_file::ChatFileRef;
-pub use confirmation::{ApprovalCheckQuery, ApprovalCheckResponse, ConfirmRequest, ConfirmationListResponse};
+pub use confirmation::{
+    ApprovalCheckQuery, ApprovalCheckResponse, ConfirmRequest, ConfirmationListResponse, PendingConfirmation,
+};
 pub use connection_test::TestBedrockConnectionRequest;
 pub use conversation::{
     AELIX_EXPECTED_FORK_HEAD, AELIX_FORK_POINT, ActiveCountResponse, AssistantConversationOverridesRequest,

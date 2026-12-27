@@ -17,7 +17,7 @@ struct Parent {
 }
 
 /// Opt-ins that the Host does not send yet.
-const NOT_OFFERED_YET: &[&str] = &["aelix/childApprovals", "aelix/nestedToolCalls", "aelix/notices"];
+const NOT_OFFERED_YET: &[&str] = &["aelix/nestedToolCalls", "aelix/notices"];
 
 /// These traces show a Host that offers less than this one.
 const REDUCED_OFFER: &[&str] = &[
@@ -26,6 +26,10 @@ const REDUCED_OFFER: &[&str] = &[
     "missing-effective-echo",
     "approval-opt-out",
 ];
+
+/// These traces end with the answer and leave out that the question then
+/// disappears from the remaining tab, which the others show.
+const UNSHOWN_REMOVAL: [&str; 2] = ["recover-pending-after-disconnect", "composed-load-stop-and-reuse"];
 
 struct Player<'a> {
     rig: &'a mut Rig,
@@ -43,6 +47,7 @@ struct Player<'a> {
     browser: Option<Browser>,
     /// The payload that gave a line its exact length.
     sized: Option<Value>,
+    prompting: bool,
 }
 
 /// The traces of one rig share its operator's budget for discovery, calls and
@@ -77,6 +82,7 @@ impl<'a> Player<'a> {
             opening: None,
             browser: None,
             sized: None,
+            prompting: false,
         };
         // Shown only when the test fails.
         println!("{id}");
@@ -98,8 +104,13 @@ impl<'a> Player<'a> {
         if let Some(parents) = given["liveParents"].as_array() {
             scopes = parents.clone();
         }
-        let first = self.trace["frames"][0]["wire"]["method"].as_str().unwrap_or_default();
-        let (initializes, forks) = (first == "initialize", first == "session/fork");
+        let method = |frame: &Value| frame["wire"]["method"].as_str().unwrap_or_default().to_owned();
+        let frames = self.trace["frames"].as_array().unwrap();
+        let initializes = method(&frames[0]) == "initialize";
+        let opens = opens_session(&frames[0]["wire"]);
+        let first_open = frames.iter().find(|frame| opens_session(&frame["wire"])).map(method);
+        let loads = (initializes || opens) && first_open.as_deref() == Some("session/load");
+        let forks = first_open.as_deref() == Some("session/fork");
         for scope in &scopes {
             let name = scope["conversationId"].as_str().unwrap();
             let conversation = self
@@ -108,13 +119,16 @@ impl<'a> Player<'a> {
                 .await;
             self.names.set(name, &conversation.id);
             let mut agent = None;
-            if initializes || forks {
+            if initializes || opens {
                 if forks {
                     self.rig.fork(&conversation, "s-42", "entry-7").await;
                 }
+                if loads {
+                    self.rig.save_session(&conversation, "s-42").await;
+                }
                 self.opening = Some(self.rig.ensure(&conversation));
                 let mut live = self.rig.agent().await;
-                if forks {
+                if opens {
                     let (requests, notifications) = full_lists();
                     live.initialize(&requests, &notifications).await;
                 }
@@ -144,12 +158,14 @@ impl<'a> Player<'a> {
             }
             self.parents.insert(name.into(), Parent { conversation, agent });
         }
-        if given["authenticated"] == "same-origin-authenticated-browser" {
+        if given["authenticated"] == "same-origin-authenticated-browser" || given["browserCsrf"] == "valid" {
             self.browser = Some(Browser::login(self.rig, &self.parents["c-17"].conversation).await);
         }
         self.advance_sequence().await;
-        for name in given["connected"].as_array().into_iter().flatten() {
-            self.socket(name.as_str().unwrap()).await;
+        for list in ["connected", "ownerConnections"] {
+            for name in given[list].as_array().into_iter().flatten() {
+                self.socket(name.as_str().unwrap()).await;
+            }
         }
         for name in given["acknowledgedSockets"].as_array().into_iter().flatten() {
             let (conversation, binding) = (self.names.get("c-17").to_owned(), self.names.get("b-21").to_owned());
@@ -249,6 +265,7 @@ impl<'a> Player<'a> {
         let agent = parent.agent.as_mut().unwrap();
         let (id, _prompt) = self.rig.prompt(&parent.conversation, agent).await;
         self.names.set(turn, &id);
+        self.prompting = true;
         if let Some(call) = self.trace["given"]["parentToolCall"].as_str() {
             let card = json!({"sessionUpdate":"tool_call","toolCallId":call,"title":"agent","status":"in_progress"});
             agent.update("s-42", card).await;
@@ -303,6 +320,10 @@ impl<'a> Player<'a> {
                 self.request(frame);
                 Ok(())
             }
+            ("studio", "host") if frame["transition"] == "socket-disconnect" => {
+                drop(self.sockets.remove(frame["socket"].as_str().unwrap()));
+                Ok(())
+            }
             ("studio", "host") => {
                 self.pace.charge().await;
                 let data = self.names.fill(&wire["data"]);
@@ -336,6 +357,13 @@ impl<'a> Player<'a> {
             }
             ("host", "acp") => self.agent_receives(frame).await,
             ("acp", "host") => {
+                if self.trace["given"]["turn"] == "active"
+                    && wire["params"].get("toolCall").is_some()
+                    && wire["params"].get("_meta").is_none()
+                    && !self.prompting
+                {
+                    self.start_prompt().await;
+                }
                 self.agent_sends(frame).await;
                 Ok(())
             }
@@ -349,9 +377,9 @@ impl<'a> Player<'a> {
             .as_str()
             .unwrap()
             .split('/')
-            .map(|part| match part {
-                "c-17" | "c-18" => self.names.get(part).to_owned(),
-                part => part.to_owned(),
+            .map(|part| match self.names.fill(&json!(part)) {
+                Value::String(part) => part,
+                _ => unreachable!(),
             })
             .collect();
         let method = wire["http"].as_str().unwrap().parse().unwrap();
@@ -510,7 +538,11 @@ impl<'a> Player<'a> {
             }
         }
         for (name, socket) in &mut self.sockets {
-            let extra = socket.sent().await;
+            let mut extra = socket.sent().await;
+            if UNSHOWN_REMOVAL.contains(&id) {
+                let removal = extra.pop().expect("the last answer removes its question");
+                assert_eq!(removal["name"], "confirmation.remove", "{id}");
+            }
             assert!(extra.is_empty(), "{id}: {name} also received {extra:?}");
         }
         let expected = &self.trace["expect"];
@@ -666,23 +698,26 @@ const ELSEWHERE: &[(&str, &str)] = &[
         "foreign-binding-at-acp",
         "ACP refuses a call that this Host never sends",
     ),
+    ("missing-confirm-csrf", "a_browser_needs_its_csrf_token_to_answer"),
     ("late-http-page", "Studio discards an answer that comes too late"),
     ("unverifiable-native-question", "ACP answers it without the Host"),
 ];
 
-/// Traces that need the approval and notice opt-ins, which the Host does not
-/// offer yet.
-const NOT_OFFERED: &[&str] = &[
+const APPROVALS: &[&str] = &[
     "allow-once",
     "allow-always",
     "reject-once",
     "withdraw-only-original",
     "recover-pending-after-disconnect",
-    "missing-confirm-csrf",
     "child-question-before-echo",
     "untagged-permission-before-echo",
     "composed-load-stop-and-reuse",
     "owner-private-file-and-error",
+];
+
+/// Traces that need the nested-call and notice opt-ins, which the Host does
+/// not offer yet.
+const NOT_OFFERED: &[&str] = &[
     "register-two-children",
     "nested-tool-lifetime",
     "late-original-parent",
@@ -694,7 +729,7 @@ const NOT_OFFERED: &[&str] = &[
 
 #[test]
 fn every_trace_is_accounted_for_once() {
-    let mut listed: Vec<&str> = [NEGOTIATION, RECORD, CONTROL, WAKE, DELIVERY, NOT_OFFERED].concat();
+    let mut listed: Vec<&str> = [NEGOTIATION, RECORD, CONTROL, WAKE, DELIVERY, APPROVALS, NOT_OFFERED].concat();
     listed.extend(ELSEWHERE.iter().map(|(id, _)| *id));
     listed.sort_unstable();
     let traces = contract();
@@ -737,4 +772,9 @@ async fn wake_traces() {
 #[tokio::test(flavor = "multi_thread")]
 async fn delivery_traces() {
     replay(DELIVERY).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn approval_traces() {
+    replay(APPROVALS).await;
 }
