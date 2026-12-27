@@ -23,6 +23,7 @@ use aionui_common::ApiError;
 use aionui_common::constants::{COOKIE_MAX_AGE_DAYS, REFRESH_COOKIE_NAME};
 use aionui_db::{DbError, IUserRepository, UserStatus, UserType, models::User};
 
+use crate::account::{AccountError, reset_local_password};
 use crate::error::AuthError;
 use crate::extract::{extract_cookie_value, extract_token_from_headers};
 use crate::middleware::{AuthIdentityMode, AuthState, CurrentUser, auth_middleware};
@@ -51,6 +52,17 @@ impl From<AuthError> for ApiError {
             AuthError::TokenBlacklisted => ApiError::Unauthorized("Token has been revoked".into()),
             AuthError::RateLimited => ApiError::RateLimited,
             AuthError::HashError(msg) => ApiError::Internal(format!("Password hash error: {msg}")),
+        }
+    }
+}
+
+impl From<AccountError> for ApiError {
+    fn from(err: AccountError) -> Self {
+        match err {
+            AccountError::InvalidUsername(msg) | AccountError::WeakPassword(msg) => ApiError::BadRequest(msg),
+            AccountError::AlreadyExists(_) => ApiError::Conflict(err.to_string()),
+            AccountError::Hash => ApiError::Internal(err.to_string()),
+            AccountError::Db(err) => db_error_to_api_error(err),
         }
     }
 }
@@ -1108,28 +1120,16 @@ async fn resolve_webui_admin(user_repo: &dyn IUserRepository) -> Result<User, Ap
 
 /// Replace the operator's password and end every sign-in that came before it.
 ///
-/// The password and the session generation change in one write, so an earlier
-/// session is refused at its next request, refresh or socket check. Unused QR
-/// tokens are withdrawn first, so none of them outlives the old password.
+/// `reset_local_password` changes the password and the session generation in one
+/// write, so an earlier session is refused at its next request, refresh or socket
+/// check. Unused QR tokens are withdrawn first, so none outlives the old password.
 ///
 /// The caller stays connected: it is the desktop app, which is admitted by its
 /// launch credential and not by a session. `session_revoked_hook` is not run,
 /// because it would also close the app's own socket and stop running agents.
-async fn replace_operator_password(state: &AuthRouterState, password: String) -> Result<(), ApiError> {
-    let user = resolve_webui_admin(&*state.user_repo).await?;
-
-    let new_hash = tokio::task::spawn_blocking(move || hash_password(&password))
-        .await
-        .map_err(|e| ApiError::Internal(format!("Task join error: {e}")))??;
-
+async fn replace_operator_password(state: &AuthRouterState, password: &str) -> Result<(), ApiError> {
     state.qr_token_store.clear();
-    state
-        .user_repo
-        .reset_password(&user.id, &new_hash)
-        .await
-        .map_err(|e| ApiError::Internal(format!("Database error: {e}")))?;
-
-    tracing::info!(user_id = %user.id, "operator password replaced; earlier sign-ins ended");
+    reset_local_password(&*state.user_repo, None, password).await?;
     Ok(())
 }
 
@@ -1145,7 +1145,7 @@ async fn webui_change_password_handler(
     let Json(req) = body.map_err(ApiError::from)?;
 
     validate_password(&req.new_password)?;
-    replace_operator_password(&state, req.new_password).await?;
+    replace_operator_password(&state, &req.new_password).await?;
 
     Ok(Json(ApiResponse::message("Password changed successfully")))
 }
@@ -1187,7 +1187,7 @@ async fn webui_reset_password_handler(
     ensure_local_mode(state.local)?;
 
     let new_password = generate_password(RESET_PASSWORD_LEN);
-    replace_operator_password(&state, new_password.clone()).await?;
+    replace_operator_password(&state, &new_password).await?;
 
     Ok(Json(ApiResponse::ok(WebuiResetPasswordResponse { new_password })))
 }

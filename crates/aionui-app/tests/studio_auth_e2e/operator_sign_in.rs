@@ -77,14 +77,24 @@ impl StudioHost {
 
     /// Open `/ws` with one credential header and wait until the host serves it.
     async fn socket(&self, credential: &'static str, value: &str) -> Socket {
-        let mut upgrade = self.upgrade();
+        self.socket_at("/ws", credential, value).await
+    }
+
+    async fn socket_at(&self, path: &str, credential: &'static str, value: &str) -> Socket {
+        let mut upgrade = self.upgrade_path(path);
         upgrade.headers_mut().insert(credential, value.parse().unwrap());
         let (mut socket, _) = tokio_tungstenite::connect_async(upgrade).await.unwrap();
-        socket.send(Message::Ping(vec![1].into())).await.unwrap();
-        let served = frames_until(&mut socket, |frame| matches!(frame, Message::Pong(_)).then_some(())).await;
-        assert_eq!(served, Some(()), "{credential}");
+        assert!(answers(&mut socket).await, "{path} with {credential}");
         socket
     }
+}
+
+/// Whether the host still serves the socket.
+async fn answers(socket: &mut Socket) -> bool {
+    let sent = socket.send(Message::Ping(vec![1].into())).await.is_ok();
+    sent && frames_until(socket, |frame| frame.is_pong().then_some(()))
+        .await
+        .is_some()
 }
 
 /// The first frame `pick` accepts, or `None` if the socket ends or stays silent.
@@ -197,6 +207,20 @@ async fn other_sessions_end(route: &str) {
     assert_eq!(host.api_status(&access).await, StatusCode::OK);
     assert_eq!(host.refresh_status(&refresh).await, StatusCode::OK);
     host.socket("cookie", &access).await;
+}
+
+#[tokio::test]
+async fn a_new_operator_password_ends_the_speech_socket_of_other_sessions() {
+    let host = StudioHost::start().await;
+    let (access, _) = host.login_cookies(FIRST_PASSWORD).await;
+    // Without a start frame the speech session only waits, so nothing else ends it.
+    let mut browser = host.socket_at("/api/stt/stream", "cookie", &access).await;
+    let mut desktop = host.socket_at("/api/stt/stream", PRIVATE_HEADER, FIXTURE_TOKEN).await;
+
+    host.replace_password("change-password").await;
+    let ended = frames_until(&mut browser, |frame| frame.is_close().then_some(()));
+    assert_eq!(tokio::time::timeout(Duration::from_secs(4), ended).await, Ok(Some(())));
+    assert!(answers(&mut desktop).await);
 }
 
 /// The desktop app's socket and the agents it runs belong to no session.
