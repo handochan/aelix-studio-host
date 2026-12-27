@@ -161,8 +161,7 @@ impl ICronRepository for SqliteCronRepository {
     }
 
     async fn claim_run(&self, params: &ClaimCronRunParams<'_>) -> Result<CronRunClaimResult, DbError> {
-        let mut connection = self.pool.acquire().await?;
-        sqlx::query("BEGIN IMMEDIATE").execute(&mut *connection).await?;
+        let mut connection = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let result = async {
             let job_has_owner: bool = sqlx::query_scalar(
@@ -259,16 +258,10 @@ impl ICronRepository for SqliteCronRepository {
         }
         .await;
 
-        match result {
-            Ok(result) => {
-                sqlx::query("COMMIT").execute(&mut *connection).await?;
-                Ok(result)
-            }
-            Err(error) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
-                Err(error)
-            }
+        if result.is_ok() {
+            connection.commit().await?;
         }
+        result
     }
 
     async fn renew_run_lease(

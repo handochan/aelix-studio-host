@@ -28,13 +28,21 @@ async fn start_server(state: WsHandlerState) -> SocketAddr {
 async fn start_session_server(state: WsHandlerState) -> (SocketAddr, Arc<AtomicBool>) {
     let session = Arc::new(AtomicBool::new(true));
     let account = session.clone();
-    let guard =
-        aionui_common::WsSessionGuard::new(|| true, move || std::future::ready(account.load(Ordering::Acquire)));
+    let addr = start_checked_server(state, move || account.load(Ordering::Acquire)).await;
+    (addr, session)
+}
+
+/// Every session check reads the account with `read_account`.
+async fn start_checked_server(
+    state: WsHandlerState,
+    read_account: impl Fn() -> bool + Send + Sync + 'static,
+) -> SocketAddr {
+    let guard = aionui_common::WsSessionGuard::new(|| true, move || std::future::ready(read_account()));
     let app = Router::new()
         .route("/ws", get(ws_upgrade_handler))
         .with_state(state)
         .layer(axum::Extension(guard));
-    (serve(app).await, session)
+    serve(app).await
 }
 
 async fn serve(app: Router) -> SocketAddr {
@@ -473,6 +481,23 @@ async fn an_inbound_frame_is_handled_only_while_the_browser_session_lasts() {
     tx.send(frame("test.after")).await.unwrap();
     assert_eq!(read_close(&mut rx).await, Some(1008));
     assert_eq!(handled(), ["test.before"]);
+}
+
+#[tokio::test]
+async fn a_connection_ends_when_only_the_check_before_a_frame_fails() {
+    // One read of the account fails, and the send loop's next one succeeds.
+    let fail_next = Arc::new(AtomicBool::new(false));
+    let read = fail_next.clone();
+    let (state, _) = default_state();
+    let addr = start_checked_server(state, move || !read.swap(false, Ordering::AcqRel)).await;
+    let (mut tx, mut rx) = connect_with_token(addr, "valid-token").await;
+
+    fail_next.store(true, Ordering::Release);
+    tx.send(send_json(r#"{"name": "pong", "data": {}}"#)).await.unwrap();
+    let ended = async { while let Some(Ok(_)) = rx.next().await {} };
+    tokio::time::timeout(Duration::from_secs(10), ended)
+        .await
+        .expect("the connection stays open and handles no further frame");
 }
 
 #[tokio::test]

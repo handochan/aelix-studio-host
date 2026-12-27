@@ -35,8 +35,7 @@ impl IUserOrderStore for SqliteUserOrderStore {
         // read-min-then-insert is atomic: two concurrent pins can't both read
         // the same MIN and insert colliding top rows (the second queues on the
         // busy handler). Same pattern as `insert_message_once`.
-        let mut connection = self.pool.acquire().await?;
-        sqlx::query("BEGIN IMMEDIATE").execute(&mut *connection).await?;
+        let mut connection = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let result: Result<PinOutcome, DbError> = async {
             let exists: i64 = sqlx::query_scalar(
@@ -82,16 +81,10 @@ impl IUserOrderStore for SqliteUserOrderStore {
         }
         .await;
 
-        match result {
-            Ok(outcome) => {
-                sqlx::query("COMMIT").execute(&mut *connection).await?;
-                Ok(outcome)
-            }
-            Err(error) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
-                Err(error)
-            }
+        if result.is_ok() {
+            connection.commit().await?;
         }
+        result
     }
 
     async fn unpin(&self, user_id: &str, scene: OrderScene, item: &OrderItemRef) -> Result<bool, DbError> {
@@ -118,8 +111,7 @@ impl IUserOrderStore for SqliteUserOrderStore {
         // BEGIN IMMEDIATE up front: read neighbours → compute key → write, all
         // under the writer lock, so concurrent moves (multi-window / multi-
         // instance) cannot both read stale neighbours and race their writes.
-        let mut connection = self.pool.acquire().await?;
-        sqlx::query("BEGIN IMMEDIATE").execute(&mut *connection).await?;
+        let mut connection = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let result: Result<MoveOutcome, DbError> = async {
             if row_order_key(&mut connection, user_id, scene, moved).await?.is_none() {
@@ -174,16 +166,10 @@ impl IUserOrderStore for SqliteUserOrderStore {
         }
         .await;
 
-        match result {
-            Ok(outcome) => {
-                sqlx::query("COMMIT").execute(&mut *connection).await?;
-                Ok(outcome)
-            }
-            Err(error) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
-                Err(error)
-            }
+        if result.is_ok() {
+            connection.commit().await?;
         }
+        result
     }
 
     async fn list_pinned(
@@ -268,8 +254,7 @@ impl IUserOrderStore for SqliteUserOrderStore {
         }
         // One transaction so the cascade is atomic: either every referenced
         // row is gone or none are (a mid-batch failure rolls back).
-        let mut connection = self.pool.acquire().await?;
-        sqlx::query("BEGIN IMMEDIATE").execute(&mut *connection).await?;
+        let mut connection = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let result: Result<(), DbError> = async {
             for item in items {
@@ -284,16 +269,10 @@ impl IUserOrderStore for SqliteUserOrderStore {
         }
         .await;
 
-        match result {
-            Ok(()) => {
-                sqlx::query("COMMIT").execute(&mut *connection).await?;
-                Ok(())
-            }
-            Err(error) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
-                Err(error)
-            }
+        if result.is_ok() {
+            connection.commit().await?;
         }
+        result
     }
 }
 
