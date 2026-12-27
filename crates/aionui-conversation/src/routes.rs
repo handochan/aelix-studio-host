@@ -541,10 +541,12 @@ async fn list_confirmations(
     State(state): State<ConversationRouterState>,
     Extension(user): Extension<CurrentUser>,
     Path(id): Path<String>,
+    admission: Option<Extension<crate::AcpExtensionAdmission>>,
 ) -> Result<Json<ApiResponse<ConfirmationListResponse>>, ApiError> {
+    let questions = admission.is_some_and(|Extension(access)| access.owner == user.id);
     let items = state
         .service
-        .list_confirmations(&user.id, &id, &state.task_manager)
+        .list_confirmations(&user.id, &id, questions, &state.task_manager)
         .await
         .map_err(ApiError::from)?;
     Ok(Json(ApiResponse::ok(items)))
@@ -565,8 +567,11 @@ async fn confirm(
     body: Result<Json<ConfirmRequest>, JsonRejection>,
 ) -> Result<Json<ApiResponse<()>>, Response> {
     let Json(req) = body.map_err(|e| ApiError::from(e).into_response())?;
-    if aionui_ai_agent::protocol::acp_relay::is_manual_card_id(&params.call_id) {
-        let access = admission.filter(|Extension(a)| a.owner == user.id).ok_or_else(|| {
+    let manual = aionui_ai_agent::protocol::acp_relay::is_manual_card_id(&params.call_id);
+    // The instance decides, whatever is live now: a late answer to a retired
+    // question must not reach a new call with the same ID.
+    if manual || aionui_ai_agent::protocol::acp_relay::is_question_id(&req.msg_id) {
+        let Extension(access) = admission.filter(|Extension(a)| a.owner == user.id).ok_or_else(|| {
             ApiError::coded(
                 StatusCode::UNAUTHORIZED,
                 "AUTH_REQUIRED",
@@ -575,11 +580,22 @@ async fn confirm(
             )
             .into_response()
         })?;
-        state
-            .service
-            .confirm_bound_approval(&access.0, &params.id, &params.call_id, req)
-            .await
-            .map_err(crate::acp_extension_routes::extension_error)?;
+        if !access.csrf_checked {
+            return Err(ApiError::CsrfInvalid("CSRF token validation failed".into()).into_response());
+        }
+        if manual {
+            state
+                .service
+                .confirm_bound_approval(&access, &params.id, &params.call_id, req)
+                .await
+                .map_err(crate::acp_extension_routes::extension_error)?;
+        } else {
+            state
+                .service
+                .answer_question(&access, &params.id, &params.call_id, req)
+                .await
+                .map_err(crate::acp_extension_routes::answer_error)?;
+        }
         return Ok(Json(ApiResponse::success()));
     }
     state

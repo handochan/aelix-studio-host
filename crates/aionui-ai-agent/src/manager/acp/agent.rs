@@ -7,7 +7,7 @@ use crate::error::AgentError;
 use crate::factory::acp_assembler::AcpSessionParams;
 use crate::manager::acp::{AcpSession, AcpSessionEvent, PermissionRouter, SessionNewPreludeHook};
 use crate::manager::process_registry::{register_session_process, unregister_agent_process};
-use crate::protocol::acp::{AcpProtocol, PermissionRequest};
+use crate::protocol::acp::{AcpProtocol, PROMPT_HOLD, PermissionRequest, SESSION_BUSY};
 use crate::protocol::error::{AcpError, CloseReason};
 use crate::protocol::events::AgentStreamEvent;
 use crate::protocol::npx_cache_repair::CorruptNpxCacheRepair;
@@ -27,6 +27,8 @@ use aionui_common::{
     AgentKillReason, AgentType, ConversationStatus, ErrorChain, TimestampMs, normalize_keys_to_snake_case, now_ms,
 };
 use aionui_db::AelixPreludeChange;
+use futures_util::FutureExt as _;
+use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
@@ -37,7 +39,7 @@ use tracing::{debug, error, info, warn};
 
 use super::agent_session_flow::PromptOutcome;
 use super::error_mapping::AcpSendFailure;
-use super::session::SessionNewPrelude;
+use super::session::{ReportedModel, SessionNewPrelude};
 
 /// The user-visible body inside an [`AgentError`].
 ///
@@ -943,11 +945,15 @@ impl AcpAgentManager {
     /// turn). A catalog read failure falls back to the conservative pre-fix
     /// behaviour: apply the resolved value and let `set_config_option`
     /// reject it locally if unselectable.
-    pub(crate) async fn apply_required_full_auto_mode(&self) -> Result<RequiredFullAutoApplication, AgentError> {
+    pub(crate) async fn apply_required_full_auto_mode(
+        &self,
+        gate: &crate::types::TurnDispatch,
+    ) -> Result<RequiredFullAutoApplication, AgentError> {
         match self.live_mode_catalog_ids().await {
             Some(ids) => match resolve_required_full_auto_mode(&self.params.metadata, ids.iter().map(String::as_str)) {
                 RequiredFullAutoMode::Apply(mode) => {
-                    self.set_config_option_confirmed("mode", &mode).await?;
+                    let set = || self.set_config_option_confirmed("mode", &mode).boxed();
+                    self.select_for_turn(gate, set).await??;
                     Ok(RequiredFullAutoApplication::Applied { effective: mode })
                 }
                 RequiredFullAutoMode::Skip { resolved } => {
@@ -962,10 +968,84 @@ impl AcpAgentManager {
             },
             None => {
                 let resolved = normalize_requested_mode(&self.params.metadata, "yolo");
-                self.set_config_option_confirmed("mode", &resolved).await?;
+                let set = || self.set_config_option_confirmed("mode", &resolved).boxed();
+                self.select_for_turn(gate, set).await??;
                 Ok(RequiredFullAutoApplication::Applied { effective: resolved })
             }
         }
+    }
+
+    /// Confirm that this process runs the next prompt on `expected`, selecting
+    /// it if the process came up on another model.
+    ///
+    /// Reconcile only logs a saved model it could not apply, and a loaded
+    /// session can report its own default. Neither may decide the turn.
+    pub(crate) async fn confirm_model(
+        &self,
+        expected: &str,
+        gate: &crate::types::TurnDispatch,
+    ) -> Result<(), AgentError> {
+        let mut reported = self.reported_model().await;
+        if reported.current == expected {
+            return Ok(());
+        }
+        if reported.available.iter().any(|model| model == expected) {
+            // The turn's own selection does not take the user's update lease.
+            // Its error is logged there; the reported model decides.
+            let select = || {
+                self.set_config_option_confirmed_inner(&reported.option_id, expected)
+                    .boxed()
+            };
+            let selected = self.select_for_turn(gate, select).await?;
+            reported = self.reported_model().await;
+            if reported.current == expected {
+                info!(
+                    conversation_id = %self.params.conversation_id,
+                    expected_model = %expected,
+                    "Selected the expected model before the prompt"
+                );
+                return Ok(());
+            }
+            // Something else than a notice turn holds the session. The model is
+            // on offer, so the user has nothing to select.
+            if let Err(busy @ AgentError::Acp(AcpError::ApplicationError { code: SESSION_BUSY, .. })) = selected {
+                return Err(busy);
+            }
+        }
+        warn!(
+            conversation_id = %self.params.conversation_id,
+            expected_model = %expected,
+            reported_model = %reported.current,
+            available_models = reported.available.len(),
+            "Refusing the prompt: the expected model is not confirmed"
+        );
+        Err(AcpError::model_selection_required(reported.available.len()).into())
+    }
+
+    /// Make a selection that the turn of `gate` needs, and return its result.
+    /// ACP refuses it while a notice turn holds the session. So it waits like
+    /// the prompt, and goes again if a wake was faster. The outer error means
+    /// that it could not go at all: the turn was stopped, or it waited too long.
+    async fn select_for_turn<'a, T>(
+        &'a self,
+        gate: &crate::types::TurnDispatch,
+        select: impl Fn() -> BoxFuture<'a, Result<T, AgentError>>,
+    ) -> Result<Result<T, AgentError>, AgentError> {
+        let sid = SessionId::new(self.session_id().await.unwrap_or_default());
+        let deadline = tokio::time::Instant::now() + PROMPT_HOLD;
+        loop {
+            let Some(wakes) = self.protocol.notice_turns_over(&sid, deadline, gate).await? else {
+                return Err(AgentError::conflict("The turn was stopped before its selection"));
+            };
+            let result = select().await;
+            if result.is_ok() || !self.protocol.woken_since(&sid, wakes) {
+                return Ok(result);
+            }
+        }
+    }
+
+    async fn reported_model(&self) -> ReportedModel {
+        self.session.read().await.reported_model().cloned().unwrap_or_default()
     }
 
     pub(crate) async fn set_config_option_confirmed(
@@ -1620,7 +1700,13 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
     }
 
     fn last_activity_at(&self) -> TimestampMs {
-        self.runtime.last_activity_at()
+        self.runtime.last_activity_at().max(self.protocol.last_relayed_at())
+    }
+
+    /// Running children and open questions. They keep the session open while
+    /// nobody looks at the conversation.
+    fn live_background_tasks(&self) -> usize {
+        self.protocol.background_work()
     }
 
     fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent> {
@@ -1743,6 +1829,7 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
     #[tracing::instrument(skip_all, fields(conversation_id = %self.params.conversation_id))]
     async fn cancel(&self) -> Result<(), AgentError> {
         self.stop_bound_approvals();
+        self.protocol.cancel_questions();
         info!("Cancelling ACP session");
         let session_id = self.session.read().await.session_id().map(ToOwned::to_owned);
         if let Some(sid) = &session_id {
@@ -1897,6 +1984,65 @@ impl AcpAgentManager {
         let mut cards = self.permission_router.get_confirmations();
         cards.extend(self.protocol.bound_approvals().confirmations());
         cards
+    }
+
+    /// The subscribers of the live binding, if it can have any.
+    pub fn relay_subscribers(&self) -> Option<crate::protocol::acp_relay::Subscribers> {
+        self.protocol.relay_subscribers()
+    }
+
+    /// The turns that extension requests start. Only the first caller gets
+    /// them.
+    pub fn take_notice_turns(&self) -> Option<mpsc::UnboundedReceiver<crate::protocol::acp_relay::NoticeTurn>> {
+        self.protocol.take_notice_turns()
+    }
+
+    /// Whether a turn that no user message started holds the session.
+    pub fn runs_notice_turn(&self) -> bool {
+        self.protocol.runs_notice_turn()
+    }
+
+    /// End the turn that an extension request started, or any if `turn_id` is
+    /// empty, with the questions of the session.
+    pub fn stop_notice_turn(&self, turn_id: &str) -> bool {
+        self.protocol.stop_notice_turn(turn_id)
+    }
+
+    /// Children still run, or a question waits, and the agent is there to go
+    /// on with it.
+    pub fn works_in_background(&self) -> bool {
+        self.protocol.is_connected() && self.protocol.background_work() > 0
+    }
+
+    /// The live binding, if only children seem to keep its session in use.
+    pub fn only_children_run(&self) -> Option<String> {
+        self.protocol.only_children_run()
+    }
+
+    /// The complete list of ACP: `running` holds the children of `epoch` that
+    /// have not ended.
+    pub fn children_listed(&self, binding: &str, epoch: &str, running: &std::collections::HashSet<String>) {
+        self.protocol.children_listed(binding, epoch, running);
+    }
+
+    /// Questions of the live binding for its subscribers, and whether the
+    /// running prompt waits for each of them.
+    pub fn questions(&self) -> Vec<(aionui_api_types::PendingConfirmation, bool)> {
+        self.protocol.questions()
+    }
+
+    pub fn answer_question(
+        &self,
+        id: &str,
+        call_id: &str,
+        data: &Value,
+        admission: crate::protocol::acp_relay::RelayWriteAdmission,
+    ) -> Result<
+        tokio::sync::oneshot::Receiver<Result<(), crate::protocol::acp_relay::RelayError>>,
+        crate::protocol::acp_relay::RelayError,
+    > {
+        let option = confirm_option_id(data).ok_or(crate::protocol::acp_relay::RelayError::StaleBinding)?;
+        self.protocol.answer_question(id, call_id, &option, admission)
     }
 
     pub(crate) fn disable_bound_approvals(&self) {

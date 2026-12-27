@@ -86,10 +86,11 @@ pub trait SessionBackend: Send + Sync {
     /// returns `BackendError::CommandNotSupported`.
     async fn dispatch(&self, command: Command) -> Result<CommandReceipt, BackendError>;
 
-    /// A first Send from a claimed host turn. Call `admit` once, after preflight
-    /// and under ownership of the writer or process slot used by Cancel. A false
-    /// result suppresses the command. A backend without this ordering cannot
-    /// accept a guarded Send.
+    /// A first Send from a claimed host turn, or an input for the running one
+    /// (Steer). Call `admit` after preflight and under ownership of the writer
+    /// or process slot used by Cancel: once for a Send, before each write of a
+    /// Steer. A false result suppresses the command. A backend without this
+    /// ordering cannot accept a guarded command.
     async fn dispatch_with_admission(
         &self,
         _command: Command,

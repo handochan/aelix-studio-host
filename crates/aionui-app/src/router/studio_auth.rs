@@ -102,35 +102,37 @@ async fn admit(
     }
 
     let path = request.uri().path();
-    let manual_reply = path
+    // The rest of a path below one conversation.
+    let conversation = path
         .strip_prefix("/api/conversations/")
-        .and_then(|tail| tail.split_once("/confirmations/"))
-        .is_some_and(|(id, tail)| {
-            !id.is_empty()
-                && !id.contains('/')
-                && tail
-                    .strip_suffix("/confirm")
-                    .is_some_and(aionui_ai_agent::protocol::acp_relay::is_manual_card_id)
-        });
-    let acp_relay = manual_reply
-        || path
-            .strip_prefix("/api/conversations/")
-            .and_then(|path| {
-                path.strip_suffix("/acp-extensions")
-                    .or_else(|| path.strip_suffix("/byte-grants"))
-            })
-            .is_some_and(|id| !id.is_empty() && !id.contains('/'));
+        .and_then(|tail| tail.split_once('/'))
+        .filter(|(id, _)| !id.is_empty())
+        .map(|(_, tail)| tail);
+    let confirmations = conversation
+        .and_then(|tail| tail.strip_prefix("confirmations"))
+        .filter(|tail| tail.is_empty() || tail.starts_with('/'));
+    let manual_reply = confirmations
+        .and_then(|tail| tail.strip_prefix('/')?.strip_suffix("/confirm"))
+        .is_some_and(aionui_ai_agent::protocol::acp_relay::is_manual_card_id);
+    let acp_relay = manual_reply || matches!(conversation, Some("acp-extensions" | "byte-grants"));
+    let helper = [
+        RUNTIME_TOKEN_HEADER,
+        RUNTIME_USER_ID_HEADER,
+        RUNTIME_CONVERSATION_ID_HEADER,
+        "x-aioncore-bootstrap-secret",
+        "x-aionui-hook-token",
+    ]
+    .iter()
+    .any(|name| request.headers().contains_key(*name));
     let realtime = path == "/ws";
     // Subscriptions use the socket, so it refuses the same mix of identities.
-    if (acp_relay || realtime)
-        && (request.headers().contains_key(RUNTIME_TOKEN_HEADER)
-            || request.headers().contains_key(RUNTIME_USER_ID_HEADER)
-            || request.headers().contains_key(RUNTIME_CONVERSATION_ID_HEADER)
-            || request.headers().contains_key("x-aioncore-bootstrap-secret")
-            || request.headers().contains_key("x-aionui-hook-token"))
-    {
+    if (acp_relay || realtime) && helper {
         return Err(forbidden());
     }
+    // The other confirmation routes also serve ordinary permissions. They
+    // stay open to those, and only this admission opens them to questions of
+    // a subscribed binding.
+    let questions = confirmations.is_some() && !helper;
     let websocket = realtime || request.headers().contains_key(header::UPGRADE);
     if desktop {
         let headers = request.headers();
@@ -139,13 +141,14 @@ async fn admit(
         {
             return Err(forbidden());
         }
-        if acp_relay {
-            if headers.contains_key(header::AUTHORIZATION) || extract_token_from_headers(headers).is_some() {
-                return Err(forbidden());
-            }
+        if acp_relay && (headers.contains_key(header::AUTHORIZATION) || extract_token_from_headers(headers).is_some()) {
+            return Err(forbidden());
+        }
+        if acp_relay || questions {
             request.extensions_mut().insert(AcpExtensionAdmission {
                 owner: OPERATOR.into(),
                 browser_session: None,
+                csrf_checked: true,
             });
         }
         if realtime {
@@ -222,7 +225,7 @@ async fn admit(
     if claims.session_generation != user.session_generation {
         return Err(unauthenticated());
     }
-    if acp_relay || matches!(path, "/ws" | "/api/stt/stream") {
+    if acp_relay || questions || matches!(path, "/ws" | "/api/stt/stream") {
         let jwt = Arc::clone(&state.jwt);
         let fence = Arc::clone(&state.jwt);
         let users = Arc::clone(&state.users);
@@ -239,14 +242,19 @@ async fn admit(
             },
         )
         .with_revocation_fence(move |write| fence.with_revocation_fence(write));
-        if acp_relay {
+        if acp_relay || questions {
+            let csrf_checked = acp_relay || aionui_auth::csrf_token_matches(request.headers());
             request.extensions_mut().insert(AcpExtensionAdmission {
                 owner: OPERATOR.into(),
                 browser_session: Some((guard, generation)),
+                csrf_checked,
             });
-            return aionui_auth::csrf_middleware(State(state.cookies.clone()), request, next).await;
+            if acp_relay {
+                return aionui_auth::csrf_middleware(State(state.cookies.clone()), request, next).await;
+            }
+        } else {
+            request.extensions_mut().insert(guard);
         }
-        request.extensions_mut().insert(guard);
     }
     Ok(next.run(request).await)
 }

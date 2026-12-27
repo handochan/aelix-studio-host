@@ -648,4 +648,14 @@ async fn unrelated_children_do_not_inherit_scoped_tokens() {
         "test \"$AIONUI_RUNTIME_TOKEN/$TEAM_MCP_TOKEN/$AIONUI_ANTIGRAVITY_HOOK_TOKEN\" = explicit/explicit/explicit",
     ]);
     assert!(configured.output().await.unwrap().status.success());
+    // A child keeps the credential its own configuration names, and no other.
+    let mut env = std::collections::HashMap::from([(TOKENS[1].to_owned(), "own".to_owned())]);
+    aionui_common::host_env::withhold_scoped_credentials(&mut env);
+    let mut recipient = Builder::clean_cli("/bin/sh");
+    recipient.envs(env);
+    recipient.args([
+        "-c",
+        r#"test "$TEAM_MCP_TOKEN" = own && test -z "${AIONUI_RUNTIME_TOKEN+x}${AIONUI_ANTIGRAVITY_HOOK_TOKEN+x}""#,
+    ]);
+    assert!(recipient.output().await.unwrap().status.success());
 }

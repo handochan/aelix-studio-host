@@ -1,7 +1,9 @@
 use aionui_common::{PaginatedResult, TimestampMs};
 use serde::{Deserialize, Serialize};
 
-use super::acp_transcript::{AcpTranscriptApply, AcpTranscriptInputGuard, AcpTranscriptRow, NativeMessageKey};
+use super::acp_transcript::{
+    AcpTranscriptApply, AcpTranscriptInputGuard, AcpTranscriptPage, AcpTranscriptRow, NativeMessageKey,
+};
 use super::native_fork_point::NativeForkPoint;
 use crate::error::DbError;
 use crate::models::{
@@ -168,6 +170,9 @@ pub trait IConversationRepository: Send + Sync {
     // ── Message operations ──────────────────────────────────────────
 
     /// Returns cursor-paginated messages for a conversation in ascending display order.
+    ///
+    /// Rows of the Host in front of the stored part of a long session are left
+    /// out, until the messages around them are stored.
     async fn list_messages_page(
         &self,
         user_id: &str,
@@ -219,6 +224,36 @@ pub trait IConversationRepository: Send + Sync {
         _session_id: &str,
         _rows: Vec<AcpTranscriptRow>,
     ) -> Result<AcpTranscriptApply, DbError> {
+        Err(DbError::Init("ACP transcript storage is unavailable".into()))
+    }
+
+    /// The same for a replay that starts at `first_entry`, in the middle of the
+    /// session. Stored rows in front of it stay if they are still its history.
+    async fn apply_partial_acp_transcript(
+        &self,
+        _user_id: &str,
+        _conversation_id: &str,
+        _session_id: &str,
+        _rows: Vec<AcpTranscriptRow>,
+        _first_entry: &str,
+    ) -> Result<AcpTranscriptApply, DbError> {
+        Err(DbError::Init("ACP transcript storage is unavailable".into()))
+    }
+
+    /// The native entry in front of which only the agent has messages. `None`
+    /// when the stored history is complete.
+    async fn older_acp_history(&self, _user_id: &str, _conversation_id: &str) -> Result<Option<String>, DbError> {
+        Ok(None)
+    }
+
+    /// Store older messages in front of the stored ones. Returns false when the
+    /// stored history does not start at `page.before` any more.
+    async fn prepend_acp_transcript(
+        &self,
+        _user_id: &str,
+        _conversation_id: &str,
+        _page: AcpTranscriptPage,
+    ) -> Result<bool, DbError> {
         Err(DbError::Init("ACP transcript storage is unavailable".into()))
     }
 
@@ -487,6 +522,9 @@ pub struct MessagePageParams {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessagePageResult {
     pub items: Vec<MessageRow>,
+    /// Also true when only the agent has more: see
+    /// [`IConversationRepository::older_acp_history`]. A page before a cursor or
+    /// around an anchor then has no items if it lies in front of the stored part.
     pub has_more_before: bool,
     pub has_more_after: bool,
 }

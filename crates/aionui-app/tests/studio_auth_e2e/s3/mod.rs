@@ -11,7 +11,10 @@ use tokio::net::{TcpStream, UnixListener};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 
+mod approvals;
 mod delivery;
+mod lifetime;
+mod output;
 mod replay;
 mod trace;
 
@@ -63,16 +66,48 @@ impl Rig {
 
     /// Send a user message and return its host turn with the agent's prompt.
     async fn prompt(&self, conversation: &Conversation, agent: &mut Agent) -> (String, Value) {
+        self.prompt_with(conversation, agent, "Fixture prompt").await
+    }
+
+    async fn prompt_with(&self, conversation: &Conversation, agent: &mut Agent, text: &str) -> (String, Value) {
+        let turn = self.write(conversation, text).await;
+        (turn, agent.call("session/prompt").await)
+    }
+
+    /// Send a user message and return its host turn.
+    async fn write(&self, conversation: &Conversation, text: &str) -> String {
+        self.write_body(conversation, json!({"content":text})).await
+    }
+
+    async fn write_body(&self, conversation: &Conversation, body: Value) -> String {
         let url = format!("{}/messages", conversation.root);
-        let request = self
-            .desktop(reqwest::Method::POST, &url)
-            .json(&json!({"content":"Fixture prompt"}));
+        let request = self.desktop(reqwest::Method::POST, &url).json(&body);
         let response = request.send().await.unwrap();
         let status = response.status();
         let body: Value = response.json().await.unwrap();
         assert!(status.is_success(), "{status}: {body}");
-        let prompt = agent.call("session/prompt").await;
-        (body["data"]["turn_id"].as_str().unwrap().to_owned(), prompt)
+        body["data"]["turn_id"].as_str().unwrap().to_owned()
+    }
+
+    /// Returns once no user turn holds the conversation.
+    async fn idle(&self, conversation: &Conversation) {
+        let state = self.host.conversations.runtime_state();
+        wait_until(|| state.active_turn_id_for(&conversation.id).is_none()).await;
+    }
+
+    async fn stop(&self, conversation: &Conversation, turn: &str) {
+        let url = format!("{}/cancel", conversation.root);
+        let request = self.desktop(reqwest::Method::POST, &url);
+        let response = request.json(&json!({"turn_id":turn})).send().await.unwrap();
+        read(response, StatusCode::OK).await;
+    }
+
+    /// The stored messages, oldest first.
+    async fn messages(&self, conversation: &Conversation) -> Vec<Value> {
+        let url = format!("{}/messages", conversation.root);
+        let response = self.desktop(reqwest::Method::GET, &url).send().await.unwrap();
+        let mut body = read(response, StatusCode::OK).await;
+        serde_json::from_value(body["data"]["items"].take()).unwrap()
     }
 
     /// The agent process the Host starts next.
@@ -100,6 +135,12 @@ impl Rig {
     fn ensure(&self, conversation: &Conversation) -> JoinHandle<reqwest::Response> {
         let request = self.desktop(reqwest::Method::POST, &format!("{}/runtime/ensure", conversation.root));
         tokio::spawn(async move { request.send().await.unwrap() })
+    }
+
+    /// Open a conversation whose binding relays everything of the contract.
+    async fn open_full(&self, conversation: &Conversation) -> (Agent, String) {
+        let (requests, notifications) = replay::full_lists();
+        self.open(conversation, "s-42", &requests, &notifications).await
     }
 
     /// Open a conversation whose binding relays `requests` and `notifications`.
@@ -154,6 +195,29 @@ impl Rig {
             .execute(&self.pool)
             .await
             .unwrap();
+    }
+
+    /// The conversation opened this session in an earlier run of the Host.
+    async fn save_session(&self, conversation: &Conversation, session: &str) {
+        sqlx::query(
+            "INSERT INTO acp_session (conversation_id, agent_source, agent_id, session_id, session_status,
+                 session_config, last_active_at)
+             VALUES (?, 'builtin', 'builtin-aelix', ?, 'idle', '{}', 1)
+             ON CONFLICT (conversation_id) DO UPDATE SET session_id = excluded.session_id",
+        )
+        .bind(&conversation.id)
+        .bind(session)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
+    /// The pending confirmations as the desktop app reads them.
+    async fn pending(&self, conversation: &Conversation) -> Vec<Value> {
+        let url = format!("{}/confirmations", conversation.root);
+        let response = self.desktop(reqwest::Method::GET, &url).send().await.unwrap();
+        let mut body = read(response, StatusCode::OK).await;
+        serde_json::from_value(body["data"].take()).unwrap()
     }
 
     async fn discover(&self, conversation: &Conversation) -> Value {
@@ -231,7 +295,7 @@ impl Agent {
             &call,
             json!({"protocolVersion":1,"agentInfo":{"name":"aelix-acp","version":"0.2.0a1"},"authMethods":[],
                 "agentCapabilities":{"loadSession":true,"_meta":{RELAY:relay},
-                    "sessionCapabilities":{"fork":{"_meta":{"aelix/expectedHead":1}}}}}),
+                    "sessionCapabilities":{"close":{},"fork":{"_meta":{"aelix/expectedHead":1}}}}}),
         )
         .await;
     }
@@ -380,8 +444,28 @@ impl Socket {
         }
     }
 
+    /// Everything up to the end of a turn, with its `finish`.
+    async fn until_finish(&mut self) -> Vec<Value> {
+        let mut frames = Vec::new();
+        loop {
+            let frame = self.any().await.expect("the socket closed");
+            let finish = frame["name"] == "message.stream" && frame["data"]["type"] == "finish";
+            frames.push(frame);
+            if finish {
+                return frames;
+            }
+        }
+    }
+
     /// Every extension frame the Host sent up to now.
     async fn sent(&mut self) -> Vec<Value> {
+        let mut frames = self.all().await;
+        frames.retain(scoped);
+        frames
+    }
+
+    /// Every frame the Host sent up to now.
+    async fn all(&mut self) -> Vec<Value> {
         self.barriers += 1;
         let barrier = format!("barrier-{}", self.barriers);
         let mut frames = Vec::new();
@@ -398,7 +482,6 @@ impl Socket {
         self.read_to(&mut frames, |frame| frame["name"] == barrier.as_str())
             .await;
         mark.close();
-        frames.retain(scoped);
         frames
     }
 
@@ -414,10 +497,14 @@ impl Socket {
     }
 }
 
-/// Frames that belong to the subscriptions of this contract.
+/// Frames that belong to the subscriptions of this contract, or could be
+/// mistaken for one of them.
 fn scoped(frame: &Value) -> bool {
-    let name = frame["name"].as_str().unwrap_or_default();
-    name.starts_with("conversation.acpExtension") || name == "realtime.error"
+    match frame["name"].as_str().unwrap_or_default() {
+        "message.stream" => frame["data"]["type"] == "acp_permission",
+        "confirmation.remove" | "realtime.error" => true,
+        name => name.starts_with("conversation.acpExtension"),
+    }
 }
 
 /// The browser cookies of one login and its double-submit token.

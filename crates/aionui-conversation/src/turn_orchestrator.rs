@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use aionui_ai_agent::types::{BuildTaskOptions, SendMessageData};
+use aionui_ai_agent::types::{BuildTaskOptions, SendMessageData, TurnDispatch};
 use aionui_ai_agent::{
     AgentError, AgentInstance, AgentSendError, AgentSessionKind, IWorkerTaskManager, RequiredFullAutoApplication,
 };
@@ -40,6 +40,8 @@ pub(crate) struct TurnStartInput {
     pub attachments: Vec<aionui_common::chat_attachment::PromptAttachment>,
     pub inject_skills: Vec<String>,
     pub required_runtime_mode: Option<String>,
+    /// The model the user's prompt must run on, on every attempt.
+    pub expected_model: Option<String>,
     pub hidden_input_id: Option<String>,
     pub build_options: BuildTaskOptions,
     pub stored_workspace: String,
@@ -73,6 +75,7 @@ struct TurnAttemptInput {
     msg_id: String,
     allowed_skill_names: Vec<String>,
     required_runtime_mode: Option<String>,
+    expected_model: Option<String>,
     continuation_count: usize,
     defer_clean_terminal_errors: bool,
     /// Shared by every attempt of this turn — see the field's use in run_attempt.
@@ -269,7 +272,7 @@ impl ConversationTurnOrchestrator {
                 input.turn_id.clone(),
                 input.user_id.clone(),
                 self.service.conversation_repo().clone(),
-                crate::bound_stream::for_agent(self.service.broadcaster(), &agent),
+                crate::bound_stream::for_turn(self.service.broadcaster(), &agent),
             )
             .with_skill_resolver(self.service.skill_resolver())
             .with_allowed_skill_names(input.allowed_skill_names.clone())
@@ -293,7 +296,7 @@ impl ConversationTurnOrchestrator {
                 .map(str::trim)
                 .filter(|mode| !mode.is_empty())
             {
-                match apply_required_runtime_mode(&agent, backend.as_deref(), mode).await {
+                match apply_required_runtime_mode(&agent, backend.as_deref(), mode, &dispatch).await {
                     Ok(RequiredFullAutoApplication::Applied { effective }) => {
                         info!(
                             conversation_id = %input.conv_id,
@@ -319,6 +322,9 @@ impl ConversationTurnOrchestrator {
                             resolved = %resolved,
                             "Skipped required runtime mode override — keeping session mode"
                         );
+                    }
+                    Err(_) if dispatch.is_stopped() => {
+                        return Err(self.settle_stopped(&input.user_id, &input.conv_id, &input.turn_id, &msg_id));
                     }
                     Err(err) => {
                         let top_level_code = agent_error_top_level_code(&err);
@@ -346,6 +352,33 @@ impl ConversationTurnOrchestrator {
                         });
                     }
                 }
+            }
+            // A replacement worker can come up on another model. Continuations
+            // follow a prompt that was already confirmed on this worker.
+            if let Some(model) = input.expected_model.take()
+                && let Err(err) = agent.confirm_model(&model, &dispatch).await
+            {
+                // A Stop can interrupt the check. It settles the turn first.
+                if dispatch.is_stopped() {
+                    return Err(self.settle_stopped(&input.user_id, &input.conv_id, &input.turn_id, &msg_id));
+                }
+                let send_error = AgentSendError::from_agent_error_ref_for_backend(&err, backend.as_deref());
+                let top_level_code = send_error
+                    .protocol_error_code()
+                    .unwrap_or_else(|| agent_error_top_level_code(&err));
+                self.service
+                    .persist_and_broadcast_send_failure_tip(
+                        &input.user_id,
+                        &input.conv_id,
+                        &input.turn_id,
+                        &send_error,
+                        Some(top_level_code),
+                    )
+                    .await;
+                return Err(ConversationTurnResult {
+                    status: ConversationTurnStatus::Failed,
+                    error_message: Some(send_error_display_message(&send_error)),
+                });
             }
             if !runtime_state.register_sender(&input.conv_id, &dispatch, &agent) {
                 return Err(self.settle_stopped(&input.user_id, &input.conv_id, &input.turn_id, &msg_id));
@@ -495,6 +528,7 @@ impl ConversationTurnOrchestrator {
                     msg_id: first_turn_msg_id.clone(),
                     allowed_skill_names: allowed_skill_names.clone(),
                     required_runtime_mode: input.required_runtime_mode.clone(),
+                    expected_model: input.expected_model.clone(),
                     continuation_count: 0,
                     defer_clean_terminal_errors: !replayed,
                     superseding_tips: superseding_tips.clone(),
@@ -540,6 +574,10 @@ impl ConversationTurnOrchestrator {
                 );
             }
 
+            // A replay and an eviction both end the agent process, and its
+            // children with it.
+            let working = matches!(self.task_manager.get_task(&conv_id),
+                Some(AgentInstance::Acp(agent)) if agent.works_in_background());
             let mut recovery_outcome = attempt_result.outcome.clone();
             recovery_outcome.attempt = attempt_result.summary.clone();
             let decision = TurnRecoveryPolicy::decide(
@@ -547,7 +585,7 @@ impl ConversationTurnOrchestrator {
                 attempt_result.backend.as_deref(),
                 &recovery_outcome,
                 lifecycle,
-                replayed,
+                replayed || working,
             );
 
             match decision {
@@ -601,7 +639,12 @@ impl ConversationTurnOrchestrator {
                             .await;
                     }
 
-                    match AgentHealthPolicy::decide(attempt_result.agent_type, &attempt_result.outcome, lifecycle) {
+                    match AgentHealthPolicy::decide(
+                        attempt_result.agent_type,
+                        &attempt_result.outcome,
+                        lifecycle,
+                        working,
+                    ) {
                         AgentHealthAction::Keep => {}
                         AgentHealthAction::EvictAcpTask { .. } => {
                             self.service
@@ -784,6 +827,7 @@ async fn apply_required_runtime_mode(
     agent: &AgentInstance,
     backend: Option<&str>,
     mode: &str,
+    gate: &TurnDispatch,
 ) -> Result<RequiredFullAutoApplication, AgentError> {
     let team_managed = match agent {
         AgentInstance::Aionrs(manager) => manager.has_team_permission_policy(),
@@ -799,7 +843,7 @@ async fn apply_required_runtime_mode(
     // resolve cron's full-auto request to the backend-native YOLO id and apply
     // it look-before-leap. This logic is sunk into aionui-ai-agent because the
     // `yolo_id` it needs is only visible on the ACP manager's metadata.
-    if let Some(app) = agent.apply_required_full_auto_mode().await? {
+    if let Some(app) = agent.apply_required_full_auto_mode(gate).await? {
         return Ok(app);
     }
     // Retained legacy path for non-ACP variants (claude/codex Session, aionrs):
@@ -828,9 +872,10 @@ fn turn_attempt_error_message(summary: &TurnAttemptSummary) -> Option<String> {
     })
 }
 
-/// An agent that refuses to open one session still works: the session's Aelix
-/// profile changed, for example, or a terminal has the session open. Marking the
-/// agent offline would make every other assistant that runs it unavailable.
+/// An agent that refuses one session or prompt still works: the session's Aelix
+/// profile changed, a terminal has the session open, another turn holds it, or it
+/// has no model yet. Marking the agent offline would make every other assistant
+/// that runs it unavailable.
 async fn record_agent_failure_unless_refused(
     service: &ConversationService,
     user_id: &str,
@@ -838,8 +883,11 @@ async fn record_agent_failure_unless_refused(
     code: &str,
     error: &AgentSendError,
 ) {
-    let locked = error.code() == Some(AgentErrorCode::UserAgentSessionLocked);
-    if !locked && !error.is_acp_session_open_refusal() {
+    let refused = error.code() == Some(AgentErrorCode::UserAgentSessionLocked)
+        || error.code() == Some(AgentErrorCode::UserAgentBusy)
+        || error.is_acp_session_open_refusal()
+        || error.is_model_selection_required();
+    if !refused {
         record_agent_session_failure(service, user_id, agent_id, code, &send_error_display_message(error)).await;
     }
 }

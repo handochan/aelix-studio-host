@@ -13,6 +13,12 @@ use tokio::time::Instant;
 
 use crate::{ConversationError, ConversationService};
 
+/// How long a result waits for the output of its turn to be stored.
+const STORE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long the operator's answer may wait for the pipe.
+const ANSWER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(45);
+const CHILDREN_LIST: &str = "_aelix/session/children/list";
+
 #[derive(Debug)]
 pub(crate) enum ExtensionError {
     Conversation(ConversationError),
@@ -207,7 +213,7 @@ impl ConversationService {
         self.ensure_owned_conversation(&access.owner, conversation)
             .await
             .map_err(ExtensionError::Conversation)?;
-        let deadline = Instant::now() + std::time::Duration::from_secs(45);
+        let deadline = Instant::now() + ANSWER_DEADLINE;
         let mut receipt = Err(RelayError::StaleBinding);
         self.task_manager()
             .visit_approval_task(conversation, &mut |instance, _opening| {
@@ -234,6 +240,78 @@ impl ConversationService {
             .map_err(|_| RelayError::StaleBinding)?
             .map_err(|_| RelayError::StaleBinding)?;
         Ok(())
+    }
+
+    /// Answer one question of the live binding. This works while the budget
+    /// for extension calls is used up. If the answer cannot be written, the
+    /// question waits again.
+    pub(crate) async fn answer_question(
+        &self,
+        access: &crate::AcpExtensionAdmission,
+        conversation: &str,
+        call_id: &str,
+        request: aionui_api_types::ConfirmRequest,
+    ) -> Result<(), ExtensionError> {
+        self.ensure_owned_conversation(&access.owner, conversation)
+            .await
+            .map_err(ExtensionError::Conversation)?;
+        let browser = access
+            .browser_session
+            .as_ref()
+            .map(|(guard, generation)| (guard, *generation));
+        let deadline = Instant::now() + ANSWER_DEADLINE;
+        let receipt = self.with_extension_agent(&access.owner, conversation, |agent| {
+            let admission = self.relay_write_admission(&access.owner, conversation, agent, browser, deadline, false);
+            Ok(agent.answer_question(&request.msg_id, call_id, &request.data, admission)?)
+        })?;
+        // The pipe can be blocked by an earlier frame. The writer sends
+        // nothing after the deadline.
+        tokio::time::timeout_at(deadline, receipt)
+            .await
+            .map_err(|_| RelayError::DeadlineUnknown)?
+            .map_err(|_| RelayError::StaleBinding)??;
+        Ok(())
+    }
+
+    /// Ask ACP which children still run. If the end of one never arrived here,
+    /// the session would stay open for good, and no terminal could open it.
+    pub(crate) async fn list_running_children(&self, owner: &str, conversation: &str, agent: &Arc<AcpAgentManager>) {
+        let Some(binding) = agent.only_children_run() else {
+            return;
+        };
+        let (mut epoch, mut running) = (String::new(), std::collections::HashSet::new());
+        let mut page = None;
+        // ACP pages by size. This is far more than it keeps.
+        for _ in 0..64 {
+            let mut payload = serde_json::Map::new();
+            if let Some(page) = page.take() {
+                payload.insert("epoch".into(), epoch.clone().into());
+                payload.insert("page".into(), page);
+            }
+            let request = AcpExtensionRequest {
+                binding_id: binding.clone(),
+                method: CHILDREN_LIST.into(),
+                payload,
+            };
+            if self.charge_acp_extension(owner).is_err() {
+                return;
+            }
+            let Ok(AcpExtensionResult { result }) = self.call_acp_extension(owner, conversation, request, None).await
+            else {
+                return;
+            };
+            let (Some(listed), Some(rows)) = (result["epoch"].as_str(), result["children"].as_array()) else {
+                return;
+            };
+            epoch = listed.to_owned();
+            let live = rows.iter().filter(|row| row["end"].is_null());
+            running.extend(live.filter_map(|row| row["id"].as_str().map(str::to_owned)));
+            if result["nextPage"].is_null() {
+                agent.children_listed(&binding, &epoch, &running);
+                return;
+            }
+            page = Some(result["nextPage"].clone());
+        }
     }
 
     pub(crate) fn charge_acp_extension(&self, owner: &str) -> Result<(), ExtensionError> {
@@ -438,6 +516,9 @@ async fn settle_call(
     tokio::select! {
         biased;
         result = &mut call.reply => {
+            // Whoever reads the messages after this answer finds the output
+            // of the turn that the request started.
+            let _ = tokio::time::timeout(STORE_DEADLINE, call.output.recv()).await;
             report_result(result_tx.take(), response(&call, result));
             return;
         }
@@ -531,6 +612,7 @@ mod tests {
                 reply,
                 binding_generation,
                 started: Arc::default(),
+                output: tokio::sync::mpsc::channel(1).1,
             },
             reservation,
             Instant::now() + DEADLINE,

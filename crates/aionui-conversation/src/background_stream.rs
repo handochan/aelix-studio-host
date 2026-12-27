@@ -26,6 +26,7 @@
 use std::sync::Arc;
 
 use aionui_ai_agent::protocol::events::MessageLifecyclePhase;
+use aionui_ai_agent::protocol::events::tool_call::{AcpToolCallEventData, AcpToolCallSessionUpdateKind};
 use aionui_ai_agent::protocol::events::{AgentStreamEvent, WorkflowProgressData};
 use aionui_common::{ErrorChain, normalize_keys_to_snake_case};
 use aionui_db::IConversationRepository;
@@ -73,6 +74,13 @@ pub(crate) struct BackgroundStreamWatcher {
     /// Expiry for a pending `MessageLifecycle{Started}` (see
     /// [`PENDING_STARTED_TTL`]); injectable so tests can use a short bound.
     pub pending_started_ttl: std::time::Duration,
+}
+
+/// The card of a child that no visible tool call launched. ACP opens, updates
+/// and ends it whenever the child does, also between turns.
+fn is_child_card(data: &AcpToolCallEventData) -> bool {
+    data.update.tool_call_id.starts_with("aelix-child:")
+        && data.meta.as_ref().is_some_and(|meta| meta.contains_key("aelix/child"))
 }
 
 impl BackgroundStreamWatcher {
@@ -233,7 +241,7 @@ impl BackgroundStreamWatcher {
                     AgentStreamEvent::Finish(_) | AgentStreamEvent::Error(_) => acp_turn_ended = true,
                     AgentStreamEvent::AcpToolCall(data)
                         if data.meta.is_some()
-                            && data.update.status.is_none()
+                            && (data.update.status.is_none() || is_child_card(data))
                             && (acp_turn_ended
                                 || self.runtime_state.active_turn_id_for(&self.conversation_id).is_none()) =>
                     {
@@ -294,17 +302,18 @@ impl BackgroundStreamWatcher {
         );
     }
 
-    async fn handle_acp_metadata_refresh(
-        &self,
-        data: &aionui_ai_agent::protocol::events::tool_call::AcpToolCallEventData,
-    ) {
+    async fn handle_acp_metadata_refresh(&self, data: &AcpToolCallEventData) {
         // Never invent a card from a late update or cross conversation/user IDs.
+        // A child without a launching call brings its own card.
+        let starts =
+            is_child_card(data) && matches!(data.update.session_update, AcpToolCallSessionUpdateKind::ToolCall);
         match self
             .repo
             .get_message(&self.user_id, &self.conversation_id, &data.update.tool_call_id)
             .await
         {
             Ok(Some(row)) if row.r#type == "acp_tool_call" => {}
+            Ok(None) if starts => {}
             Ok(_) => return,
             Err(error) => {
                 warn!(error = %ErrorChain(&error), "Failed to load ACP tool call for late metadata");

@@ -57,6 +57,9 @@ use crate::{ConversationAgentTurnRequest, ConversationAgentTurnStatus, Conversat
 #[path = "service_test/acp_error_recovery_test.rs"]
 mod acp_error_recovery_test;
 
+#[path = "service_test/expected_model.rs"]
+mod expected_model;
+
 #[path = "service_test/runtime_create_test.rs"]
 mod runtime_create_test;
 
@@ -234,6 +237,14 @@ struct MockRepo {
     messages: Mutex<Vec<MessageRow>>,
     artifacts: Mutex<Vec<ConversationArtifactRow>>,
     assistant_snapshots: Mutex<Vec<ConversationAssistantSnapshotRow>>,
+    /// Holds the next message insert until the test resumes it.
+    held_insert: Mutex<Option<Arc<HeldInsert>>>,
+}
+
+#[derive(Default)]
+struct HeldInsert {
+    entered: Notify,
+    resume: Notify,
 }
 
 impl MockRepo {
@@ -243,6 +254,7 @@ impl MockRepo {
             messages: Mutex::new(vec![]),
             artifacts: Mutex::new(vec![]),
             assistant_snapshots: Mutex::new(vec![]),
+            held_insert: Mutex::new(None),
         }
     }
 }
@@ -522,6 +534,11 @@ impl IConversationRepository for MockRepo {
     }
 
     async fn insert_message(&self, _user_id: &str, message: &MessageRow) -> Result<(), aionui_db::DbError> {
+        let held = self.held_insert.lock().unwrap().take();
+        if let Some(held) = held {
+            held.entered.notify_one();
+            held.resume.notified().await;
+        }
         let mut messages = self.messages.lock().unwrap();
         messages.push(message.clone());
         Ok(())
@@ -6067,6 +6084,7 @@ async fn send_message_persists_openclaw_gateway_unreachable_tip_when_turn_build_
                 files: vec![],
                 sessions: vec![],
                 inject_skills: vec![],
+                expected_model: None,
             },
             &task_mgr,
         )
@@ -6602,6 +6620,18 @@ async fn only_a_failure_and_never_a_refused_session_marks_the_agent_unavailable(
         message: "ACP request failed".into(),
         data: Some(json!({ "kind": "session_locked" })),
     };
+    let without_model = || AcpError::ApplicationError {
+        code: -32004,
+        message: "ACP request failed".into(),
+        data: Some(json!({ "kind": "model_selection_required", "configId": "model",
+                           "availableModels": 2, "retryable": false })),
+    };
+    // A turn that no user message started can hold the session.
+    let busy = || AcpError::ApplicationError {
+        code: -32000,
+        message: "ACP request failed".into(),
+        data: None,
+    };
     let failed = || AcpError::ApplicationError {
         code: -33002,
         message: "ACP request failed".into(),
@@ -6612,6 +6642,10 @@ async fn only_a_failure_and_never_a_refused_session_marks_the_agent_unavailable(
         (refused(), true, None),
         (locked(), false, None),
         (locked(), true, None),
+        (without_model(), false, None),
+        (without_model(), true, None),
+        (busy(), false, None),
+        (busy(), true, None),
         (failed(), false, Some("session_build_failed")),
         (failed(), true, Some("session_send_failed")),
     ] {
@@ -7513,7 +7547,10 @@ async fn list_confirmations_empty_when_no_agent() {
     let task_mgr: Arc<dyn IWorkerTaskManager> = Arc::new(MockTaskManager::new());
 
     let conv = svc.create("user_1", make_create_req()).await.unwrap();
-    let result = svc.list_confirmations("user_1", &conv.id, &task_mgr).await.unwrap();
+    let result = svc
+        .list_confirmations("user_1", &conv.id, true, &task_mgr)
+        .await
+        .unwrap();
     assert!(result.is_empty());
 }
 
@@ -7531,12 +7568,12 @@ async fn list_confirmations_returns_items() {
     task_mgr.insert_agent(&conv.id, agent);
 
     let result = svc
-        .list_confirmations("user_1", &conv.id, &(task_mgr as Arc<dyn IWorkerTaskManager>))
+        .list_confirmations("user_1", &conv.id, true, &(task_mgr as Arc<dyn IWorkerTaskManager>))
         .await
         .unwrap();
     assert_eq!(result.len(), 2);
-    assert_eq!(result[0].call_id, "call-1");
-    assert_eq!(result[1].call_id, "call-2");
+    assert_eq!(result[0].confirmation.call_id, "call-1");
+    assert_eq!(result[1].confirmation.call_id, "call-2");
 }
 
 #[tokio::test]
@@ -7545,7 +7582,7 @@ async fn list_confirmations_not_found() {
     let task_mgr: Arc<dyn IWorkerTaskManager> = Arc::new(MockTaskManager::new());
 
     let err = svc
-        .list_confirmations("user_1", "no-such-id", &task_mgr)
+        .list_confirmations("user_1", "no-such-id", true, &task_mgr)
         .await
         .unwrap_err();
     assert!(matches!(err, ConversationError::NotFound { .. }));
@@ -7557,7 +7594,10 @@ async fn list_confirmations_wrong_user() {
     let task_mgr: Arc<dyn IWorkerTaskManager> = Arc::new(MockTaskManager::new());
 
     let conv = svc.create("user_1", make_create_req()).await.unwrap();
-    let err = svc.list_confirmations("user_2", &conv.id, &task_mgr).await.unwrap_err();
+    let err = svc
+        .list_confirmations("user_2", &conv.id, true, &task_mgr)
+        .await
+        .unwrap_err();
     assert!(matches!(err, ConversationError::NotFound { .. }));
 }
 
@@ -10091,3 +10131,6 @@ mod stop_handoff;
 
 #[path = "service_test/stop_dispatch.rs"]
 mod stop_dispatch;
+
+#[path = "service_test/stop_midturn.rs"]
+mod stop_midturn;

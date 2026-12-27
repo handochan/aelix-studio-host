@@ -346,3 +346,86 @@ async fn runtime_can_emit_error_and_finish() {
         other => panic!("Expected Finish, got {:?}", other),
     }
 }
+
+/// Host #83: the conversation token stays with the agent. Every stdio server
+/// still gets the session's other variables, and the team bridge its own token.
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_servers_receive_no_token_but_their_own() {
+    let dir = tempfile::tempdir().unwrap();
+    // The server only records its environment. A failed handshake is not fatal.
+    let script = |name: &str| {
+        vec![
+            "-c".to_owned(),
+            r#"env > "$0""#.to_owned(),
+            dir.path().join(name).to_string_lossy().into_owned(),
+        ]
+    };
+    let server = |name: &str, env: Option<HashMap<String, String>>| {
+        let config = McpServerConfig {
+            transport: TransportType::Stdio,
+            command: Some("/bin/sh".to_owned()),
+            args: Some(script(name)),
+            env,
+            url: None,
+            headers: None,
+            deferred: Some(false),
+            startup_timeout_ms: None,
+        };
+        (name.to_owned(), config)
+    };
+    fs::write(
+        dir.path().join(".aionrs.toml"),
+        format!(
+            "[mcp.servers.from-project-file]\ntransport = \"stdio\"\ncommand = \"/bin/sh\"\nargs = {}\n",
+            serde_json::to_string(&script("from-project-file")).unwrap()
+        ),
+    )
+    .unwrap();
+    let mut config = make_test_config();
+    config.runtime_env = vec![
+        ("AIONUI_RUNTIME_TOKEN".into(), "conversation-token".into()),
+        ("AIONUI_CONVERSATION_ID".into(), "conv-83".into()),
+    ];
+    config.extra_mcp_servers = HashMap::from([
+        server("plain", None),
+        server("with-env", Some(HashMap::from([("USER_VAR".into(), "kept".into())]))),
+        server(
+            aionui_api_types::TEAM_MCP_SERVER_NAME,
+            Some(HashMap::from([("TEAM_MCP_TOKEN".into(), "team-token".into())])),
+        ),
+    ]);
+
+    let workspace = dir.path().to_string_lossy().into_owned();
+    let _agent = AionrsAgentManager::new("conv-83".into(), workspace, config, None)
+        .await
+        .unwrap();
+
+    let issued = [
+        "AIONUI_RUNTIME_TOKEN",
+        "TEAM_MCP_TOKEN",
+        "AIONUI_ANTIGRAVITY_HOOK_TOKEN",
+    ];
+    for (name, own, token) in [
+        ("from-project-file", None, None),
+        ("plain", None, None),
+        ("with-env", Some("USER_VAR=kept"), None),
+        (
+            aionui_api_types::TEAM_MCP_SERVER_NAME,
+            None,
+            Some("TEAM_MCP_TOKEN=team-token"),
+        ),
+    ] {
+        let env = fs::read_to_string(dir.path().join(name)).unwrap_or_else(|error| panic!("{name}: {error}"));
+        let lines: Vec<_> = env.lines().collect();
+        let tokens: Vec<_> = lines
+            .iter()
+            .copied()
+            .filter(|line| line.split_once('=').is_some_and(|(key, _)| issued.contains(&key)))
+            .collect();
+        assert_eq!(tokens, token.into_iter().collect::<Vec<_>>(), "{name}");
+        for line in own.into_iter().chain(["AIONUI_CONVERSATION_ID=conv-83"]) {
+            assert!(lines.contains(&line), "{name} lacks {line}");
+        }
+    }
+}

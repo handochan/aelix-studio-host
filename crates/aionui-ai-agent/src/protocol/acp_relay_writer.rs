@@ -13,7 +13,9 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 
 use super::acp_relay::{
     OutgoingFrame, RelayConnection, RelayError, RelayFrame, ReverseRequest, StandardFrame, check_stdio_line,
+    is_question_id,
 };
+use super::bound_approval::AnswerTable;
 
 use super::byte_grants::error_reply;
 
@@ -214,8 +216,13 @@ async fn write_standard(
     if let Some(cancel) = frame.idle_cancel {
         return cancel.write(writer, relay, &frame.line).await;
     }
-    if let Some(delivery) = frame.manual {
-        return delivery.write(writer, &relay.approvals, &frame.line).await;
+    if let Some(answer) = frame.answer {
+        let table: &dyn AnswerTable = if is_question_id(answer.id()) {
+            relay
+        } else {
+            &*relay.approvals
+        };
+        return answer.write(writer, table, &frame.line).await;
     }
     let mut line = check_stdio_line(frame.line).map_err(io::Error::other)?;
     if let Some(id) = frame.request_id {

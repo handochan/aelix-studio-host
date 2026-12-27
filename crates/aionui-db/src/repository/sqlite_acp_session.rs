@@ -9,6 +9,7 @@ use crate::models::AcpSessionRow;
 use crate::repository::acp_session::{
     AelixPreludeChange, CreateAcpSessionParams, IAcpSessionRepository, PersistedSessionState, SaveRuntimeStateParams,
 };
+use crate::repository::acp_transcript;
 
 #[derive(Clone, Debug)]
 pub struct SqliteAcpSessionRepository {
@@ -317,6 +318,7 @@ impl IAcpSessionRepository for SqliteAcpSessionRepository {
             .bind(conversation_id)
             .execute(&mut *tx)
             .await?;
+            acp_transcript::bind_inherited_start(&mut tx, conversation_id, session_id).await?;
         }
         tx.commit().await?;
         Ok(bound)

@@ -3290,6 +3290,11 @@ impl SessionBackend for ClaudeSessionBackend {
                     .await?;
                 {
                     let mut guard = self.stdin.lock().await;
+                    // Cancel's interrupt takes this lock too, so a Stop that was
+                    // admitted first keeps the input off the wire.
+                    if !admit() {
+                        return Ok(CommandReceipt::suppressed(self.turn_gen.load(Ordering::SeqCst)));
+                    }
                     let stdin = guard
                         .as_mut()
                         .ok_or_else(|| BackendError::Transport("steer: stdin unavailable".into()))?;
@@ -4735,6 +4740,38 @@ mod tests {
             written.contains(r#""uuid":"cmsg-42""#),
             "correlation id stamped as the user frame uuid (claude echoes it via command_lifecycle), got: {written}"
         );
+    }
+
+    /// Host #84: a Stop admitted before the write keeps the input off stdin.
+    #[tokio::test]
+    async fn a_steer_refused_at_the_writer_is_not_written() {
+        let io = FakeAgentIo::never_exits(Vec::new());
+        let captured = io.captured_stdin();
+        let backend = ClaudeSessionBackend::build_with_io("s", Box::new(io)).await;
+        for (text, admitted) in [("stopped input", false), ("next input", true)] {
+            let receipt = backend
+                .dispatch_with_admission(
+                    Command::Steer {
+                        content: vec![ContentBlock::Text(text.into())],
+                        client_msg_id: Some(text.into()),
+                    },
+                    &|| admitted,
+                )
+                .await
+                .unwrap();
+            assert_eq!(receipt.accepted, admitted);
+        }
+        // Frames are ordered, so the later one proves the earlier one absent.
+        let mut written = String::new();
+        for _ in 0..40 {
+            written = String::from_utf8_lossy(&captured.lock().await.clone()).to_string();
+            if written.contains("next input") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(written.contains("next input"), "{written}");
+        assert!(!written.contains("stopped input"), "{written}");
     }
 
     #[tokio::test]

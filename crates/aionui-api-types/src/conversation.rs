@@ -225,6 +225,12 @@ pub struct SendMessageRequest {
     pub inject_skills: Vec<String>,
     #[serde(default)]
     pub hidden: bool,
+    /// The model that the turn this message opens must run on. The Host
+    /// confirms it on the worker that will receive the prompt, also when it
+    /// resends the prompt to a new worker, and otherwise refuses the turn
+    /// before sending. ACP agents only.
+    #[serde(default)]
+    pub expected_model: Option<String>,
 }
 
 /// Response for `POST /api/conversations/:id/messages`.
@@ -279,6 +285,28 @@ pub struct ConversationRuntimeSummary {
     /// `accepts_proactive_input` must never be exposed.
     #[serde(default)]
     pub supports_midturn_delivery: bool,
+    /// Why an idle conversation does not accept a message. Present exactly when
+    /// `state` is `idle` and `can_send_message` is false; see [`Self::block_send`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_blocked_reason: Option<SendBlockedReason>,
+}
+
+/// Studio offers a different way out for each reason, so a new cause gets its
+/// own value.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SendBlockedReason {
+    /// The agent did not confirm an earlier Stop. A runtime restart clears it.
+    StopUnconfirmed,
+}
+
+impl ConversationRuntimeSummary {
+    /// Stop advertising Send. The only way to do so for an idle conversation,
+    /// so that its reason is never missing.
+    pub fn block_send(&mut self, reason: SendBlockedReason) {
+        self.can_send_message = false;
+        self.send_blocked_reason = (self.state == ConversationRuntimeStateKind::Idle).then_some(reason);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -315,8 +343,16 @@ pub struct ListMessagesQuery {
     pub limit: Option<u32>,
     pub before: Option<String>,
     pub after: Option<String>,
+    /// In a long session, a message that only the Host has can lie in front of
+    /// the stored ones. The running agent then returns the messages up to it.
     pub anchor_message_id: Option<String>,
     pub content_mode: Option<String>,
+    /// With `before`: when no stored message is left, ask the running agent
+    /// for the older part of a long session. For a page that the user waits
+    /// for. A reader of the whole conversation leaves it out and gets what is
+    /// stored.
+    #[serde(default)]
+    pub load_older: bool,
 }
 
 /// Body for `PATCH /api/conversations/:id/artifacts/:artifact_id`.
@@ -505,6 +541,40 @@ mod tests {
     use serde_json::json;
 
     // ── CreateConversationRequest ───────────────────────────────────
+
+    #[test]
+    fn only_a_blocked_idle_conversation_carries_a_reason() {
+        let summary = |state: ConversationRuntimeStateKind| ConversationRuntimeSummary {
+            can_send_message: state == ConversationRuntimeStateKind::Idle,
+            is_processing: state != ConversationRuntimeStateKind::Idle,
+            state,
+            has_task: true,
+            task_status: None,
+            pending_confirmations: 0,
+            turn_id: None,
+            supports_midturn_delivery: false,
+            send_blocked_reason: None,
+        };
+        let mut idle = summary(ConversationRuntimeStateKind::Idle);
+        let open = serde_json::to_value(&idle).unwrap();
+        assert!(open.get("send_blocked_reason").is_none(), "{open}");
+        assert_eq!(
+            serde_json::from_value::<ConversationRuntimeSummary>(open).unwrap(),
+            idle
+        );
+
+        idle.block_send(SendBlockedReason::StopUnconfirmed);
+        let blocked = serde_json::to_value(&idle).unwrap();
+        assert_eq!(blocked["can_send_message"], false);
+        assert_eq!(blocked["send_blocked_reason"], "stop_unconfirmed");
+
+        // A busy conversation already says why in its state.
+        let mut running = summary(ConversationRuntimeStateKind::Running);
+        running.block_send(SendBlockedReason::StopUnconfirmed);
+        let running = serde_json::to_value(&running).unwrap();
+        assert_eq!(running["can_send_message"], false);
+        assert!(running.get("send_blocked_reason").is_none(), "{running}");
+    }
 
     #[test]
     fn deserialize_create_request_full() {

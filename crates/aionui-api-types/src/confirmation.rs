@@ -30,9 +30,32 @@ pub struct ApprovalCheckResponse {
     pub approved: bool,
 }
 
-/// Alias: confirmations list returns `Vec<Confirmation>` directly
-/// (the `Confirmation` type from `aionui-common` already has camelCase serde).
-pub type ConfirmationListResponse = Vec<Confirmation>;
+/// One row of the confirmations list.
+///
+/// A question of a subscribed ACP binding also names that binding and carries
+/// the tool call exactly as its live frame shows it. Its `id` goes back as
+/// `msg_id` in the confirmation request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingConfirmation {
+    #[serde(flatten)]
+    pub confirmation: Confirmation,
+    #[serde(rename = "bindingId", default, skip_serializing_if = "Option::is_none")]
+    pub binding_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call: Option<serde_json::Value>,
+}
+
+impl From<Confirmation> for PendingConfirmation {
+    fn from(confirmation: Confirmation) -> Self {
+        Self {
+            confirmation,
+            binding_id: None,
+            tool_call: None,
+        }
+    }
+}
+
+pub type ConfirmationListResponse = Vec<PendingConfirmation>;
 
 #[cfg(test)]
 mod tests {
@@ -110,7 +133,7 @@ mod tests {
 
     #[test]
     fn confirmation_list_response_is_vec() {
-        let list: ConfirmationListResponse = vec![Confirmation {
+        let confirmation = Confirmation {
             questions: None,
             id: "c1".into(),
             call_id: "call-1".into(),
@@ -123,11 +146,12 @@ mod tests {
                 value: json!("allow"),
                 params: None,
             }],
-        }];
-        let json = serde_json::to_value(&list).unwrap();
-        let arr = json.as_array().unwrap();
-        assert_eq!(arr.len(), 1);
-        assert_eq!(arr[0]["call_id"], "call-1");
-        assert_eq!(arr[0]["action"], "edit_file");
+        };
+        let ordinary = json!(confirmation);
+        let list: ConfirmationListResponse = vec![confirmation.into()];
+        // An ordinary row looks as it did before rows could name a binding.
+        assert_eq!(json!(list), json!([ordinary]));
+        assert_eq!(ordinary["call_id"], "call-1");
+        assert_eq!(ordinary["action"], "edit_file");
     }
 }
