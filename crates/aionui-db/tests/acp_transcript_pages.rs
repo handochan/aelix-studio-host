@@ -486,17 +486,23 @@ async fn a_fork_has_the_older_messages_of_its_parent() {
 #[tokio::test]
 async fn a_fork_knows_the_questions_that_its_parent_submitted_in_the_older_part() {
     let (repo, db) = setup().await;
-    let mut question = message("chat", "typed in Studio", "right");
-    question.created_at = 1_000;
-    repo.insert_message(OWNER, &question).await.unwrap();
+    for (id, created_at) in [("typed in Studio", 1_000), ("asked after the fork point", 17_500)] {
+        let mut question = message("chat", id, "right");
+        question.created_at = created_at;
+        repo.insert_message(OWNER, &question).await.unwrap();
+    }
     replay(&repo, "chat", 11..=20).await;
     create(&repo, &db, "child").await;
-    repo.copy_messages_up_to(OWNER, "chat", "child", (20_000, "chat-20"), true)
+    repo.copy_messages_up_to(OWNER, "chat", "child", (16_000, "chat-16"), true)
         .await
         .unwrap();
     assert!(shown(&db, "child").await.iter().all(|(id, _)| id != "typed in Studio"));
-    for (text, submitted) in [("typed in Studio", true), ("chat-1", false)] {
-        for chat in ["chat", "child"] {
+    for (text, in_parent, in_child) in [
+        ("typed in Studio", true, true),
+        ("asked after the fork point", true, false),
+        ("chat-1", false, false),
+    ] {
+        for (chat, submitted) in [("chat", in_parent), ("child", in_child)] {
             let known = repo.acp_input_was_submitted(OWNER, chat, text).await.unwrap();
             assert_eq!(known, submitted, "{chat}: {text}");
         }

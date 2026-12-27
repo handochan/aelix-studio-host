@@ -1296,8 +1296,9 @@ impl IConversationRepository for SqliteConversationRepository {
                 // A long session is stored from the middle on. Its older hidden
                 // inputs have only an archived receipt. Entry IDs survive the
                 // fork, and the child does not have a native session ID yet.
-                // The questions that the Host stored itself go along: only they
-                // tell the rules it once put in front of one from pasted text.
+                // The questions that the Host stored itself up to the fork point
+                // go along: only they tell the rules it once put in front of
+                // one from pasted text.
                 sqlx::query(
                     "INSERT INTO acp_transcript_display_archive
                        (conversation_id, message_id, msg_id, type, content, position, status, hidden, created_at,
@@ -1306,10 +1307,12 @@ impl IConversationRepository for SqliteConversationRepository {
                             acp_transcript_source, acp_native_entry_id
                      FROM acp_transcript_display_archive
                      WHERE conversation_id = ? AND type = 'text' AND position = 'right'
-                       AND (acp_transcript_source IS NULL OR (hidden = 1 AND acp_native_entry_id IS NOT NULL))",
+                       AND ((acp_transcript_source IS NULL AND created_at <= ?)
+                            OR (hidden = 1 AND acp_native_entry_id IS NOT NULL))",
                 )
                 .bind(target_conversation_id)
                 .bind(source_conversation_id)
+                .bind(cursor_created_at)
                 .execute(&mut *connection)
                 .await?;
             }
