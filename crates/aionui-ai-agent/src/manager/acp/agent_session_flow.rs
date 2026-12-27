@@ -526,6 +526,26 @@ impl AcpAgentManager {
             return Ok(());
         };
         let conversation_id = &self.params.conversation_id;
+        // A damaged session file can have lost messages, so its replay never
+        // replaces an earlier view. An empty conversation has none to protect.
+        if snapshot.recovered {
+            let any = aionui_db::MessagePageParams {
+                limit: 1,
+                direction: aionui_db::MessagePageDirection::InitialLatest,
+            };
+            let stored = repo
+                .list_messages_page(&self.params.user_id, conversation_id, &any)
+                .await
+                .map_err(|_| AgentError::internal("Could not read session history"))?;
+            if !stored.items.is_empty() {
+                warn!(
+                    conversation_id,
+                    reason = "recovered_snapshot",
+                    "ACP transcript replay kept the prior conversation history"
+                );
+                return Ok(());
+            }
+        }
         let rows = match super::transcript_display::project(snapshot, conversation_id) {
             Ok(rows) => rows,
             Err(reason) => {
