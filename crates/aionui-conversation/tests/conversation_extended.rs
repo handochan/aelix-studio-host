@@ -1324,6 +1324,116 @@ async fn rules_that_an_earlier_release_stored_from_a_replay_stay_hidden_in_a_for
     }
 }
 
+/// A chat that is stored from its middle on. An earlier release sent its first
+/// question, with the rules in front.
+#[tokio::test]
+async fn a_fork_of_a_long_chat_offers_the_older_messages_and_hides_their_rules() {
+    use aionui_db::{
+        AcpTranscriptPage, AcpTranscriptRow, IAgentMetadataRepository, NativeMessageKey, UpdateAgentHandshakeParams,
+    };
+
+    let db = init_database_memory().await.unwrap();
+    let (svc, repo, acp_repo, _) = setup_fork_in_pool(db.pool());
+    let parent = svc.create(USER_ID, fork_create_req("gemini")).await.unwrap().id;
+    acp_repo
+        .update_session_id_for_user(USER_ID, &parent, "parent-sid")
+        .await
+        .unwrap();
+    let agent = acp_repo.get_for_user(USER_ID, &parent).await.unwrap().unwrap();
+    aionui_db::SqliteAgentMetadataRepository::new(db.pool().clone())
+        .apply_handshake(
+            &agent.agent_id,
+            &UpdateAgentHandshakeParams {
+                agent_capabilities: Some(Some(
+                    r#"{"session_capabilities":{"fork":{"_meta":{"aelix/expectedHead":1,"aelix/forkPoint":1}}}}"#,
+                )),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query("UPDATE conversations SET extra = json_set(extra, '$.preset_context', 'Rule A') WHERE id = ?")
+        .bind(&parent)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+    let typed = ["Compare the reports", "Second question", "Third question"];
+    let first = format!("[Assistant Rules]\nRule A\n[/Assistant Rules]\n\n{}", typed[0]);
+    let stored = [
+        first.as_str(),
+        "Done",
+        typed[1],
+        "Second answer",
+        typed[2],
+        "Third answer",
+    ];
+    let rows = |conversation: &str, range: std::ops::Range<usize>| -> Vec<AcpTranscriptRow> {
+        range
+            .map(|index| AcpTranscriptRow {
+                message: MessageRow {
+                    id: format!("{conversation}-{index}"),
+                    content: json!({ "content": stored[index] }).to_string(),
+                    position: Some(if index % 2 == 0 { "right" } else { "left" }.into()),
+                    // Native has no time for a question.
+                    created_at: (index as i64 % 2) * (index as i64 + 1) * 60_000,
+                    ..make_message(conversation, "", 0)
+                },
+                native: Some(NativeMessageKey {
+                    session_id: format!("native-{conversation}"),
+                    entry_id: format!("entry-{index}"),
+                }),
+            })
+            .collect()
+    };
+    let assert_shows = async |conversation: &str, expected: &[&str], has_more: bool| {
+        let page = svc
+            .list_messages(USER_ID, conversation, ListMessagesQuery::default())
+            .await
+            .unwrap();
+        let shown: Vec<_> = page.items.iter().map(|item| &item.content["content"]).collect();
+        assert_eq!(shown, expected);
+        assert_eq!(page.has_more_before, has_more);
+    };
+    for (index, text) in typed.into_iter().enumerate() {
+        let question = MessageRow {
+            created_at: index as i64 + 1,
+            ..make_message(&parent, text, 0)
+        };
+        repo.insert_message(USER_ID, &question).await.unwrap();
+    }
+    repo.apply_partial_acp_transcript(USER_ID, &parent, "parent-sid", rows(&parent, 2..6), "entry-2")
+        .await
+        .unwrap();
+    assert_shows(&parent, &stored[2..], true).await;
+
+    let child = svc
+        .fork(USER_ID, &parent, fork_req(&format!("{parent}-3")))
+        .await
+        .unwrap()
+        .id;
+    assert_shows(&child, &stored[2..4], true).await;
+    acp_repo
+        .update_session_id_for_user(USER_ID, &child, "child-sid")
+        .await
+        .unwrap();
+    assert_shows(&child, &stored[2..4], true).await;
+
+    for (conversation, count) in [(&parent, 6), (&child, 4)] {
+        // The rows of a page as an earlier release would have stored them.
+        let page = AcpTranscriptPage {
+            before: "entry-2".into(),
+            rows: rows(conversation, 0..2),
+            first_entry: None,
+        };
+        assert!(repo.prepend_acp_transcript(USER_ID, conversation, page).await.unwrap());
+        let mut shown = stored;
+        shown[0] = typed[0];
+        assert_shows(conversation, &shown[..count], false).await;
+    }
+}
+
 #[tokio::test]
 async fn fork_head_creates_lineage_row_and_copies_messages() {
     let (svc, repo, acp_repo) = setup_fork().await;

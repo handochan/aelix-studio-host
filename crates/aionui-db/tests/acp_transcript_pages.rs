@@ -399,6 +399,110 @@ async fn hidden_inputs_stay_hidden_in_older_pages_and_in_forks() {
     }
 }
 
+/// The agent keeps the entry IDs in a fork, so it can return the same pages.
+#[tokio::test]
+async fn a_fork_has_the_older_messages_of_its_parent() {
+    let (repo, db) = setup().await;
+    let sessions = SqliteAcpSessionRepository::new(db.pool().clone());
+    replay(&repo, "chat", 11..=20).await;
+    insert_own(&repo, "chat", "chat-card", "tips", 21_000).await;
+    sqlx::query("UPDATE messages SET created_at = 7500 WHERE id = 'chat-card'")
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+    // As the fork API does it: the session of the child is not known yet.
+    let mut parent = "chat".to_owned();
+    let mut start = "chat-11".to_owned();
+    for child in ["child", "grandchild"] {
+        create(&repo, &db, child).await;
+        sessions.clear_session_id_for_user(OWNER, child).await.unwrap();
+        let cut: String =
+            sqlx::query_scalar("SELECT id FROM messages WHERE conversation_id = ? AND created_at = 16000")
+                .bind(&parent)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        repo.copy_messages_up_to(OWNER, &parent, child, (16_000, &cut), true)
+            .await
+            .unwrap();
+        assert_eq!(older(&repo, child).await.as_deref(), Some("e11"));
+        let (rows, more) = listed(&repo, child, 50, MessagePageDirection::InitialLatest).await;
+        assert_eq!((rows.len(), more), (6, true));
+        assert_ne!(rows[0].id, start);
+        assert!(
+            sessions
+                .update_session_id_for_user(OWNER, child, &format!("acp-{child}"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(older(&repo, child).await.as_deref(), Some("e11"));
+        (parent, start) = (child.to_owned(), rows[0].id.clone());
+    }
+
+    // Its own agent returns the page. The card of the parent has its place there.
+    assert!(
+        repo.prepend_acp_transcript(OWNER, "child", page("child", 6..=10))
+            .await
+            .unwrap()
+    );
+    assert_eq!(older(&repo, "child").await.as_deref(), Some("e6"));
+    let times: Vec<_> = shown(&db, "child").await.into_iter().map(|(_, time)| time).collect();
+    let mut expected_times: Vec<_> = expected("child", 6..=16).into_iter().map(|(_, time)| time).collect();
+    expected_times.insert(1, 7_500);
+    assert_eq!(times, expected_times);
+
+    // Its next load replaces the copies and keeps the page.
+    assert_eq!(
+        replay(&repo, "child", 9..=18).await,
+        AcpTranscriptApply::Applied {
+            displayed: 10,
+            archived: 6
+        }
+    );
+    assert_eq!(older(&repo, "child").await.as_deref(), Some("e6"));
+    let mut rows = expected("child", 6..=18);
+    rows.insert(1, (shown(&db, "child").await[1].0.clone(), 7_500));
+    assert_eq!(shown(&db, "child").await, rows);
+
+    // The context was reset: another session does not have these messages.
+    sessions.clear_session_id_for_user(OWNER, "grandchild").await.unwrap();
+    assert_eq!(older(&repo, "grandchild").await, None);
+    sessions
+        .update_session_id_for_user(OWNER, "grandchild", "fresh")
+        .await
+        .unwrap();
+    assert_eq!(older(&repo, "grandchild").await, None);
+
+    // Without the hidden inputs of its parent, a fork does not get their pages.
+    create(&repo, &db, "unguarded").await;
+    repo.copy_messages_up_to(OWNER, "chat", "unguarded", (16_000, "chat-16"), false)
+        .await
+        .unwrap();
+    assert_eq!(older(&repo, "unguarded").await, None);
+}
+
+/// Only the Host's own messages prove which rules text a user did not type.
+#[tokio::test]
+async fn a_fork_knows_the_questions_that_its_parent_submitted_in_the_older_part() {
+    let (repo, db) = setup().await;
+    let mut question = message("chat", "typed in Studio", "right");
+    question.created_at = 1_000;
+    repo.insert_message(OWNER, &question).await.unwrap();
+    replay(&repo, "chat", 11..=20).await;
+    create(&repo, &db, "child").await;
+    repo.copy_messages_up_to(OWNER, "chat", "child", (20_000, "chat-20"), true)
+        .await
+        .unwrap();
+    assert!(shown(&db, "child").await.iter().all(|(id, _)| id != "typed in Studio"));
+    for (text, submitted) in [("typed in Studio", true), ("chat-1", false)] {
+        for chat in ["chat", "child"] {
+            let known = repo.acp_input_was_submitted(OWNER, chat, text).await.unwrap();
+            assert_eq!(known, submitted, "{chat}: {text}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn rows_of_the_adapter_and_a_question_in_flight_keep_their_place() {
     let (repo, db) = setup().await;

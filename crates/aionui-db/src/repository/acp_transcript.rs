@@ -38,14 +38,15 @@ pub struct AcpTranscriptPage {
 /// without paging leaves the record and stores a complete replay, which puts
 /// another row in front and so voids it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct StoredStart {
-    /// The ACP session that was replayed.
+pub(super) struct StoredStart {
+    /// The ACP session that has the messages in front. Empty for a fork whose
+    /// session is not published yet.
     session_id: String,
     /// The first replayed native entry.
     entry_id: String,
     /// The oldest stored row of the session. It can belong to a later entry,
     /// because an entry can have nothing to display.
-    message_id: String,
+    pub(super) message_id: String,
 }
 
 const STORED_START: &str = "$.aelix_stored_start";
@@ -168,14 +169,14 @@ pub(super) async fn front(
 }
 
 /// The recorded start and the display time of its row.
-async fn stored_start(
+pub(super) async fn stored_start(
     connection: &mut SqliteConnection,
     user_id: &str,
     conversation_id: &str,
 ) -> Result<Option<(StoredStart, i64)>, DbError> {
-    let stored: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+    let stored: Option<(Option<String>, String)> = sqlx::query_as(
         "SELECT json_extract(CASE WHEN json_valid(a.session_config) THEN a.session_config ELSE '{}' END, ?),
-                a.session_id
+                COALESCE(a.session_id, '')
          FROM acp_session a JOIN conversations c ON c.id = a.conversation_id
          WHERE c.id = ? AND c.user_id = ?",
     )
@@ -184,7 +185,7 @@ async fn stored_start(
     .bind(user_id)
     .fetch_optional(&mut *connection)
     .await?;
-    let Some((Some(start), Some(session_id))) = stored else {
+    let Some((Some(start), session_id)) = stored else {
         return Ok(None);
     };
     let start = serde_json::from_str::<StoredStart>(&start).ok();
@@ -215,6 +216,47 @@ async fn remember_start(
     )
     .bind(STORED_START)
     .bind(start.map(|start| serde_json::to_string(start).expect("string IDs serialize")))
+    .bind(conversation_id)
+    .execute(connection)
+    .await?;
+    Ok(())
+}
+
+/// Give a fork the start of its parent, whose row it has as `message_id`. The
+/// agent keeps the entry IDs, so the fork's own session has the messages in front.
+pub(super) async fn inherit_start(
+    connection: &mut SqliteConnection,
+    conversation_id: &str,
+    parent: &StoredStart,
+    message_id: String,
+) -> Result<(), DbError> {
+    let session_id: Option<Option<String>> =
+        sqlx::query_scalar("SELECT session_id FROM acp_session WHERE conversation_id = ?")
+            .bind(conversation_id)
+            .fetch_optional(&mut *connection)
+            .await?;
+    let start = StoredStart {
+        session_id: session_id.flatten().unwrap_or_default(),
+        entry_id: parent.entry_id.clone(),
+        message_id,
+    };
+    remember_start(connection, conversation_id, Some(&start)).await
+}
+
+/// The fork's session has an ID now. Only a record without one is inherited.
+pub(super) async fn bind_inherited_start(
+    connection: &mut SqliteConnection,
+    conversation_id: &str,
+    session_id: &str,
+) -> Result<(), DbError> {
+    sqlx::query(
+        "UPDATE acp_session SET session_config = json_set(session_config, ?1 || '.session_id', ?2)
+         WHERE conversation_id = ?3
+           AND json_extract(CASE WHEN json_valid(session_config) THEN session_config ELSE '{}' END,
+                            ?1 || '.session_id') = ''",
+    )
+    .bind(STORED_START)
+    .bind(session_id)
     .bind(conversation_id)
     .execute(connection)
     .await?;

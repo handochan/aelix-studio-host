@@ -1296,15 +1296,17 @@ impl IConversationRepository for SqliteConversationRepository {
                 // A long session is stored from the middle on. Its older hidden
                 // inputs have only an archived receipt. Entry IDs survive the
                 // fork, and the child does not have a native session ID yet.
+                // The questions that the Host stored itself go along: only they
+                // tell the rules it once put in front of one from pasted text.
                 sqlx::query(
                     "INSERT INTO acp_transcript_display_archive
                        (conversation_id, message_id, msg_id, type, content, position, status, hidden, created_at,
-                        acp_native_entry_id)
+                        acp_transcript_source, acp_native_entry_id)
                      SELECT ?, message_id, msg_id, type, content, position, status, hidden, created_at,
-                            acp_native_entry_id
+                            acp_transcript_source, acp_native_entry_id
                      FROM acp_transcript_display_archive
-                     WHERE conversation_id = ? AND hidden = 1 AND type = 'text' AND position = 'right'
-                       AND acp_native_entry_id IS NOT NULL",
+                     WHERE conversation_id = ? AND type = 'text' AND position = 'right'
+                       AND (acp_transcript_source IS NULL OR (hidden = 1 AND acp_native_entry_id IS NOT NULL))",
                 )
                 .bind(target_conversation_id)
                 .bind(source_conversation_id)
@@ -1324,10 +1326,17 @@ impl IConversationRepository for SqliteConversationRepository {
             .bind(cursor_id)
             .fetch_all(&mut *connection)
             .await?;
+            // Without its hidden inputs, a fork must not get older messages.
+            let start = if inherit_acp_hidden {
+                acp_transcript::stored_start(&mut connection, user_id, source_conversation_id).await?
+            } else {
+                None
+            };
 
             let mut copied: u64 = 0;
             for source in &rows {
                 let row = &source.message;
+                let id = aionui_common::generate_id();
                 let inherited_entry = inherit_acp_hidden.then(|| source.fork_hidden_entry()).flatten();
                 // `generate_id()` is a monotonic UUIDv7, so reminting in
                 // display order keeps the `(created_at, id)` sort stable for
@@ -1338,7 +1347,7 @@ impl IConversationRepository for SqliteConversationRepository {
                          status, hidden, created_at, backend_turn_id, acp_native_entry_id) \
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
                 )
-                .bind(aionui_common::generate_id())
+                .bind(&id)
                 .bind(target_conversation_id)
                 .bind(&row.msg_id)
                 .bind(&row.r#type)
@@ -1350,6 +1359,9 @@ impl IConversationRepository for SqliteConversationRepository {
                 .bind(inherited_entry)
                 .execute(&mut *connection)
                 .await?;
+                if let Some((start, _)) = start.as_ref().filter(|(start, _)| start.message_id == row.id) {
+                    acp_transcript::inherit_start(&mut connection, target_conversation_id, start, id).await?;
+                }
                 copied += 1;
             }
 
