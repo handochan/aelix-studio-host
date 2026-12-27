@@ -24,6 +24,8 @@ ignore = [
     # User-approved maintenance exceptions; recheck immediately before first Beta.
     { id = "RUSTSEC-2026-0543", reason = "User decision 2026-11-17: unmaintained notice with no patched version; chrono is required by host crates (such as aionui-cron), aionrs and dependencies such as rmcp, cron and oauth2. Recheck immediately before first Beta: handochan/aelix-studio-host#37." },
     { id = "RUSTSEC-2026-0555", reason = "User decision 2026-11-17: unmaintained notice with no patched version; aionui-app -> aionui-cron -> chrono-tz. Recheck immediately before first Beta: handochan/aelix-studio-host#37." },
+    # User-approved until after the first Beta. clippy.toml refuses every call of the affected function.
+    { id = "RUSTSEC-2026-0706", reason = "User decision 2026-12-28: unsound git2::DiffBinaryFile::data, which the host never calls. The only fixed version, git2 0.22.0, moves to libgit2 2.0.0. Removal after the first Beta: handochan/aelix-studio-host#94." },
 ]
 
 [licenses]

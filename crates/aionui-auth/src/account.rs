@@ -1,12 +1,12 @@
 //! Local-account password provisioning.
 //!
 //! The single business-logic home for "set (or create) a local user's login
-//! password": validate → hash → persist. Its only caller today is the bootstrap
-//! `aioncore user set-password` CLI — a thin adapter that just translates I/O
-//! and errors around this function. Any future entry point (e.g. a WebUi
-//! set-password handler) should delegate here too, so keeping the decision
-//! logic here (not in the composition layer) means every entry point applies
-//! the same validation, hashing, and default-user semantics.
+//! password": validate → hash → persist. Its callers are the bootstrap
+//! `aioncore user set-password` CLI and the desktop's `/api/webui` password
+//! routes — thin adapters that just translate I/O and errors around these
+//! functions. Any future entry point should delegate here too, so keeping the
+//! decision logic here (not in the composition layer) means every entry point
+//! applies the same validation, hashing, and default-user semantics.
 
 use aionui_db::{DbError, IUserRepository};
 
@@ -129,7 +129,7 @@ async fn set_password(
     };
 
     // Non-sensitive: logs the affected user's id/username, never the password.
-    tracing::info!(outcome = ?outcome, "local account password set");
+    tracing::info!(outcome = ?outcome, sessions_revoked = revoke, "local account password set");
     Ok(outcome)
 }
 

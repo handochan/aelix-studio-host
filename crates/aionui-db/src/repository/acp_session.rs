@@ -107,6 +107,17 @@ pub trait IAcpSessionRepository: Send + Sync {
         session_id: &str,
     ) -> Result<bool, DbError>;
 
+    /// Find which of `session_ids` already belong to a conversation of
+    /// `user_id`, as `(session_id, conversation_id)` pairs. Archived
+    /// conversations count.
+    async fn conversations_for_sessions(
+        &self,
+        _user_id: &str,
+        _session_ids: &[&str],
+    ) -> Result<Vec<(String, String)>, DbError> {
+        Ok(Vec::new())
+    }
+
     /// Null the stored `session_id`, dropping the resume anchor while keeping the
     /// row (config/runtime state) intact. Called on an unrecoverable resume error
     /// ("No conversation found" / `error_during_execution`) so the NEXT turn opens
