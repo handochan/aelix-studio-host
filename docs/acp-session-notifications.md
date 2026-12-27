@@ -26,7 +26,7 @@ The Host applies the echo while it reads the reply, before the next line of stdo
 | ← `conversation.acpExtensionError` | `{conversationId, bindingId, code}` |
 | → `conversation.unsubscribeAcpExtensions` | `{conversationId, bindingId}`, without an answer |
 
-The socket's authenticated user is the only principal. The Host checks the owner in the database and the live binding, and only then registers the socket. `relaySeq` counts the frames that the binding has relayed, whether or not anyone was subscribed. The ACK carries its current value, and the next frame has the next number. Subscribing again on the same socket gives another ACK and no second copy.
+The socket's authenticated user is the only principal. An upgrade that carries the desktop credential and a helper or runtime header is refused, as on the HTTP routes. The Host checks the owner in the database and the live binding, and only then registers the socket. `relaySeq` counts the frames that the binding has relayed, whether or not anyone was subscribed. The ACK carries its current value, and the next frame has the next number. Subscribing again on the same socket gives another ACK and no second copy.
 
 An unprotected listener does not know these names and answers `REALTIME_UNSUPPORTED_MESSAGE`. Malformed data answers `REALTIME_INVALID_MESSAGE`. A refused subscription answers its own socket with one of these codes:
 
@@ -56,7 +56,7 @@ A relayed line is `{"jsonrpc":"2.0","method":…,"params":{"sessionId","bindingI
 | Subscriptions per socket | 8 |
 | Waiting frames per socket, over all its subscriptions | 32 frames or 512 KiB |
 
-These frames wait in a queue of their own, apart from the ordinary channel of the socket. When a frame does not fit, the Host removes the waiting frames of that subscription, queues one `EXT_RESYNC_REQUIRED` and ends the subscription. Other sockets keep receiving. A socket that has not even taken its previous notice cannot be told, so the Host closes it.
+These frames wait in a queue of their own, apart from the ordinary channel of the socket. On a slow link the two take turns. When a frame does not fit, the Host removes the waiting frames of that subscription, queues one `EXT_RESYNC_REQUIRED` and ends the subscription. Other sockets keep receiving. A socket that has not even taken its previous notice cannot be told, so the Host closes it.
 
 ## Revocation
 
@@ -66,9 +66,11 @@ These frames wait in a queue of their own, apart from the ordinary channel of th
 | Logout, session expiry, a newer session generation | The sockets of that login |
 | Restart, replacement, deletion, another open request, loss of the agent | The binding |
 
-Each of these withdraws the frames that still wait. The send loop hands a frame to the socket under the lock of its queue and, for a browser, under the token issuer's revocation fence. A revocation therefore comes before the hand-off, and the frame is never sent, or after it. A generation that another process changed in the database is noticed within one second.
+Each of these withdraws the frames that still wait. The send loop hands a frame to the socket under the lock of its queue and, for a browser, under the token issuer's revocation fence. A revocation therefore comes before the hand-off, and the frame is never sent, or after it.
 
-Logs carry conversation, connection and phase, never a payload, a method name from a peer or a rejected value.
+The writes to the socket run under the fence too, and a socket whose session has ended is closed. A session that changed in the database is checked about once a second. After an unsubscribe or a retired binding, one frame that was already being written can still arrive. It names its own binding, so a client discards it.
+
+Logs carry conversation, connection, phase and, for a lost subscription, one of a few fixed reasons. They never carry a payload, a method name from a peer or a rejected value.
 
 ## Tests
 

@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use axum::extract::ws::Utf8Bytes;
 use tokio::sync::{Notify, watch};
+use tracing::warn;
 
 use crate::types::ConnectionId;
 
@@ -37,6 +38,8 @@ pub enum SubscribeError {
 /// The frames of one live binding and the sockets subscribed to it.
 pub struct ScopedFeed {
     id: u64,
+    /// Names the feed in logs.
+    label: String,
     resync: Utf8Bytes,
     state: Mutex<FeedState>,
 }
@@ -48,10 +51,12 @@ struct FeedState {
 }
 
 impl ScopedFeed {
-    /// `resync` is the single frame a socket gets when its subscription is lost.
-    pub fn new(resync: String) -> Arc<Self> {
+    /// `label` is the conversation ID for logs. `resync` is the single frame a
+    /// socket gets when its subscription is lost.
+    pub fn new(label: &str, resync: String) -> Arc<Self> {
         Arc::new(Self {
             id: NEXT_FEED.fetch_add(1, Ordering::Relaxed),
+            label: label.into(),
             resync: resync.into(),
             state: Mutex::new(FeedState {
                 open: true,
@@ -80,7 +85,7 @@ impl ScopedFeed {
         }
         queue.attach(self)?;
         state.subscribers.insert(conn, queue.clone());
-        if !queue.push(self, ack(state.sequence).into()) {
+        if !self.push(conn, queue, ack(state.sequence).into()) {
             state.subscribers.remove(&conn);
         }
         Ok(())
@@ -114,15 +119,34 @@ impl ScopedFeed {
     }
 
     fn deliver(&self, state: &mut FeedState, frame: Utf8Bytes) {
-        state.subscribers.retain(|_, queue| queue.push(self, frame.clone()));
+        state
+            .subscribers
+            .retain(|conn, queue| self.push(*conn, queue, frame.clone()));
+    }
+
+    /// `false` when the subscription of `conn` is over.
+    fn push(&self, conn: ConnectionId, queue: &ScopedQueue, frame: Utf8Bytes) -> bool {
+        match queue.push(self, frame) {
+            Pushed::Queued => true,
+            Pushed::Closed => false,
+            Pushed::Full => {
+                self.log_loss(conn, "queue full");
+                false
+            }
+        }
     }
 
     /// A frame of the sequence could not be delivered to anyone. Every
-    /// subscription ends with one resync notice.
-    pub fn resync(&self) {
-        for (_, queue) in self.lock().subscribers.drain() {
+    /// subscription ends with one resync notice. `reason` is for the log.
+    pub fn resync(&self, reason: &'static str) {
+        for (conn, queue) in self.lock().subscribers.drain() {
             queue.invalidate(self);
+            self.log_loss(conn, reason);
         }
+    }
+
+    fn log_loss(&self, conn: ConnectionId, reason: &'static str) {
+        warn!(conversation_id = %self.label, conn_id = %conn, reason, "subscription lost, the client has to resynchronize");
     }
 
     /// End the feed. Frames still waiting are withdrawn, and none follow.
@@ -168,6 +192,14 @@ struct QueueState {
     feeds: HashMap<u64, Weak<ScopedFeed>>,
 }
 
+enum Pushed {
+    Queued,
+    /// The socket or the subscription was gone already.
+    Closed,
+    /// The frame does not fit, which ended the subscription.
+    Full,
+}
+
 struct QueuedFrame {
     /// `None` for a resync notice, which outlives its subscription.
     feed: Option<u64>,
@@ -196,16 +228,15 @@ impl ScopedQueue {
         self.lock().withdraw(feed);
     }
 
-    /// Queue a frame of `feed`. `false` when the subscription is over: the
-    /// socket is closed, or this frame does not fit and invalidated it.
-    fn push(&self, feed: &ScopedFeed, text: Utf8Bytes) -> bool {
+    /// Queue a frame of `feed`, or end its subscription.
+    fn push(&self, feed: &ScopedFeed, text: Utf8Bytes) -> Pushed {
         let mut state = self.lock();
         if state.closed || !state.feeds.contains_key(&feed.id) {
-            return false;
+            return Pushed::Closed;
         }
         if state.frames.len() - state.notices >= SCOPED_QUEUE_FRAMES || state.bytes + text.len() > SCOPED_QUEUE_BYTES {
             self.end_with_notice(&mut state, feed);
-            return false;
+            return Pushed::Full;
         }
         state.bytes += text.len();
         state.frames.push_back(QueuedFrame {
@@ -213,7 +244,7 @@ impl ScopedQueue {
             text,
         });
         self.ready.notify_one();
-        true
+        Pushed::Queued
     }
 
     fn invalidate(&self, feed: &ScopedFeed) {
@@ -325,7 +356,7 @@ mod tests {
 
     #[test]
     fn the_acknowledgment_carries_the_sequence_that_the_next_frame_follows() {
-        let feed = ScopedFeed::new(RESYNC.into());
+        let feed = ScopedFeed::new("fixture", RESYNC.into());
         feed.publish_next(|_| unreachable!("nobody is subscribed"));
         let queue = subscribed(&feed, 1);
         feed.publish_next(|sequence| format!("frame {sequence}"));
@@ -338,8 +369,8 @@ mod tests {
 
     #[test]
     fn a_full_queue_ends_only_its_own_subscription_with_one_notice() {
-        let feed = ScopedFeed::new(RESYNC.into());
-        let other_feed = ScopedFeed::new("other".into());
+        let feed = ScopedFeed::new("fixture", RESYNC.into());
+        let other_feed = ScopedFeed::new("fixture", "other".into());
         let (slow, fast) = (subscribed(&feed, 1), subscribed(&feed, 2));
         other_feed.subscribe(ConnectionId(1), &slow, |_| "kept".into()).unwrap();
         let mut received = waiting(&fast);
@@ -362,7 +393,7 @@ mod tests {
 
     #[test]
     fn the_byte_limit_admits_its_exact_size() {
-        let feed = ScopedFeed::new(RESYNC.into());
+        let feed = ScopedFeed::new("fixture", RESYNC.into());
         let queue = Arc::new(ScopedQueue::default());
         feed.subscribe(ConnectionId(1), &queue, |_| "a".into()).unwrap();
         feed.publish("b".repeat(SCOPED_QUEUE_BYTES - 1));
@@ -375,14 +406,17 @@ mod tests {
 
     #[tokio::test]
     async fn a_second_notice_that_cannot_be_queued_ends_the_connection() {
-        let feeds = [ScopedFeed::new("one".into()), ScopedFeed::new("two".into())];
+        let feeds = [
+            ScopedFeed::new("fixture", "one".into()),
+            ScopedFeed::new("fixture", "two".into()),
+        ];
         let queue = Arc::new(ScopedQueue::default());
         for feed in &feeds {
             feed.subscribe(ConnectionId(1), &queue, |_| "ack".into()).unwrap();
         }
-        feeds[0].resync();
+        feeds[0].resync("fixture");
         assert!(!*queue.aborted.borrow());
-        feeds[1].resync();
+        feeds[1].resync("fixture");
         queue.aborted().await;
         assert!(waiting(&queue).is_empty());
         assert_eq!(
@@ -398,7 +432,7 @@ mod tests {
             |feed, _| feed.unsubscribe(ConnectionId(1)),
             |_, queue| queue.disconnect(ConnectionId(1)),
         ] {
-            let feed = ScopedFeed::new(RESYNC.into());
+            let feed = ScopedFeed::new("fixture", RESYNC.into());
             let (queue, other) = (subscribed(&feed, 1), subscribed(&feed, 2));
             feed.publish("waiting".into());
             end(&feed, &queue);
@@ -413,7 +447,7 @@ mod tests {
     fn a_closed_feed_and_a_ninth_subscription_are_refused() {
         let queue = Arc::new(ScopedQueue::default());
         let feeds: Vec<_> = (0..=SCOPED_SUBSCRIPTIONS)
-            .map(|_| ScopedFeed::new(RESYNC.into()))
+            .map(|_| ScopedFeed::new("fixture", RESYNC.into()))
             .collect();
         let subscribe = |feed: &Arc<ScopedFeed>| feed.subscribe(ConnectionId(1), &queue, |_| "ack".into());
         for feed in &feeds[..SCOPED_SUBSCRIPTIONS] {
@@ -432,7 +466,7 @@ mod tests {
     /// nothing more is handed over.
     #[test]
     fn closing_waits_for_a_hand_off_in_progress() {
-        let feed = ScopedFeed::new(RESYNC.into());
+        let feed = ScopedFeed::new("fixture", RESYNC.into());
         let queue = subscribed(&feed, 1);
         feed.publish("second".into());
         let (entered_tx, entered) = std::sync::mpsc::channel();

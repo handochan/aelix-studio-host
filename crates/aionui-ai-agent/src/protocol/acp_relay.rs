@@ -124,6 +124,8 @@ struct RelaySession {
 struct Opening {
     /// Gone once nobody waits for the reply any more.
     waiting: Weak<()>,
+    /// Log context of the caller. The reader that admits the reply has none.
+    span: tracing::Span,
     /// The nonce the reply must echo. `None` without a negotiated relay.
     binding_id: Option<String>,
     /// The session a load names; its reply does not repeat it.
@@ -433,6 +435,7 @@ impl RelayConnection {
         let waiting = Arc::new(());
         session.opening = Some(Opening {
             waiting: Arc::downgrade(&waiting),
+            span: tracing::Span::current(),
             binding_id: id.clone(),
             session: load.cloned(),
         });
@@ -469,6 +472,7 @@ impl RelayConnection {
             return;
         };
         session.open = true;
+        let _context = opening.span.enter();
         let Some(id) = opening.binding_id else { return };
         let methods = echo
             .filter(|echo| echo["bindingId"] == id.as_str())

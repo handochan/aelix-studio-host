@@ -120,7 +120,9 @@ async fn admit(
                     .or_else(|| path.strip_suffix("/byte-grants"))
             })
             .is_some_and(|id| !id.is_empty() && !id.contains('/'));
-    if acp_relay
+    let realtime = path == "/ws";
+    // Subscriptions use the socket, so it refuses the same mix of identities.
+    if (acp_relay || realtime)
         && (request.headers().contains_key(RUNTIME_TOKEN_HEADER)
             || request.headers().contains_key(RUNTIME_USER_ID_HEADER)
             || request.headers().contains_key(RUNTIME_CONVERSATION_ID_HEADER)
@@ -129,7 +131,6 @@ async fn admit(
     {
         return Err(forbidden());
     }
-    let realtime = path == "/ws";
     let websocket = realtime || request.headers().contains_key(header::UPGRADE);
     if desktop {
         let headers = request.headers();

@@ -75,7 +75,7 @@ async fn until<T>(mut poll: impl FnMut() -> Option<T>) -> T {
 }
 
 fn feed() -> Arc<ScopedFeed> {
-    ScopedFeed::new(json!({"name":"resync"}).to_string())
+    ScopedFeed::new("fixture", json!({"name":"resync"}).to_string())
 }
 
 fn ack(sequence: u64) -> String {
@@ -84,6 +84,29 @@ fn ack(sequence: u64) -> String {
 
 fn publish(feed: &ScopedFeed) {
     feed.publish_next(|sequence| json!({"name":"frame","sequence":sequence,"fill":"x".repeat(FILL)}).to_string());
+}
+
+/// Publish until the socket takes nothing more, and return how many frames it
+/// took. The last of them is still being written.
+async fn stall(feed: &ScopedFeed) -> u64 {
+    let (mut published, mut taken, mut unchanged) = (0, 0, 0);
+    // Twenty turns of the runtime without progress mean a blocked socket.
+    while unchanged < 20 {
+        if feed.backlog() < 4 {
+            assert!(published < 2_000, "the unread socket never filled up");
+            publish(feed);
+            published += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let now = published - feed.backlog() as u64;
+        unchanged = if now == taken && feed.backlog() >= 4 {
+            unchanged + 1
+        } else {
+            0
+        };
+        taken = now;
+    }
+    taken
 }
 
 /// Every scoped frame until `last` or the end of the connection.
@@ -181,8 +204,10 @@ async fn a_stalled_socket_without_a_free_notice_slot_is_closed() {
     assert!(frames.iter().all(|frame| frame["name"] != "resync"));
 }
 
+/// A logout while the client does not read. The waiting frames are not sent,
+/// and the one that was being written never arrives whole.
 #[tokio::test(flavor = "multi_thread")]
-async fn frames_waiting_at_a_logout_are_never_sent() {
+async fn no_frame_arrives_whole_after_a_logout() {
     let valid = Arc::new(AtomicBool::new(true));
     let revocation = Arc::new(RwLock::new(()));
     let guard = WsSessionGuard::new(
@@ -203,22 +228,13 @@ async fn frames_waiting_at_a_logout_are_never_sent() {
     let (mut client, conn, queue) = server.connect().await;
     let feed = feed();
     feed.subscribe(conn, &queue, ack).unwrap();
-    let mut published = 0;
-    while feed.backlog() < 4 {
-        assert!(published < 2_000, "the unread socket never filled up");
-        publish(&feed);
-        published += 1;
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
-    let waiting = {
+    let taken = stall(&feed).await;
+    {
         let _revoking = revocation.write().unwrap();
         valid.store(false, Ordering::Release);
-        feed.backlog() as u64
-    };
+    }
     let frames = read(&mut client, |_| false).await;
-    assert!(waiting >= 4);
-    assert_eq!(sequences(&frames), (1..=published - waiting).collect::<Vec<_>>());
-    assert_eq!(frames.last().unwrap()["data"]["code"], "REALTIME_AUTH_EXPIRED");
+    assert_eq!(sequences(&frames), (1..taken).collect::<Vec<_>>());
 }
 
 /// The logout commits after the send loop checked the session and before it
@@ -255,30 +271,52 @@ async fn a_frame_is_handed_over_under_the_revocation_fence() {
     assert_eq!(frames.last().unwrap()["data"]["code"], "REALTIME_AUTH_EXPIRED");
 }
 
-/// The client never reads, so the send loop waits inside a write.
+/// Another process ends the session. The client does not read, so the send
+/// loop waits inside a write and still has to notice.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stalled_socket_ends_with_its_session() {
-    let valid = Arc::new(AtomicBool::new(true));
+    let current = Arc::new(AtomicBool::new(true));
     let guard = WsSessionGuard::new(|| true, {
-        let valid = valid.clone();
+        let current = current.clone();
         move || {
-            let valid = valid.clone();
-            async move { valid.load(Ordering::Acquire) }
+            let current = current.clone();
+            async move { current.load(Ordering::Acquire) }
         }
     });
     let mut server = Server::start(Some(guard)).await;
-    let (_client, conn, queue) = server.connect().await;
+    let (mut client, conn, queue) = server.connect().await;
     let feed = feed();
     feed.subscribe(conn, &queue, ack).unwrap();
-    let mut published = 0;
-    while feed.backlog() < 4 {
-        assert!(published < 2_000, "the unread socket never filled up");
-        publish(&feed);
-        published += 1;
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
+    let taken = stall(&feed).await;
     assert_eq!(server.manager.client_count(), 1);
-    valid.store(false, Ordering::Release);
+    current.store(false, Ordering::Release);
     until(|| (server.manager.client_count() == 0).then_some(())).await;
     assert_eq!(feed.subscriber_count(), 0);
+    // It ended in the middle of a frame, so no error could follow.
+    let frames = read(&mut client, |_| false).await;
+    assert_eq!(sequences(&frames), (1..taken).collect::<Vec<_>>());
+    assert!(frames.iter().all(|frame| frame["name"] != "realtime.error"));
+}
+
+/// Ordinary frames and scoped frames wait for the same slow client.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_client_gets_both_kinds_of_frames_in_turn() {
+    let mut server = Server::start(None).await;
+    let (mut client, conn, queue) = server.connect().await;
+    let feed = feed();
+    feed.subscribe(conn, &queue, ack).unwrap();
+    let taken = stall(&feed).await;
+    for _ in 0..4 {
+        let ordinary = aionui_api_types::WebSocketMessage::new("ordinary", Value::Null);
+        server.manager.send_to(conn, ordinary);
+    }
+    let last = |frame: &Value| frame["name"] == "frame" && frame["sequence"] == taken + 4;
+    let frames = read(&mut client, last).await;
+    let waited: Vec<_> = frames
+        .iter()
+        .skip_while(|frame| frame["sequence"] != taken)
+        .skip(1)
+        .map(|frame| frame["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(waited, ["ordinary", "frame"].repeat(4));
 }

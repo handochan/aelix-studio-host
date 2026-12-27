@@ -573,6 +573,34 @@ mod tests {
         assert!(rx2.try_recv().is_err());
     }
 
+    /// A desktop socket has no session guard, so removing the client is all
+    /// that withdraws its frames.
+    #[test]
+    fn a_removed_client_leaves_its_feeds_and_loses_its_frames() {
+        let ends: [fn(&WebSocketManager, ConnectionId); 3] = [
+            |mgr, id| mgr.remove_client(id),
+            |mgr, _| assert_eq!(mgr.disconnect_user("user-a", "session revoked"), 1),
+            |mgr, id| {
+                mgr.connections.get_mut(&id).unwrap().last_ping = Instant::now() - HEARTBEAT_TIMEOUT * 2;
+                let valid: TokenValidator = Arc::new(|_| true);
+                heartbeat_tick(&mgr.connections, &valid);
+            },
+        ];
+        for end in ends {
+            let mgr = WebSocketManager::new();
+            let (tx, _rx) = new_client_tx();
+            let id = mgr.add_client_for_user("user-a".into(), "token".into(), tx);
+            let queue = mgr.scoped_queue(id).unwrap();
+            let feed = crate::scoped::ScopedFeed::new("conversation", "resync".into());
+            feed.subscribe(id, &queue, |_| "ack".into()).unwrap();
+            assert_eq!((feed.subscriber_count(), feed.backlog()), (1, 1));
+            end(&mgr, id);
+            assert_eq!(mgr.client_count(), 0);
+            assert_eq!(feed.subscriber_count(), 0);
+            queue.take(|text| panic!("{text} is still waiting"));
+        }
+    }
+
     #[test]
     fn disconnect_user_removes_matching_connections_when_queue_is_full() {
         let mgr = WebSocketManager::new();

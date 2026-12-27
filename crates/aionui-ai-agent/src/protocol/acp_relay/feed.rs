@@ -29,7 +29,7 @@ impl ExtensionFeed {
         Self {
             conversation: conversation.into(),
             binding: binding.into(),
-            sockets: ScopedFeed::new(resync.to_string()),
+            sockets: ScopedFeed::new(conversation, resync.to_string()),
             budget: Mutex::new((BURST, Instant::now())),
         }
     }
@@ -47,7 +47,7 @@ impl ExtensionFeed {
     /// is lost, so every subscription has to resynchronize.
     fn relay(&self, method: &str, payload: Value) -> bool {
         if !self.charge() {
-            self.sockets.resync();
+            self.sockets.resync("rate");
             return false;
         }
         self.sockets.publish_next(|sequence| {
@@ -118,13 +118,8 @@ impl RelayConnection {
         version: Option<&str>,
         method: &str,
     ) -> bool {
-        // The session lock orders the frame with a replacement of the binding.
-        let session = self.session.lock().unwrap();
-        let Some(live) = &session.binding else { return true };
-        let Some(feed) = &live.feed else { return true };
-        if !live.methods.notifications.iter().any(|known| known == method) {
-            return false;
-        }
+        // A line can be long, and other requests wait for the session lock.
+        // Read everything before taking it.
         let params = fields
             .get("params")
             .and_then(|params| peer_json::fields(params))
@@ -135,11 +130,6 @@ impl RelayConnection {
                 .and_then(|value| serde_json::from_str::<String>(value).ok())
         };
         let (session_id, binding) = (scope("sessionId"), scope("bindingId"));
-        if session_id.as_deref().is_some_and(|id| id != live.session.0.as_ref())
-            || binding.as_deref().is_some_and(|id| id != live.id)
-        {
-            return false;
-        }
         let whole = version == Some("2.0")
             && fields.len() == 3
             && params.len() == 3
@@ -147,14 +137,25 @@ impl RelayConnection {
             && binding.is_some()
             && raw.len() <= EXT_FRAME_LIMIT
             && valid_json_bounds(raw.as_bytes());
-        match params
+        let payload = params
             .get("payload")
             .filter(|_| whole)
-            .and_then(|payload| peer_json::value(payload))
+            .and_then(|payload| peer_json::value(payload));
+
+        // The lock orders the frame with a replacement of the binding.
+        let session = self.session.lock().unwrap();
+        let Some(live) = &session.binding else { return true };
+        let Some(feed) = &live.feed else { return true };
+        if !live.methods.notifications.iter().any(|known| known == method)
+            || session_id.as_deref().is_some_and(|id| id != live.session.0.as_ref())
+            || binding.as_deref().is_some_and(|id| id != live.id)
         {
+            return false;
+        }
+        match payload {
             Some(payload) => feed.relay(method, payload),
             None => {
-                feed.sockets.resync();
+                feed.sockets.resync("frame not relayed whole");
                 false
             }
         }
@@ -168,7 +169,7 @@ impl RelayConnection {
             && let Some(feed) = &live.feed
             && method.is_none_or(|method| live.methods.notifications.iter().any(|known| known == method))
         {
-            feed.sockets.resync();
+            feed.sockets.resync("unreadable input");
         }
     }
 }

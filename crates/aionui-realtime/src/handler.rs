@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::{
     future::{Future, poll_fn},
     pin::Pin,
+    task::Poll,
 };
 
 use aionui_api_types::WebSocketMessage;
@@ -148,6 +149,8 @@ async fn send_loop(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let aborted = scoped.aborted();
     tokio::pin!(aborted);
+    // Neither queue may starve the other on a slow link.
+    let mut scoped_next = true;
     loop {
         let outgoing = tokio::select! {
             biased;
@@ -164,12 +167,14 @@ async fn send_loop(
                 }
                 continue;
             },
-            () = scoped.ready() => None,
+            () = scoped.ready(), if scoped_next => None,
             msg = rx.recv() => match msg {
                 Some(outbound) => Some(outbound),
                 None => break,
             },
+            () = scoped.ready(), if !scoped_next => None,
         };
+        scoped_next = outgoing.is_some();
         if session.as_ref().is_some_and(|guard| !guard.valid()) {
             close_expired_session(&mut sender).await;
             break;
@@ -234,24 +239,33 @@ async fn send_outbound(sender: &mut WsSender, outbound: WsOutbound) -> Result<()
     }
 }
 
-/// Hand one scoped frame to the socket. The hand-off runs under the token
-/// issuer's revocation fence and the queue's lock, so a logout, a closed
-/// binding or an unsubscribe comes either before it, and the frame is never
-/// sent, or after it.
+/// Send one scoped frame. The hand-off runs under the token issuer's
+/// revocation fence and the queue's lock, so a logout, a closed binding or an
+/// unsubscribe comes either before it, and the frame is never sent, or after
+/// it. Each write to the socket runs under the fence as well: a frame that a
+/// client has not read completely by a logout never arrives whole.
 async fn send_scoped(
     sender: &mut WsSender,
     scoped: &ScopedQueue,
     session: Option<&WsSessionGuard>,
 ) -> Result<(), axum::Error> {
+    let fenced = |mut write: &mut dyn FnMut()| match session {
+        Some(guard) => guard.while_current(&mut write),
+        None => write(),
+    };
     poll_fn(|cx| Pin::new(&mut *sender).poll_ready(cx)).await?;
-    let mut handed = Ok(());
-    let mut hand_off = || scoped.take(|text| handed = Pin::new(&mut *sender).start_send(Message::Text(text)));
-    match session {
-        Some(guard) => guard.while_current(&mut hand_off),
-        None => hand_off(),
-    }
+    let mut handed = None;
+    fenced(&mut || scoped.take(|text| handed = Some(Pin::new(&mut *sender).start_send(Message::Text(text)))));
+    // Nothing to send: the frame was withdrawn, or the session ended, which
+    // the send loop reports to the client.
+    let Some(handed) = handed else { return Ok(()) };
     handed?;
-    sender.flush().await
+    poll_fn(|cx| {
+        let mut flushed = Poll::Ready(Err(axum::Error::new("session ended during a write")));
+        fenced(&mut || flushed = Pin::new(&mut *sender).poll_flush(cx));
+        flushed
+    })
+    .await
 }
 
 async fn close_expired_session(sender: &mut WsSender) {

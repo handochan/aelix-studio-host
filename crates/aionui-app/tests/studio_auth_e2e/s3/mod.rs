@@ -4,7 +4,7 @@ use super::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use aionui_realtime::{ConnectionId, SCOPED_QUEUE_FRAMES, ScopedFeed};
+use aionui_realtime::{ConnectionId, SCOPED_QUEUE_FRAMES, ScopedFeed, ScopedQueue};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpStream, UnixListener};
@@ -175,10 +175,11 @@ impl Rig {
         self.sockets += 1;
         let conn = ConnectionId(self.sockets);
         let connections = self.host.connections.clone();
-        wait_until(move || connections.scoped_queue(conn).is_some()).await;
+        wait_until(|| connections.scoped_queue(conn).is_some()).await;
         Socket {
             stream,
             conn,
+            queue: connections.scoped_queue(conn).unwrap(),
             barriers: 0,
         }
     }
@@ -281,6 +282,8 @@ fn acp_line(frame: &Value) -> String {
 struct Socket {
     stream: WebSocketStream<MaybeTlsStream<TcpStream>>,
     conn: ConnectionId,
+    /// The Host's queue of subscription frames for this socket.
+    queue: Arc<ScopedQueue>,
     barriers: u64,
 }
 
@@ -308,10 +311,9 @@ impl Socket {
 
     /// Fill the network buffers until the Host cannot send to this socket. The
     /// returned feed holds one more frame, which waits in the socket's queue.
-    async fn stall(&self, rig: &Rig) -> Arc<ScopedFeed> {
-        let queue = rig.host.connections.scoped_queue(self.conn).unwrap();
-        let feed = ScopedFeed::new(json!({"name":"fixture.resync"}).to_string());
-        feed.subscribe(self.conn, &queue, |_| "{}".into()).unwrap();
+    async fn stall(&self) -> Arc<ScopedFeed> {
+        let feed = ScopedFeed::new("fixture", json!({"name":"fixture.resync"}).to_string());
+        feed.subscribe(self.conn, &self.queue, |_| "{}".into()).unwrap();
         let filler = json!({"name":"fixture.filler","data":"x".repeat(64 * 1024)}).to_string();
         // Twenty turns of the runtime without progress mean a blocked socket.
         let mut blocked = 0;
@@ -328,14 +330,13 @@ impl Socket {
 
     /// Fill the queue of a stalled socket. Without a control slot, a resync
     /// notice waits there as well.
-    async fn saturate(&self, rig: &Rig, control_slot: bool) {
-        let stalled = self.stall(rig).await;
+    async fn saturate(&self, control_slot: bool) {
+        let stalled = self.stall().await;
         let mut limit = SCOPED_QUEUE_FRAMES;
         if !control_slot {
-            let queue = rig.host.connections.scoped_queue(self.conn).unwrap();
-            let feed = ScopedFeed::new(json!({"name":"fixture.resync"}).to_string());
-            feed.subscribe(self.conn, &queue, |_| "{}".into()).unwrap();
-            feed.resync();
+            let feed = ScopedFeed::new("fixture", json!({"name":"fixture.resync"}).to_string());
+            feed.subscribe(self.conn, &self.queue, |_| "{}".into()).unwrap();
+            feed.resync("fixture");
             limit += 1;
         }
         while stalled.backlog() < limit {
@@ -383,16 +384,32 @@ impl Socket {
     async fn sent(&mut self) -> Vec<Value> {
         self.barriers += 1;
         let barrier = format!("barrier-{}", self.barriers);
-        self.send("subscribe-show-open", json!({"id":barrier,"data":{}})).await;
         let mut frames = Vec::new();
+        // The ordinary queue and the subscription queue take turns, so each
+        // gets a mark of its own.
+        self.send("subscribe-show-open", json!({"id":barrier,"data":{}})).await;
+        self.read_to(&mut frames, |frame| {
+            frame["name"] == "show-open-request" && frame["data"]["id"] == barrier.as_str()
+        })
+        .await;
+        let mark = ScopedFeed::new("fixture", "{}".into());
+        mark.subscribe(self.conn, &self.queue, |_| json!({"name":barrier}).to_string())
+            .unwrap();
+        self.read_to(&mut frames, |frame| frame["name"] == barrier.as_str())
+            .await;
+        mark.close();
+        frames.retain(scoped);
+        frames
+    }
+
+    /// Collect the frames before the one that `mark` recognizes.
+    async fn read_to(&mut self, frames: &mut Vec<Value>, mark: impl Fn(&Value) -> bool) {
         loop {
             let frame = self.any().await.expect("the socket closed");
-            if frame["name"] == "show-open-request" && frame["data"]["id"] == barrier.as_str() {
-                return frames;
+            if mark(&frame) {
+                return;
             }
-            if scoped(&frame) {
-                frames.push(frame);
-            }
+            frames.push(frame);
         }
     }
 }

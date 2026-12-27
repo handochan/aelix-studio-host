@@ -18,6 +18,8 @@ const UNSUBSCRIBE: &str = "conversation.unsubscribeAcpExtensions";
 /// Changes of one socket that may wait. The budget admits fewer subscriptions
 /// at once, so only a flood of releases gets here.
 const WAITING: usize = 64;
+/// Longest conversation or binding ID in a request.
+const MAX_ID: usize = 96;
 
 enum Change {
     Subscribe(AcpExtensionTarget),
@@ -70,9 +72,10 @@ impl MessageRouter for AcpSubscriptionRouter {
             UNSUBSCRIBE => false,
             _ => return false,
         };
+        let bounded = |id: &str| !id.is_empty() && id.len() <= MAX_ID;
         let Some(target) = serde_json::from_value::<AcpExtensionTarget>(data)
             .ok()
-            .filter(|target| !target.binding_id.is_empty() && target.binding_id.len() <= 96)
+            .filter(|target| bounded(&target.conversation_id) && bounded(&target.binding_id))
         else {
             self.sockets
                 .send_to(conn_id, RealtimeError::InvalidMessage.into_event());

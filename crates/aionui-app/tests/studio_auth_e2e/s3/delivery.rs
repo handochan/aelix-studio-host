@@ -53,6 +53,8 @@ async fn a_subscription_reaches_one_conversation_of_its_owner() {
         json!({"conversationId":first.id}),
         json!({"conversationId":first.id,"bindingId":""}),
         json!({"conversationId":first.id,"bindingId":"b".repeat(97)}),
+        json!({"conversationId":"","bindingId":first_binding}),
+        json!({"conversationId":"c".repeat(97),"bindingId":first_binding}),
         json!({"conversationId":first.id,"bindingId":first_binding,"userId":"other-owner"}),
     ] {
         none.send("conversation.subscribeAcpExtensions", malformed).await;
@@ -232,11 +234,10 @@ async fn a_socket_holds_at_most_eight_subscriptions() {
     let conversation = rig.conversation("ninth").await;
     let (_agent, binding) = rig.open_full(&conversation).await;
     let mut tab = rig.socket().await;
-    let queue = rig.host.connections.scoped_queue(tab.conn).unwrap();
     let others: Vec<_> = (0..SCOPED_SUBSCRIPTIONS)
         .map(|_| {
-            let feed = ScopedFeed::new("{}".into());
-            feed.subscribe(tab.conn, &queue, |_| "{}".into()).unwrap();
+            let feed = ScopedFeed::new("fixture", "{}".into());
+            feed.subscribe(tab.conn, &tab.queue, |_| "{}".into()).unwrap();
             feed
         })
         .collect();
@@ -267,7 +268,7 @@ async fn a_revocation_withdraws_waiting_frames() {
         let upgrade = browser.upgrade(&rig);
         let mut tab = rig.connect(upgrade).await;
         tab.acknowledged(&conversation.id, &old).await;
-        let stalled = tab.stall(&rig).await;
+        let stalled = tab.stall().await;
         let waiting = stalled.backlog();
 
         let trace = if revocation == "replaced agent" {
@@ -354,11 +355,15 @@ async fn a_refused_upgrade_cannot_subscribe() {
         ("wrong-websocket-origin", StatusCode::FORBIDDEN),
         ("helper-on-listener", StatusCode::FORBIDDEN),
         ("forged-desktop-launch", StatusCode::UNAUTHORIZED),
+        // Not an example of the contract: two identities at once.
+        ("desktop-with-helper", StatusCode::FORBIDDEN),
     ] {
-        assert_eq!(trace::trace(id)["given"]["hostAdmission"], id);
+        if id != "desktop-with-helper" {
+            assert_eq!(trace::trace(id)["given"]["hostAdmission"], id);
+        }
         let mut upgrade = match id {
             "expired-browser" => expired.upgrade(&rig),
-            "forged-desktop-launch" => rig.host.upgrade(),
+            "forged-desktop-launch" | "desktop-with-helper" => rig.host.upgrade(),
             _ => browser.upgrade(&rig),
         };
         let headers = upgrade.headers_mut();
@@ -370,6 +375,10 @@ async fn a_refused_upgrade_cannot_subscribe() {
             "helper-on-listener" => {
                 headers.remove(header::COOKIE);
                 headers.insert("x-aionui-runtime-token", rig.host.helper_token.parse().unwrap());
+            }
+            "desktop-with-helper" => {
+                headers.insert(PRIVATE_HEADER, FIXTURE_TOKEN.parse().unwrap());
+                headers.insert("x-aionui-user-id", "system_default_user".parse().unwrap());
             }
             "forged-desktop-launch" => {
                 drop(headers.insert(PRIVATE_HEADER, "b".repeat(FIXTURE_TOKEN.len()).parse().unwrap()));
@@ -407,6 +416,7 @@ async fn an_unprotected_listener_knows_no_subscription() {
     let mut tab = Socket {
         stream,
         conn: ConnectionId(1),
+        queue: Arc::default(),
         barriers: 0,
     };
     for name in [

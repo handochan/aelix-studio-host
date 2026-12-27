@@ -341,6 +341,81 @@ fn a_late_reply_of_an_earlier_open_binds_nothing() {
     assert_eq!(relay.discovery().unwrap().binding_id, new);
 }
 
+/// The reader that admits the reply runs outside the span of the caller, and
+/// a lost subscription has to be explained without a payload.
+#[tokio::test]
+async fn binding_and_loss_are_logged_with_their_conversation() {
+    use std::io::Write;
+    const ALONE: &str = "HOST73_LOG_TEST_CHILD";
+    if std::env::var_os(ALONE).is_none() {
+        // Tests that run beside this one can hide log lines from it.
+        let name = concat!(module_path!(), "::binding_and_loss_are_logged_with_their_conversation");
+        let mut child = aionui_runtime::Builder::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", name.split_once("::").unwrap().1])
+            .env(ALONE, "1");
+        let output = child.output().await.unwrap();
+        let shown = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && shown.contains("1 passed"), "{shown}");
+        return;
+    }
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+    impl Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        let relay = connected(&[NOTIFY]);
+        let open = |id: i64, echo: fn(&Value) -> Value| {
+            let mut meta = None;
+            let caller = tracing::info_span!("open", conversation_id = "conversation");
+            let attempt = caller.in_scope(|| relay.prepare_open(&mut meta, None));
+            relay.register_test_open(RequestId::Number(id), "session/new", &attempt);
+            let nonce = meta.unwrap()[META_KEY]["bindingId"].clone();
+            let result = json!({"sessionId":"s","_meta":{(META_KEY):echo(&nonce)}});
+            admit(&relay, json!({"jsonrpc":"2.0","id":id,"result":result}).to_string());
+            (nonce, attempt)
+        };
+        let (_, _refused) = open(1, |nonce| json!({"bindingId":nonce}));
+        let (binding, _opened) = open(
+            2,
+            |nonce| json!({"bindingId":nonce,"requests":[CALL],"notifications":[NOTIFY]}),
+        );
+        let _queue = subscribed(&relay, binding.as_str().unwrap());
+        admit(&relay, "private-canary".into());
+    });
+    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let line = |text: &str| {
+        log.lines()
+            .find(|line| line.contains(text))
+            .unwrap_or_else(|| panic!("{log}"))
+    };
+    for phase in ["binding echo was refused", "binding opened"] {
+        assert!(line(phase).contains("conversation_id=\"conversation\""), "{log}");
+    }
+    let lost = line("subscription lost");
+    for field in [
+        "conversation_id=conversation",
+        "conn_id=",
+        "reason=\"unreadable input\"",
+    ] {
+        assert!(lost.contains(field), "{lost}");
+    }
+    assert!(!log.contains("private-canary"));
+}
+
 #[test]
 fn a_reply_that_nobody_waits_for_opens_nothing() {
     let relay = connected(&[NOTIFY]);

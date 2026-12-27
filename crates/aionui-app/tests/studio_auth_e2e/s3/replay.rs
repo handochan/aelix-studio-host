@@ -16,6 +16,17 @@ struct Parent {
     agent: Option<Agent>,
 }
 
+/// Opt-ins that the Host does not send yet.
+const NOT_OFFERED_YET: &[&str] = &["aelix/childApprovals", "aelix/nestedToolCalls", "aelix/notices"];
+
+/// These traces show a Host that offers less than this one.
+const REDUCED_OFFER: &[&str] = &[
+    "relay-absent",
+    "h2-legacy-acp",
+    "missing-effective-echo",
+    "approval-opt-out",
+];
+
 struct Player<'a> {
     rig: &'a mut Rig,
     pace: &'a mut Pace,
@@ -157,9 +168,7 @@ impl<'a> Player<'a> {
         }
         for name in given["saturated"].as_array().into_iter().flatten() {
             let control_slot = given["controlSlotAvailable"] != false;
-            self.sockets[name.as_str().unwrap()]
-                .saturate(self.rig, control_slot)
-                .await;
+            self.sockets[name.as_str().unwrap()].saturate(control_slot).await;
         }
     }
 
@@ -297,8 +306,19 @@ impl<'a> Player<'a> {
             ("studio", "host") => {
                 self.pace.charge().await;
                 let data = self.names.fill(&wire["data"]);
+                let name = wire["name"].as_str().unwrap();
+                let releases = name == "conversation.unsubscribeAcpExtensions";
+                if releases {
+                    self.pace.charge().await;
+                }
                 let socket = self.socket(frame["socket"].as_str().unwrap()).await;
-                socket.send(wire["name"].as_str().unwrap(), data).await;
+                socket.send(name, data).await;
+                if releases {
+                    // A release has no answer, and the agent's next frame
+                    // takes another way. One socket's changes apply in order.
+                    socket.subscribe("missing", "b").await;
+                    assert_eq!(socket.next().await["data"]["code"], "CONVERSATION_NOT_FOUND");
+                }
                 Ok(())
             }
             ("host", "studio") if wire.get("status").is_some() => self.response(frame).await,
@@ -405,12 +425,7 @@ impl<'a> Player<'a> {
             // Other capabilities and the workspace differ from the examples.
             "initialize" => {
                 let offer = |frame: &Value| frame["params"]["clientCapabilities"]["_meta"].clone();
-                let (expected, actual) = (offer(wire), offer(&received));
-                [RELAY, "aelix/manualApproval"]
-                    .iter()
-                    .filter_map(|key| Some((key, expected.get(key)?)))
-                    .find(|(key, value)| actual.get(key) != Some(value))
-                    .map_or(Ok(()), |(key, _)| Err(format!("{key} is not offered: {actual}")))
+                self.check_offer(&offer(wire), &offer(&received))
             }
             "session/new" | "session/load" | "session/fork" => {
                 let head = |frame: &Value| frame["params"]["_meta"]["aelix/expectedHead"].clone();
@@ -430,6 +445,27 @@ impl<'a> Player<'a> {
         let mut agent = self.rig.agent().await;
         agent.initialize(&requests, &notifications).await;
         parent.agent = Some(agent);
+    }
+
+    /// Every opt-in of the trace is offered, and nothing of S3 beyond it.
+    fn check_offer(&self, expected: &Value, actual: &Value) -> Result<(), String> {
+        let id = self.trace["id"].as_str().unwrap();
+        for key in [
+            RELAY,
+            "aelix/manualApproval",
+            "aelix/childApprovals",
+            "aelix/nestedToolCalls",
+            "aelix/notices",
+        ] {
+            let expected = expected.get(key).filter(|_| !NOT_OFFERED_YET.contains(&key));
+            // The Host knows its peer only after the offer, so it always makes
+            // the whole one. The manual cards are not part of these examples.
+            let omitted = expected.is_none() && (REDUCED_OFFER.contains(&id) || key == "aelix/manualApproval");
+            if !omitted && actual.get(key) != expected {
+                return Err(format!("{key}: expected {expected:?}, actual {:?}", actual.get(key)));
+            }
+        }
+        Ok(())
     }
 
     async fn agent_sends(&mut self, frame: &Value) {
