@@ -241,7 +241,7 @@ index 0000000000000000000000000000000000000000..b3c7c4765ead45fbc6832f2087d0b491
 +   limitations under the License.
 diff --git a/aion-mcp-host/UPSTREAM.md b/aion-mcp-host/UPSTREAM.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..35c934abd7413b1dd3658f1d69616c9702342f6f
+index 0000000000000000000000000000000000000000..7f4933784e8f45ad555ac18088e26e9f37f67aea
 --- /dev/null
 +++ b/aion-mcp-host/UPSTREAM.md
 @@ -0,0 +1,28 @@
@@ -254,7 +254,7 @@ index 0000000000000000000000000000000000000000..35c934abd7413b1dd3658f1d69616c97
 +| File | Changed hunks |
 +| --- | --- |
 +| `Cargo.toml` | Resolve inherited package fields and workspace dependencies from the pinned aionrs manifest. Keep sibling crates on the same tag and depend on the shared Host HTTP readers. |
-+| `src/transport/stdio.rs` | Apply the Host child-environment policy after stdio overrides. |
++| `src/transport/stdio.rs` | Apply the Host child-environment policy after stdio overrides. Discard the server's stderr instead of inheriting the Host's (host #90). |
 +| `src/transport/types.rs` | Add the typed transport read error. |
 +| `src/transport/streamable_http.rs` | Use the body/frame readers for Streamable HTTP, retaining session headers and RPC handling. Use bounded, payload-free errors for failed reads and avoid echoing raw malformed JSON. |
 +| `src/transport/sse.rs` | Cap endpoint negotiation and active RPC windows. Dispatch only matching replies and surface terminal read errors during POST acknowledgement. Stop the listener when its transport is dropped. |
@@ -510,10 +510,15 @@ index a88ed6e32c4c62fe72bf12abe962bd300c332bb9..4a6ec63f5c1c4754f11e9ccdebc4954e
 +    }
 +}
 diff --git a/aion-mcp-v0.2.11/src/transport/stdio.rs b/aion-mcp-host/src/transport/stdio.rs
-index 599f25dcf499f2cbff681ae72a3adc6537ac5d68..0977d074a6051fad7995da6232ff5648d7f28542 100644
+index 599f25dcf499f2cbff681ae72a3adc6537ac5d68..c00f3a788185c2da74d0c05d927a8ea1449cf55c 100644
 --- a/aion-mcp-v0.2.11/src/transport/stdio.rs
 +++ b/aion-mcp-host/src/transport/stdio.rs
-@@ -29,0 +30 @@ impl StdioTransport {
+@@ -28 +28,3 @@ impl StdioTransport {
+-            .stderr(std::process::Stdio::inherit())
++            // Servers log tool arguments and keys here. An inherited stderr
++            // would put that text in the log Studio keeps of the Host.
++            .stderr(std::process::Stdio::null())
+@@ -29,0 +32 @@ impl StdioTransport {
 +        aionui_common::host_env::strip_from_command(cmd.as_std_mut());
 diff --git a/aion-mcp-v0.2.11/src/transport/streamable_http.rs b/aion-mcp-host/src/transport/streamable_http.rs
 index 609ec1bd5bb68e6a6550c02f43c714cd12cf6baa..f9b715203c2d62ce92a166e996fcbac87c4fb904 100644

@@ -7,7 +7,9 @@ use std::time::Duration;
 use aion_mcp::config::{McpServerConfig, TransportType};
 use aion_mcp::manager::McpManager;
 use aion_mcp::protocol::JsonRpcRequest;
-use aion_mcp::transport::{McpError, McpTransport, sse::SseTransport, streamable_http::StreamableHttpTransport};
+use aion_mcp::transport::{
+    McpError, McpTransport, sse::SseTransport, stdio::StdioTransport, streamable_http::StreamableHttpTransport,
+};
 use aionui_api_types::McpConnectionTestErrorCode;
 use aionui_mcp::{McpConnectionTestService, McpServerTransport};
 use aionui_mcp_http::{MAX_RESPONSE_BYTES, MAX_SSE_RESPONSE_BYTES, ResponseReadError};
@@ -497,4 +499,38 @@ async fn persistent_sse_passes_idle_keepalive_between_rpc_windows() {
         .await
         .expect("the second RPC must complete after idle keepalive");
     }
+}
+
+/// Studio keeps the Host's own stderr in its log, so a stdio server's stderr
+/// must not arrive there (host #90).
+#[cfg(unix)]
+#[tokio::test]
+async fn stdio_server_stderr_does_not_reach_the_host() {
+    const CANARY: &str = "HOST90_MCP_STDERR_CANARY";
+    const FIXTURE: &str = "HOST90_MCP_STDERR_FIXTURE";
+    if std::env::var_os(FIXTURE).is_none() {
+        // The fixture process stands in for the Host.
+        let host = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "stdio_server_stderr_does_not_reach_the_host", "--nocapture"])
+            .env(FIXTURE, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&host.stderr);
+        assert!(host.status.success(), "{stderr}");
+        assert!(!stderr.contains(CANARY), "{stderr}");
+        return;
+    }
+    // The reply follows the stderr line.
+    let server = r#"echo "$0" >&2; read -r _; echo '{"jsonrpc":"2.0","id":1,"result":{}}'"#;
+    let transport = StdioTransport::spawn("/bin/sh", &["-c".into(), server.into(), CANARY.into()], &HashMap::new())
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(
+        Duration::from_secs(10),
+        transport.request(&JsonRpcRequest::new(1, "initialize", None)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(reply.result.is_some());
 }

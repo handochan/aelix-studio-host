@@ -132,22 +132,23 @@ pub async fn execute_hook(
                 );
                 Ok(())
             } else {
-                let stderr = String::from_utf8_lossy(&output.stderr);
                 let code = output
                     .status
                     .code()
                     .map_or_else(|| "signal".to_owned(), |c| c.to_string());
+                // The hook can print keys or file contents. Its text stays out
+                // of this log and of the error, which the callers log.
                 warn!(
                     extension = extension_name,
                     hook = label,
                     exit_code = %code,
-                    stderr = %stderr,
+                    stderr_bytes = output.stderr.len(),
                     "lifecycle hook exited with error"
                 );
                 Err(ExtensionError::HookFailed {
                     extension_name: extension_name.to_owned(),
                     hook: label.to_owned(),
-                    reason: format!("exit code {code}: {}", stderr.trim()),
+                    reason: format!("exit code {code}"),
                 })
             }
         }
@@ -304,7 +305,7 @@ mod tests {
             } => {
                 assert_eq!(extension_name, "test-ext");
                 assert_eq!(hook, "onInstall");
-                assert!(reason.contains("something broke"));
+                assert_eq!(reason, "exit code 1", "the hook's stderr must stay out of the error");
             }
             other => panic!("expected HookFailed, got {other:?}"),
         }

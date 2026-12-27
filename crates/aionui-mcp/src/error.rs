@@ -35,6 +35,25 @@ pub enum McpError {
     Json(#[from] serde_json::Error),
 }
 
+impl McpError {
+    /// The variant, for logs that must not carry the message.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::NotFound(_) => "not_found",
+            Self::Conflict(_) => "conflict",
+            Self::InvalidEdit(_) => "invalid_edit",
+            Self::InvalidTransport(_) => "invalid_transport",
+            Self::AgentNotInstalled(_) => "agent_not_installed",
+            Self::AgentOperationFailed(_) => "agent_operation_failed",
+            Self::ConnectionFailed(_) => "connection_failed",
+            Self::ResponseBodyTooLarge => "response_body_too_large",
+            Self::OAuth(_) => "oauth",
+            Self::Database(_) => "database",
+            Self::Json(_) => "json",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

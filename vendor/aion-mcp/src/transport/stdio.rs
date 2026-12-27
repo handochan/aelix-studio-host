@@ -25,7 +25,9 @@ impl StdioTransport {
             .args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit())
+            // Servers log tool arguments and keys here. An inherited stderr
+            // would put that text in the log Studio keeps of the Host.
+            .stderr(std::process::Stdio::null())
             .envs(env);
         aionui_common::host_env::strip_from_command(cmd.as_std_mut());
 

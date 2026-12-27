@@ -227,15 +227,19 @@ impl ManagedProcess {
             .take()
             .ok_or_else(|| ProcessError::internal("failed to capture stderr"))?;
 
-        // Background: drain stderr into a bounded ring buffer.
+        // Background: drain stderr into a bounded ring buffer. The text stays
+        // there: a child can print prompts, file contents or keys. The log gets
+        // running totals on powers of two, so a chatty child cannot flood it.
         let stderr_buffer = Arc::new(Mutex::new(Vec::<u8>::new()));
         let buf_clone = Arc::clone(&stderr_buffer);
         let stderr_task = tokio::spawn(async move {
+            let (mut stderr_lines, mut stderr_bytes) = (0_usize, 0_usize);
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    warn!(pid, stderr = trimmed, "subprocess stderr");
+                stderr_lines += 1;
+                stderr_bytes += line.len() + 1;
+                if stderr_lines.is_power_of_two() {
+                    warn!(pid, stderr_lines, stderr_bytes, "subprocess wrote to stderr");
                 }
                 let mut buf = buf_clone.lock().await;
                 buf.extend_from_slice(line.as_bytes());
@@ -247,7 +251,7 @@ impl ManagedProcess {
                     buf.drain(..cut);
                 }
             }
-            debug!(pid, "stderr drain finished");
+            debug!(pid, stderr_lines, stderr_bytes, "stderr drain finished");
         });
 
         // Background: monitor exit via tokio's per-Child wait (IC-2). The watch
@@ -714,6 +718,77 @@ mod tests {
         assert!(
             matches!(err, ProcessError::WorkspaceUnavailable(ref p) if p == &file.display().to_string()),
             "expected WorkspaceUnavailable(path), got {err:?}"
+        );
+    }
+
+    /// Host #90: an agent can print prompts, file contents or keys. The log
+    /// keeps only totals; the text stays in the ring buffer.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stderr_text_stays_out_of_the_log() {
+        const CANARY: &str = "HOST90_STDERR_CANARY";
+
+        #[derive(Clone, Default)]
+        struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let writer = log.clone();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+
+        // The child waits on stdin, so its exit cannot cut the drain short.
+        let process = ManagedProcess::spawn(
+            CommandSpec {
+                command: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    r#"for i in 1 2 3 4 5; do echo "$0 $i" >&2; done; read -r _"#.into(),
+                    CANARY.into(),
+                ],
+                env: vec![],
+                cwd: None,
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+        let tail = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let tail = process.peek_stderr_tail(10).await;
+                if tail.lines().count() == 5 {
+                    break tail;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the stderr lines reach the ring buffer");
+        process.close_stdin().await;
+        process.wait_for_exit().await;
+
+        assert!(tail.ends_with(&format!("{CANARY} 5")), "{tail}");
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(!log.contains(CANARY), "{log}");
+        let bytes = 4 * (CANARY.len() + 3);
+        assert!(
+            log.contains(&format!(
+                "subprocess wrote to stderr pid={} stderr_lines=4 stderr_bytes={bytes}",
+                process.pid()
+            )),
+            "{log}"
         );
     }
 }
