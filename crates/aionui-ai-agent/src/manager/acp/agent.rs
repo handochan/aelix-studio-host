@@ -37,7 +37,7 @@ use tracing::{debug, error, info, warn};
 
 use super::agent_session_flow::PromptOutcome;
 use super::error_mapping::AcpSendFailure;
-use super::session::SessionNewPrelude;
+use super::session::{ReportedModel, SessionNewPrelude};
 
 /// The user-visible body inside an [`AgentError`].
 ///
@@ -947,6 +947,46 @@ impl AcpAgentManager {
                 Ok(RequiredFullAutoApplication::Applied { effective: resolved })
             }
         }
+    }
+
+    /// Confirm that this process runs the next prompt on `expected`, selecting
+    /// it if the process came up on another model.
+    ///
+    /// Reconcile only logs a saved model it could not apply, and a loaded
+    /// session can report its own default. Neither may decide the turn.
+    pub(crate) async fn confirm_model(&self, expected: &str) -> Result<(), AgentError> {
+        let mut reported = self.reported_model().await;
+        if reported.current == expected {
+            return Ok(());
+        }
+        if reported.available.iter().any(|model| model == expected) {
+            // The turn's own selection does not take the user's update lease.
+            // Its error is logged there; the reported model decides.
+            let _ = self
+                .set_config_option_confirmed_inner(&reported.option_id, expected)
+                .await;
+            reported = self.reported_model().await;
+            if reported.current == expected {
+                info!(
+                    conversation_id = %self.params.conversation_id,
+                    expected_model = %expected,
+                    "Selected the expected model before the prompt"
+                );
+                return Ok(());
+            }
+        }
+        warn!(
+            conversation_id = %self.params.conversation_id,
+            expected_model = %expected,
+            reported_model = %reported.current,
+            available_models = reported.available.len(),
+            "Refusing the prompt: the expected model is not confirmed"
+        );
+        Err(AcpError::model_selection_required(reported.available.len()).into())
+    }
+
+    async fn reported_model(&self) -> ReportedModel {
+        self.session.read().await.reported_model().cloned().unwrap_or_default()
     }
 
     pub(crate) async fn set_config_option_confirmed(

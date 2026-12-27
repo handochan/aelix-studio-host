@@ -318,6 +318,18 @@ impl AcpError {
         }
     }
 
+    /// The Host's own refusal to send a prompt whose expected model it cannot
+    /// confirm. ACP refuses a prompt without a model in the same form.
+    pub(crate) fn model_selection_required(available_models: usize) -> Self {
+        Self::ApplicationError {
+            code: -32004,
+            message: ACP_REQUEST_FAILED.to_owned(),
+            data: Some(model_selection_data(
+                u32::try_from(available_models).unwrap_or(u32::MAX),
+            )),
+        }
+    }
+
     pub(crate) fn is_model_selection_required(&self) -> bool {
         matches!(
             self,
@@ -534,6 +546,13 @@ pub(super) fn turn_failure_data(cause: Option<serde_json::Value>) -> serde_json:
     data
 }
 
+fn model_selection_data(available_models: u32) -> serde_json::Value {
+    serde_json::json!({
+        "kind": MODEL_SELECTION_REQUIRED, "configId": "model",
+        "availableModels": available_models, "retryable": false
+    })
+}
+
 fn model_selection_count(data: &serde_json::Value) -> Option<u32> {
     if data.as_object()?.len() != 4
         || data.get("kind")?.as_str() != Some(MODEL_SELECTION_REQUIRED)
@@ -600,8 +619,7 @@ pub(super) fn safe_application_data(code: i32, data: Option<&serde_json::Value>)
         (-32000, "session_changing") | (-33003, FORK_POINT_UNAVAILABLE_KIND) => Some(json!({"kind":kind})),
         (-32004, MODEL_SELECTION_REQUIRED) => {
             // aelix-acp@a6545f0b/src/aelix_acp/wire/errors.py defines this refusal.
-            let available_models = model_selection_count(data)?;
-            Some(json!({"kind":kind,"configId":"model","availableModels":available_models,"retryable":false}))
+            model_selection_count(data).map(model_selection_data)
         }
         (-32004, "studio_extension_management_required") => {
             let action = data.get("action").and_then(Value::as_str)?;

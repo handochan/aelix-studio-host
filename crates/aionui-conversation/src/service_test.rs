@@ -57,6 +57,9 @@ use crate::{ConversationAgentTurnRequest, ConversationAgentTurnStatus, Conversat
 #[path = "service_test/acp_error_recovery_test.rs"]
 mod acp_error_recovery_test;
 
+#[path = "service_test/expected_model.rs"]
+mod expected_model;
+
 #[path = "service_test/runtime_create_test.rs"]
 mod runtime_create_test;
 
@@ -6064,6 +6067,7 @@ async fn send_message_persists_openclaw_gateway_unreachable_tip_when_turn_build_
                 files: vec![],
                 sessions: vec![],
                 inject_skills: vec![],
+                expected_model: None,
             },
             &task_mgr,
         )

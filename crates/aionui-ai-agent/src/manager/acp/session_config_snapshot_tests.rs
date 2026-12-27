@@ -506,3 +506,48 @@ fn config_snapshot_real_mode_and_model_resolve_to_set_config_option() {
         })
     );
 }
+
+/// Host #68: only the running process can confirm the model of a turn.
+#[test]
+fn a_stored_cached_or_desired_model_is_not_a_reported_model() {
+    let catalog = || {
+        vec![
+            LegacyModelEntry::new("default", "Default"),
+            LegacyModelEntry::new("saved", "Saved"),
+        ]
+    };
+    let mut session = AcpSession::new(None, Some(ModelId::new("saved")), HashMap::new());
+    session.preload_advertised_catalogs(None, Some(LegacySessionModelState::new("saved", catalog())));
+    session.preload_persisted(&PersistedSessionState {
+        current_model_id: Some(ModelId::new("saved")),
+        ..Default::default()
+    });
+    assert_eq!(session.current_model_id().as_deref(), Some("saved"));
+    assert_eq!(session.reported_model(), None);
+
+    // The catalog keeps showing the desired model until reconcile applies it.
+    session.apply_advertised_config_options(vec![
+        SessionConfigOption::select(
+            "model",
+            "Model",
+            "default",
+            vec![
+                SessionConfigSelectOption::new("default", "Default"),
+                SessionConfigSelectOption::new("saved", "Saved"),
+            ],
+        )
+        .category(SessionConfigOptionCategory::Model),
+    ]);
+    assert_eq!(session.current_model_id().as_deref(), Some("saved"));
+    let reported = session.reported_model().expect("the process reported a model");
+    assert_eq!(reported.option_id, "model");
+    assert_eq!(reported.current, "default");
+    assert_eq!(reported.available, ["default", "saved"]);
+
+    session.apply_advertised_models(LegacySessionModelState::new("default", catalog()));
+    session.confirm_model(ModelId::new("saved"));
+    assert_eq!(session.reported_model().unwrap().current, "saved");
+
+    session.clear_session_id();
+    assert_eq!(session.reported_model(), None);
+}
