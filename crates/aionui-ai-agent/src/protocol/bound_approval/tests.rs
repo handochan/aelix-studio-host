@@ -3,6 +3,9 @@ use crate::protocol::acp_relay::{META_KEY, RelayConnection};
 use aionui_realtime::BroadcastEventBus;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+const SELECT: &str = "_aelix/session/selections/set";
+const OVERRIDE: &str = "_aelix/session/extensions/overrides/set";
+
 fn admission() -> RelayWriteAdmission {
     RelayWriteAdmission::new(None, Instant::now() + TTL, |write| write())
 }
@@ -15,7 +18,7 @@ fn connected() -> RelayConnection {
         Arc::new(BroadcastEventBus::new(16)),
     ))));
     relay.negotiate(&serde_json::from_value(json!({"protocolVersion":1,"agentInfo":{"name":"aelix-acp","version":"1"},
-        "agentCapabilities":{"_meta":{(META_KEY):{"version":1,"requests":["_aelix/session/selections/set"],"notifications":[]},(META):{"version":1}}}})).unwrap());
+        "agentCapabilities":{"_meta":{(META_KEY):{"version":1,"requests":[SELECT, OVERRIDE],"notifications":[]},(META):{"version":1}}}})).unwrap());
     relay
 }
 
@@ -519,11 +522,19 @@ async fn idle_stop_waits_for_every_admitted_request_and_a_delimited_cancel_reply
     waiting.await.unwrap();
 }
 
-/// A live binding with one manual write whose first byte reached the pipe,
-/// stopped while idle. Returns the receipt and the cancel's RPC ID after its LF.
 async fn stopped_with_started_write(
     relay: &RelayConnection,
     write: i64,
+) -> (crate::protocol::acp_relay::ManualStopWait, Value) {
+    stopped_with_started(relay, write, SELECT).await
+}
+
+/// A live binding with one manual write whose first byte reached the pipe,
+/// stopped while idle. Returns the receipt and the cancel's RPC ID after its LF.
+async fn stopped_with_started(
+    relay: &RelayConnection,
+    write: i64,
+    method: &str,
 ) -> (crate::protocol::acp_relay::ManualStopWait, Value) {
     use crate::protocol::acp_relay::OutgoingFrame;
     use std::task::Poll;
@@ -534,18 +545,17 @@ async fn stopped_with_started_write(
     let (tx, mut rx) = mpsc::channel(2);
     relay.approvals.attach_writer(tx.downgrade());
     let id: RequestId = serde_json::from_value(json!(write)).unwrap();
-    relay.dispatch(selection(relay), admission(), |_| id.clone()).unwrap();
-    let OutgoingFrame::Relay(frame) = relay
-        .outgoing(json!({"id":write,"method":"_aelix/session/selections/set"}).to_string())
-        .unwrap()
-    else {
+    relay
+        .dispatch(request(relay, method), admission(), |_| id.clone())
+        .unwrap();
+    let OutgoingFrame::Relay(frame) = relay.outgoing(json!({"id":write,"method":method}).to_string()).unwrap() else {
         panic!("expected H1 frame")
     };
     assert!(matches!(
         relay.first_write(&id, frame.generation, || Poll::Ready(Ok(1))),
         Some(Poll::Ready(Ok(1)))
     ));
-    let stop = relay.stop_idle_approvals().unwrap();
+    let stop = relay.stop_idle_approvals().expect("Stop captures the started write");
     let cancel = rx.recv().await.unwrap();
     let cancel_id = serde_json::from_str::<Value>(&cancel.line).unwrap()["id"].clone();
     let (mut writer, mut peer) = tokio::io::duplex(1024);
@@ -562,11 +572,102 @@ async fn stopped_with_started_write(
 }
 
 fn selection(relay: &RelayConnection) -> aionui_api_types::AcpExtensionRequest {
+    request(relay, SELECT)
+}
+
+fn request(relay: &RelayConnection, method: &str) -> aionui_api_types::AcpExtensionRequest {
     aionui_api_types::AcpExtensionRequest {
         binding_id: relay.discovery().unwrap().binding_id,
-        method: "_aelix/session/selections/set".into(),
+        method: method.into(),
         payload: Default::default(),
     }
+}
+
+fn tagged(binding: &str, operation: &str, purpose: &str) -> Value {
+    let mut frame = card(binding);
+    let tag = &mut frame["params"]["_meta"][META];
+    tag["operation"] = json!(operation);
+    tag["purpose"] = json!(purpose);
+    frame
+}
+
+/// aelix-acp #80: the card for a per-conversation extension override.
+#[tokio::test]
+async fn extension_override_card_belongs_to_its_live_call() {
+    use crate::protocol::acp_relay::OutgoingFrame;
+
+    let relay = connected();
+    let mut meta = None;
+    let open = relay.prepare_open(&mut meta, None);
+    relay.opened(SessionId::new("saved"), open, meta.as_ref());
+    let binding = relay.discovery().unwrap().binding_id;
+    let id: RequestId = serde_json::from_value(json!(91)).unwrap();
+    relay
+        .dispatch(request(&relay, OVERRIDE), admission(), |_| id.clone())
+        .unwrap();
+    let OutgoingFrame::Relay(frame) = relay.outgoing(json!({"id":91,"method":OVERRIDE}).to_string()).unwrap() else {
+        panic!("expected H1 frame")
+    };
+    let wire: Value = serde_json::from_str(&frame.line).unwrap();
+    let token = wire["params"]["_meta"][META]["operation"]
+        .as_str()
+        .expect("the live call carries an operation token");
+    for (operation, purpose) in [
+        (token, "project-file-create"),
+        (token, "profile-reselection"),
+        ("load", "extension-override"),
+        ("another-operation", "extension-override"),
+    ] {
+        register(&relay, &tagged(&binding, operation, purpose));
+        assert!(
+            relay.approvals.confirmations().is_empty(),
+            "{purpose} card for operation {operation}"
+        );
+    }
+    let sent = relay.first_write(&id, frame.generation, || std::task::Poll::Ready(Ok(1)));
+    assert!(sent.is_some());
+    register(&relay, &tagged(&binding, token, "extension-override"));
+    assert_eq!(relay.approvals.confirmations().len(), 1, "the call's own card");
+    relay.incoming(json!({"jsonrpc":"2.0","id":91,"result":{}}).to_string());
+    assert!(
+        relay.approvals.confirmations().is_empty(),
+        "the card ends with its call"
+    );
+}
+
+#[tokio::test]
+async fn a_loading_session_publishes_no_extension_override_card() {
+    let relay = connected();
+    let mut meta = None;
+    let _open = relay.prepare_open(&mut meta, Some(&SessionId::new("saved")));
+    let binding = meta.as_ref().unwrap()[META_KEY]["bindingId"].as_str().unwrap();
+    register(&relay, &tagged(binding, "load", "extension-override"));
+    assert!(relay.approvals.confirmations().is_empty());
+    register(&relay, &tagged(binding, "load", "profile-reselection"));
+    assert_eq!(relay.approvals.confirmations().len(), 1, "the load's own card");
+}
+
+#[tokio::test]
+async fn idle_stop_holds_and_captures_extension_override_writes() {
+    let relay = connected();
+    let (stop, cancel_id) = stopped_with_started(&relay, 92, OVERRIDE).await;
+    let held = relay
+        .manual_write_wait(&request(&relay, OVERRIDE))
+        .expect("the write waits behind the Stop");
+    assert!(matches!(
+        relay.dispatch(request(&relay, OVERRIDE), admission(), |_| panic!(
+            "a held write reached the SDK"
+        )),
+        Err(RelayError::Unavailable)
+    ));
+    relay.incoming(json!({"jsonrpc":"2.0","id":92,"result":{"withdrawn":true}}).to_string());
+    relay.incoming(json!({"jsonrpc":"2.0","id":cancel_id,"result":{}}).to_string());
+    assert_eq!(stop.wait().await, Ok(()));
+    assert_eq!(held.wait().await, Ok(()));
+    let id: RequestId = serde_json::from_value(json!(93)).unwrap();
+    relay
+        .dispatch(request(&relay, OVERRIDE), admission(), |_| id.clone())
+        .unwrap();
 }
 
 #[tokio::test]
