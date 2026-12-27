@@ -3,7 +3,8 @@
 use aionui_db::models::{ConversationRow, MessageRow};
 use aionui_db::{
     AcpTranscriptApply, AcpTranscriptPage, AcpTranscriptRow, Database, IAcpSessionRepository, IConversationRepository,
-    NativeMessageKey, SqliteAcpSessionRepository, SqliteConversationRepository, init_database_memory,
+    MessagePageCursor, MessagePageDirection, MessagePageParams, NativeMessageKey, SqliteAcpSessionRepository,
+    SqliteConversationRepository, init_database_memory,
 };
 use serde_json::json;
 
@@ -98,6 +99,10 @@ async fn replay(
         .unwrap()
 }
 
+fn page_of(ranges: &mut impl Iterator<Item = std::ops::RangeInclusive<i64>>) -> AcpTranscriptPage {
+    page("chat", ranges.next().expect("the agent has no more pages"))
+}
+
 async fn older(repo: &SqliteConversationRepository, chat: &str) -> Option<String> {
     repo.older_acp_history(OWNER, chat).await.unwrap()
 }
@@ -109,6 +114,32 @@ async fn shown(db: &Database, chat: &str) -> Vec<(String, i64)> {
         .fetch_all(db.pool())
         .await
         .unwrap()
+}
+
+/// One page as a client gets it, and whether there is more in front of it.
+async fn listed(
+    repo: &SqliteConversationRepository,
+    chat: &str,
+    limit: u32,
+    direction: MessagePageDirection,
+) -> (Vec<MessageRow>, bool) {
+    let params = MessagePageParams { limit, direction };
+    let page = repo.list_messages_page(OWNER, chat, &params).await.unwrap();
+    (page.items, page.has_more_before)
+}
+
+fn ids(rows: &[MessageRow]) -> Vec<&str> {
+    rows.iter().map(|row| row.id.as_str()).collect()
+}
+
+/// A row that only the Host has.
+async fn insert_own(repo: &SqliteConversationRepository, chat: &str, id: &str, kind: &str, created_at: i64) {
+    let mut row = message(chat, id, "left");
+    (row.r#type, row.created_at) = (kind.into(), created_at);
+    if kind == "text" {
+        row.content = json!({"content": id, "teammate_message": true}).to_string();
+    }
+    repo.insert_message(OWNER, &row).await.unwrap();
 }
 
 async fn hidden(db: &Database, chat: &str) -> Vec<String> {
@@ -163,6 +194,78 @@ async fn a_long_session_is_stored_from_its_newest_part_to_its_front() {
     assert_eq!(shown(&db, "chat").await, expected("chat", 1..=20));
     assert_eq!(replay(&repo, "chat", 11..=20).await, AcpTranscriptApply::Unchanged);
     assert_eq!(older(&repo, "chat").await, None);
+}
+
+#[tokio::test]
+async fn rows_of_the_host_in_the_older_part_come_with_the_messages_around_them() {
+    let (repo, db) = setup().await;
+    create(&repo, &db, "complete").await;
+    for chat in ["chat", "complete"] {
+        insert_own(&repo, chat, &format!("{chat}-card"), "tips", 2_500).await;
+        insert_own(&repo, chat, &format!("{chat}-teammate-a"), "text", 12_500).await;
+        insert_own(&repo, chat, &format!("{chat}-teammate-b"), "text", 22_500).await;
+    }
+    replay(&repo, "chat", 31..=40).await;
+    let newest = listed(&repo, "chat", 50, MessagePageDirection::InitialLatest).await;
+    assert_eq!(
+        (newest.0.len(), newest.0[0].id.as_str(), newest.1),
+        (10, "chat-31", true)
+    );
+    // Nothing shows such a row next to messages that are not its neighbours.
+    let first = MessagePageCursor::from(&newest.0[0]);
+    let own = MessagePageCursor {
+        created_at: 12_500,
+        id: "chat-teammate-a".into(),
+    };
+    let anchor = |id: &str| MessagePageDirection::Anchor { message_id: id.into() };
+    for (direction, rows) in [
+        (MessagePageDirection::Before { cursor: first.clone() }, 0),
+        (MessagePageDirection::Before { cursor: own.clone() }, 0),
+        (anchor("chat-teammate-a"), 0),
+        (anchor("chat-31"), 10),
+        (MessagePageDirection::After { cursor: own }, 10),
+    ] {
+        let page = listed(&repo, "chat", 50, direction.clone()).await;
+        assert_eq!((page.0.len(), page.1), (rows, true), "{direction:?}");
+    }
+
+    // A client reads up from the newest message. Its cursor skips nothing.
+    let (mut rows, mut more) = listed(&repo, "chat", 7, MessagePageDirection::InitialLatest).await;
+    let mut pages = [21..=30, 11..=20, 1..=10].into_iter();
+    while more {
+        let cursor = MessagePageCursor::from(&rows[0]);
+        let mut page = listed(
+            &repo,
+            "chat",
+            7,
+            MessagePageDirection::Before { cursor: cursor.clone() },
+        )
+        .await;
+        if page.0.is_empty() {
+            let next = page_of(&mut pages);
+            assert!(repo.prepend_acp_transcript(OWNER, "chat", next).await.unwrap());
+            page = listed(&repo, "chat", 7, MessagePageDirection::Before { cursor }).await;
+        }
+        more = page.1;
+        rows.splice(0..0, page.0);
+    }
+    assert_eq!((pages.next(), older(&repo, "chat").await), (None, None));
+    let read: Vec<_> = rows.into_iter().map(|row| (row.id, row.created_at)).collect();
+    assert_eq!(read, shown(&db, "chat").await);
+
+    // Everything is where a complete replay puts it.
+    repo.apply_acp_transcript(OWNER, "complete", "acp-complete", entries("complete", 1..=40))
+        .await
+        .unwrap();
+    let complete = shown(&db, "complete").await;
+    assert_eq!(complete.len(), 43);
+    let complete: Vec<_> = complete
+        .into_iter()
+        .map(|(id, time)| (id.replace("complete", "chat"), time))
+        .collect();
+    assert_eq!(read, complete);
+    let around = listed(&repo, "chat", 3, anchor("chat-teammate-b")).await;
+    assert_eq!(ids(&around.0), ["chat-22", "chat-teammate-b", "chat-23"]);
 }
 
 #[tokio::test]
@@ -323,10 +426,18 @@ async fn rows_of_the_adapter_and_a_question_in_flight_keep_their_place() {
         ("notice", "chat-41", "question")
     );
     assert_eq!(older(&repo, "chat").await.as_deref(), Some("e41"));
-    assert!(
-        repo.prepend_acp_transcript(OWNER, "chat", page("chat", 31..=40))
-            .await
-            .unwrap()
-    );
-    assert_eq!(shown(&db, "chat").await[0].0, "chat-31");
+    // Like a row of the Host, the notice comes with the messages around it.
+    for (range, first) in [(31..=40, "chat-31"), (11..=30, "chat-11")] {
+        let (rows, _) = listed(&repo, "chat", 50, MessagePageDirection::InitialLatest).await;
+        assert!(!ids(&rows).contains(&"notice"));
+        assert!(
+            repo.prepend_acp_transcript(OWNER, "chat", page("chat", range))
+                .await
+                .unwrap()
+        );
+        let (rows, more) = listed(&repo, "chat", 50, MessagePageDirection::InitialLatest).await;
+        assert_eq!((rows[0].id.as_str(), more), (first, true));
+    }
+    let (rows, _) = listed(&repo, "chat", 50, MessagePageDirection::InitialLatest).await;
+    assert_eq!(ids(&rows)[9..12], ["chat-20", "notice", "chat-21"]);
 }

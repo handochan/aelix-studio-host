@@ -237,7 +237,7 @@ impl SqliteConversationRepository {
     }
 
     async fn visible_message_exists_before(
-        &self,
+        connection: &mut SqliteConnection,
         user_id: &str,
         conv_id: &str,
         cursor: &MessagePageCursor,
@@ -257,14 +257,14 @@ impl SqliteConversationRepository {
         .bind(cursor.created_at)
         .bind(cursor.created_at)
         .bind(&cursor.id)
-        .fetch_one(&self.pool)
+        .fetch_one(connection)
         .await?;
 
         Ok(exists != 0)
     }
 
     async fn visible_message_exists_after(
-        &self,
+        connection: &mut SqliteConnection,
         user_id: &str,
         conv_id: &str,
         cursor: &MessagePageCursor,
@@ -284,22 +284,23 @@ impl SqliteConversationRepository {
         .bind(cursor.created_at)
         .bind(cursor.created_at)
         .bind(&cursor.id)
-        .fetch_one(&self.pool)
+        .fetch_one(connection)
         .await?;
 
         Ok(exists != 0)
     }
 
     async fn page_with_flags(
-        &self,
+        connection: &mut SqliteConnection,
         user_id: &str,
         conv_id: &str,
         items: Vec<MessageRow>,
+        agent_has_more: bool,
     ) -> Result<MessagePageResult, DbError> {
         let Some(first) = items.first() else {
             return Ok(MessagePageResult {
                 items,
-                has_more_before: false,
+                has_more_before: agent_has_more,
                 has_more_after: false,
             });
         };
@@ -308,12 +309,9 @@ impl SqliteConversationRepository {
             .last()
             .map(MessagePageCursor::from)
             .unwrap_or(first_cursor.clone());
-        let has_more_before = self
-            .visible_message_exists_before(user_id, conv_id, &first_cursor)
-            .await?;
-        let has_more_after = self
-            .visible_message_exists_after(user_id, conv_id, &last_cursor)
-            .await?;
+        let has_more_before =
+            agent_has_more || Self::visible_message_exists_before(connection, user_id, conv_id, &first_cursor).await?;
+        let has_more_after = Self::visible_message_exists_after(connection, user_id, conv_id, &last_cursor).await?;
 
         Ok(MessagePageResult {
             items,
@@ -964,6 +962,14 @@ impl IConversationRepository for SqliteConversationRepository {
         self.ensure_conversation_for_user(user_id, conv_id).await?;
         let limit = params.limit.max(1) as i64;
         let fetch_limit = limit + 1;
+        // One snapshot: another window can store older messages at any time.
+        let mut tx = self.pool.begin().await?;
+        let front = acp_transcript::front(&mut tx, user_id, conv_id).await?;
+        let agent_has_more = front.is_some();
+        let front = front.unwrap_or(MessagePageCursor {
+            created_at: i64::MIN,
+            id: String::new(),
+        });
 
         let mut rows = match &params.direction {
             MessagePageDirection::InitialLatest => {
@@ -972,14 +978,17 @@ impl IConversationRepository for SqliteConversationRepository {
                       INNER JOIN conversations c ON c.id = m.conversation_id \
                       WHERE c.user_id = ? \
                         AND m.conversation_id = ? \
+                        AND (m.created_at, m.id) >= (?, ?) \
                         AND m.type NOT IN ('cron_trigger', 'skill_suggest') \
                       ORDER BY m.created_at DESC, m.id DESC \
                       LIMIT ?",
                 )
                 .bind(user_id)
                 .bind(conv_id)
+                .bind(front.created_at)
+                .bind(&front.id)
                 .bind(fetch_limit)
-                .fetch_all(&self.pool)
+                .fetch_all(&mut *tx)
                 .await?;
                 rows.truncate(limit as usize);
                 rows.reverse();
@@ -992,6 +1001,7 @@ impl IConversationRepository for SqliteConversationRepository {
                       WHERE c.user_id = ? \
                         AND m.conversation_id = ? \
                         AND (m.created_at < ? OR (m.created_at = ? AND m.id < ?)) \
+                        AND (m.created_at, m.id) >= (?, ?) \
                         AND m.type NOT IN ('cron_trigger', 'skill_suggest') \
                       ORDER BY m.created_at DESC, m.id DESC \
                       LIMIT ?",
@@ -1001,8 +1011,10 @@ impl IConversationRepository for SqliteConversationRepository {
                 .bind(cursor.created_at)
                 .bind(cursor.created_at)
                 .bind(&cursor.id)
+                .bind(front.created_at)
+                .bind(&front.id)
                 .bind(fetch_limit)
-                .fetch_all(&self.pool)
+                .fetch_all(&mut *tx)
                 .await?;
                 rows.truncate(limit as usize);
                 rows.reverse();
@@ -1015,6 +1027,7 @@ impl IConversationRepository for SqliteConversationRepository {
                       WHERE c.user_id = ? \
                         AND m.conversation_id = ? \
                         AND (m.created_at > ? OR (m.created_at = ? AND m.id > ?)) \
+                        AND (m.created_at, m.id) >= (?, ?) \
                         AND m.type NOT IN ('cron_trigger', 'skill_suggest') \
                       ORDER BY m.created_at ASC, m.id ASC \
                       LIMIT ?",
@@ -1024,8 +1037,10 @@ impl IConversationRepository for SqliteConversationRepository {
                 .bind(cursor.created_at)
                 .bind(cursor.created_at)
                 .bind(&cursor.id)
+                .bind(front.created_at)
+                .bind(&front.id)
                 .bind(fetch_limit)
-                .fetch_all(&self.pool)
+                .fetch_all(&mut *tx)
                 .await?;
                 rows.truncate(limit as usize);
                 rows
@@ -1042,9 +1057,12 @@ impl IConversationRepository for SqliteConversationRepository {
                 .bind(user_id)
                 .bind(conv_id)
                 .bind(message_id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *tx)
                 .await?
                 .ok_or_else(|| DbError::NotFound(format!("Message '{message_id}' not found")))?;
+                if (anchor.created_at, &anchor.id) < (front.created_at, &front.id) {
+                    return Self::page_with_flags(&mut tx, user_id, conv_id, Vec::new(), agent_has_more).await;
+                }
 
                 let side_limit = limit;
                 let mut before = sqlx::query_as::<_, MessageRow>(
@@ -1053,6 +1071,7 @@ impl IConversationRepository for SqliteConversationRepository {
                       WHERE c.user_id = ? \
                         AND m.conversation_id = ? \
                         AND (m.created_at < ? OR (m.created_at = ? AND m.id < ?)) \
+                        AND (m.created_at, m.id) >= (?, ?) \
                         AND m.type NOT IN ('cron_trigger', 'skill_suggest') \
                       ORDER BY m.created_at DESC, m.id DESC \
                       LIMIT ?",
@@ -1062,8 +1081,10 @@ impl IConversationRepository for SqliteConversationRepository {
                 .bind(anchor.created_at)
                 .bind(anchor.created_at)
                 .bind(&anchor.id)
+                .bind(front.created_at)
+                .bind(&front.id)
                 .bind(side_limit)
-                .fetch_all(&self.pool)
+                .fetch_all(&mut *tx)
                 .await?;
                 before.reverse();
 
@@ -1083,7 +1104,7 @@ impl IConversationRepository for SqliteConversationRepository {
                 .bind(anchor.created_at)
                 .bind(&anchor.id)
                 .bind(side_limit)
-                .fetch_all(&self.pool)
+                .fetch_all(&mut *tx)
                 .await?;
 
                 let before_target = ((limit - 1) / 2).max(0) as usize;
@@ -1108,7 +1129,7 @@ impl IConversationRepository for SqliteConversationRepository {
             }
         };
         rows.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
-        self.page_with_flags(user_id, conv_id, rows).await
+        Self::page_with_flags(&mut tx, user_id, conv_id, rows, agent_has_more).await
     }
 
     async fn get_message(&self, user_id: &str, conv_id: &str, message_id: &str) -> Result<Option<MessageRow>, DbError> {

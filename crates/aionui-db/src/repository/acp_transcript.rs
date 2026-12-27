@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection, Transaction};
 
+use super::conversation::MessagePageCursor;
 use crate::models::MessageRow;
 use crate::{DbError, SqlitePool};
 
@@ -33,17 +34,17 @@ pub struct AcpTranscriptPage {
 /// Where the stored part of a long session starts. The agent replays only the
 /// newest part and returns the messages in front of it on request.
 ///
-/// It is kept in `acp_session.session_config`, because an older Host refuses a
-/// database with a migration that it does not know. Such a Host stores a
-/// complete replay, which puts another row in front and so voids the record.
+/// It is kept in `acp_session.session_config`, so it needs no migration. A Host
+/// without paging leaves the record and stores a complete replay, which puts
+/// another row in front and so voids it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct StoredStart {
     /// The ACP session that was replayed.
     session_id: String,
     /// The first replayed native entry.
     entry_id: String,
-    /// The oldest stored native row. It can belong to a later entry, because an
-    /// entry can have nothing to display.
+    /// The oldest stored row of the session. It can belong to a later entry,
+    /// because an entry can have nothing to display.
     message_id: String,
 }
 
@@ -147,14 +148,31 @@ pub(super) async fn older_history(
 ) -> Result<Option<String>, DbError> {
     let mut connection = pool.acquire().await?;
     let start = stored_start(&mut connection, user_id, conversation_id).await?;
-    Ok(start.map(|start| start.entry_id))
+    Ok(start.map(|(start, _)| start.entry_id))
 }
 
+/// The oldest stored row of a session whose agent has more in front of it.
+///
+/// Rows of the Host can lie in front of that row, such as an error card or a
+/// message of a teammate. They belong between messages that only the agent has.
+pub(super) async fn front(
+    connection: &mut SqliteConnection,
+    user_id: &str,
+    conversation_id: &str,
+) -> Result<Option<MessagePageCursor>, DbError> {
+    let start = stored_start(connection, user_id, conversation_id).await?;
+    Ok(start.map(|(start, created_at)| MessagePageCursor {
+        created_at,
+        id: start.message_id,
+    }))
+}
+
+/// The recorded start and the display time of its row.
 async fn stored_start(
     connection: &mut SqliteConnection,
     user_id: &str,
     conversation_id: &str,
-) -> Result<Option<StoredStart>, DbError> {
+) -> Result<Option<(StoredStart, i64)>, DbError> {
     let stored: Option<(Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT json_extract(CASE WHEN json_valid(a.session_config) THEN a.session_config ELSE '{}' END, ?),
                 a.session_id
@@ -169,16 +187,20 @@ async fn stored_start(
     let Some((Some(start), Some(session_id))) = stored else {
         return Ok(None);
     };
-    let oldest: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM messages WHERE conversation_id = ? AND acp_transcript_source = 'native'
-         ORDER BY created_at, id LIMIT 1",
+    let start = serde_json::from_str::<StoredStart>(&start).ok();
+    let Some(start) = start.filter(|start| start.session_id == session_id) else {
+        return Ok(None);
+    };
+    let created_at: Option<i64> = sqlx::query_scalar(
+        "SELECT first.created_at FROM messages first WHERE first.conversation_id = ?1 AND first.id = ?2
+         AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = ?1 AND m.acp_transcript_source = 'native'
+                         AND (m.created_at, m.id) < (first.created_at, first.id))",
     )
     .bind(conversation_id)
-    .fetch_optional(&mut *connection)
+    .bind(&start.message_id)
+    .fetch_optional(connection)
     .await?;
-    Ok(serde_json::from_str::<StoredStart>(&start)
-        .ok()
-        .filter(|start| start.session_id == session_id && oldest.as_ref() == Some(&start.message_id)))
+    Ok(created_at.map(|created_at| (start, created_at)))
 }
 
 async fn remember_start(
@@ -199,9 +221,10 @@ async fn remember_start(
     Ok(())
 }
 
-/// Store a page in front of everything that is stored. Returns false when the
-/// stored part starts somewhere else by now: another request was faster, or
-/// the display was replaced or cleared.
+/// Store a page in front of the stored part of the session. Its messages keep
+/// their own times, so rows of the Host in the older part get their place
+/// between them. Returns false when the stored part starts somewhere else by
+/// now: another request was faster, or the display was replaced or cleared.
 pub(super) async fn prepend(
     pool: &SqlitePool,
     user_id: &str,
@@ -209,21 +232,17 @@ pub(super) async fn prepend(
     page: AcpTranscriptPage,
 ) -> Result<bool, DbError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let Some(mut start) = stored_start(&mut tx, user_id, conversation_id)
+    let Some((mut start, first_at)) = stored_start(&mut tx, user_id, conversation_id)
         .await?
-        .filter(|start| start.entry_id == page.before)
+        .filter(|(start, _)| start.entry_id == page.before)
     else {
         return Ok(false);
     };
     let hidden = archived_hidden_inputs(&mut tx, conversation_id, &page.rows).await?;
-    let oldest: i64 = sqlx::query_scalar("SELECT MIN(created_at) FROM messages WHERE conversation_id = ?")
-        .bind(conversation_id)
-        .fetch_one(&mut *tx)
-        .await?;
     let changes: Vec<_> = page
         .rows
         .iter()
-        .zip(display_times(&page.rows, i64::MIN, oldest - 1))
+        .zip(display_times(&page.rows, i64::MIN, first_at - 1))
         .map(|(row, created_at)| {
             let mut message = row.message.clone();
             message.created_at = created_at;
@@ -373,6 +392,7 @@ async fn apply_snapshot(
     let end_limit = before_input.map_or(now, |limit| limit.min(now));
 
     let prior_start = stored_start(&mut tx, user_id, conversation_id).await?;
+    let prior_start = prior_start.map(|(start, _)| start);
     let first_row = rows.iter().find(|row| row.native.is_some());
     let mut start = first_entry.zip(first_row).map(|(entry_id, row)| StoredStart {
         session_id: session_id.to_owned(),

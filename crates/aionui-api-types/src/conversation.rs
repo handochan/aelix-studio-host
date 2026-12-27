@@ -343,6 +343,8 @@ pub struct ListMessagesQuery {
     pub limit: Option<u32>,
     pub before: Option<String>,
     pub after: Option<String>,
+    /// In a long session, a message that only the Host has can lie in front of
+    /// the stored ones. The running agent then returns the messages up to it.
     pub anchor_message_id: Option<String>,
     pub content_mode: Option<String>,
     /// With `before`: when no stored message is left, ask the running agent

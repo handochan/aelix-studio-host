@@ -170,6 +170,9 @@ pub trait IConversationRepository: Send + Sync {
     // ── Message operations ──────────────────────────────────────────
 
     /// Returns cursor-paginated messages for a conversation in ascending display order.
+    ///
+    /// Rows of the Host in front of the stored part of a long session are left
+    /// out, until the messages around them are stored.
     async fn list_messages_page(
         &self,
         user_id: &str,
@@ -519,6 +522,9 @@ pub struct MessagePageParams {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessagePageResult {
     pub items: Vec<MessageRow>,
+    /// Also true when only the agent has more: see
+    /// [`IConversationRepository::older_acp_history`]. A page before a cursor or
+    /// around an anchor then has no items if it lies in front of the stored part.
     pub has_more_before: bool,
     pub has_more_after: bool,
 }

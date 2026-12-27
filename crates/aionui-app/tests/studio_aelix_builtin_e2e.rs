@@ -493,27 +493,63 @@ async fn older_messages_of_a_long_session_come_from_the_running_agent_on_request
     assert!(!runtime.join("pages").exists());
     host.stop().await;
 
+    // Only the Host has a teammate's message. This one lies in the older part.
+    let db = aionui_db::init_database(&root.path().join("aionui-backend.db"))
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO messages (id, conversation_id, type, content, position, status, created_at)
+         VALUES ('teammate', ?, 'text', '{\"content\":\"From a teammate\",\"teammate_message\":true}', 'left', 'finish', 2500)",
+    )
+    .bind(chat["id"].as_str().unwrap())
+    .execute(db.pool())
+    .await
+    .unwrap();
+    db.close().await;
+
     // Without its agent, a chat still shows that there is more.
     let host = Host::start(root.path(), &descriptor, true).await;
+    let newest = host.ok(Method::GET, &messages, Value::Null).await;
+    assert_eq!(texts(&newest), ["Second question", "Second answer"]);
+    assert_eq!(newest["has_more_before"], true);
+    let found = host
+        .ok(Method::GET, "/api/messages/search?keyword=teammate", Value::Null)
+        .await;
+    assert_eq!(found["items"][0]["message_id"], "teammate");
     let load = format!("{before}&load_older=true");
-    assert_eq!(
-        host.ok(Method::GET, &messages, Value::Null).await["has_more_before"],
-        true
-    );
-    let (status, body) = host.call(Method::GET, &load, Value::Null, None).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let open = format!("{messages}&anchor_message_id=teammate");
+    for request in [&load, &open] {
+        let (status, body) = host.call(Method::GET, request, Value::Null, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
     host.ok(Method::POST, &ensure, Value::Null).await;
-    for _ in 0..2 {
-        let older = host.ok(Method::GET, &load, Value::Null).await;
-        assert_eq!(texts(&older), ["First question", "First answer"]);
-        assert_eq!(older["has_more_before"], false);
+    // Two windows ask at once: one opens the message that the search found.
+    let (opened, loaded) = tokio::join!(
+        host.ok(Method::GET, &open, Value::Null),
+        host.ok(Method::GET, &load, Value::Null)
+    );
+    let older = ["First question", "First answer", "From a teammate"];
+    assert_eq!(texts(&opened)[..3], older);
+    assert_eq!(texts(&opened)[3..], ["Second question", "Second answer"]);
+    for page in [opened, loaded, host.ok(Method::GET, &load, Value::Null).await] {
+        assert_eq!(texts(&page)[..3], older);
+        assert_eq!(page["has_more_before"], false);
     }
     let asked = std::fs::read_to_string(runtime.join("pages")).unwrap();
     let asked: Vec<Value> = asked.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-    assert_eq!(asked, [json!({"sessionId": "native-long", "beforeEntryId": "e3"})]);
+    assert!((1..=2).contains(&asked.len()), "{asked:?}");
+    for request in asked {
+        assert_eq!(request, json!({"sessionId": "native-long", "beforeEntryId": "e3"}));
+    }
     let log = std::fs::read_to_string(&host.log).unwrap() + &read_host_log_files(&root.path().join("logs"));
     assert!(log.contains("Loaded older ACP messages"));
-    for private in ["First question", "First answer", "Second question", "Second answer"] {
+    for private in [
+        "First question",
+        "First answer",
+        "From a teammate",
+        "Second question",
+        "Second answer",
+    ] {
         assert!(!log.contains(private), "the log names {private}");
     }
     host.stop().await;

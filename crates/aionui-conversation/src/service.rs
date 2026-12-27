@@ -3402,32 +3402,32 @@ impl ConversationService {
         };
         let compact_content = matches!(query.content_mode.as_deref(), Some("compact"));
 
+        // Only the agent has the messages in front of the stored part of a long
+        // session. Who opens a message of the Host in the older part, such as
+        // one of a teammate that the search found, needs the ones around it.
+        let load_older = match &direction {
+            MessagePageDirection::Before { .. } => query.load_older,
+            MessagePageDirection::Anchor { .. } => true,
+            MessagePageDirection::InitialLatest | MessagePageDirection::After { .. } => false,
+        };
         let params = MessagePageParams { limit, direction };
         let mut page = self
             .conversation_repo
             .list_messages_page(user_id, conversation_id, &params)
             .await?;
-        // Only the agent has the messages in front of the stored part of a long session.
-        while !page.has_more_before
-            && conversation.r#type == AgentType::Acp.serde_name()
-            && let Some(entry_id) = self
-                .conversation_repo
-                .older_acp_history(user_id, conversation_id)
-                .await?
-        {
-            if !page.items.is_empty() {
-                page.has_more_before = true;
-                break;
+        while load_older && page.items.is_empty() && page.has_more_before {
+            // Another window can have loaded the rest since the page was read.
+            let older = self.conversation_repo.older_acp_history(user_id, conversation_id);
+            if let Some(entry_id) = older.await? {
+                self.load_older_history(user_id, conversation_id, &entry_id).await?;
             }
-            if !query.load_older || !matches!(params.direction, MessagePageDirection::Before { .. }) {
-                break;
-            }
-            self.load_older_history(user_id, conversation_id, &entry_id).await?;
             page = self
                 .conversation_repo
                 .list_messages_page(user_id, conversation_id, &params)
                 .await?;
         }
+        // Who does not load older messages is at the end of what is stored.
+        page.has_more_before &= !page.items.is_empty();
         if conversation.r#type == AgentType::Acp.serde_name() {
             for (index, content) in self
                 .rows_with_injected_rules(user_id, &conversation, &page.items)

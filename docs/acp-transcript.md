@@ -16,8 +16,10 @@ The Host offers `pages` with transcript v1. The adapter then replays only the ne
 
 - **What is stored:** the replayed part, and every older page that a user has loaded. A later replay that starts at a stored entry keeps the rows in front of it, because the ancestors of an entry never change. If it starts at an entry that is not stored, it replaces everything, and the older messages come from the agent again.
 - **Reading older messages:** `GET /api/conversations/{id}/messages` answers `has_more_before: true` when the agent has more than the Host. A `before` request with `load_older=true` then asks the running agent for a page and stores it. Without a running agent it is 404. A request without `load_older` returns only what is stored. Use that for reading a whole conversation in the background.
+- **Rows that only the Host has**, such as error cards and messages of teammates, stay when a replay replaces the rest. A page keeps the times of its messages, so these rows get their place between them. Until then the list leaves out the ones in front of the stored part. Search finds them, and a request with such a row as `anchor_message_id` loads the pages up to it, also without `load_older`.
 - **Search** covers what is stored.
 - **Where the stored part starts** is kept in `acp_session.session_config`, together with the ACP session it belongs to. It needs no migration. A Host without paging loads complete replays, and then the record no longer matches the oldest stored row and is ignored.
+- **The database file grows:** a replay that starts at an entry that is not stored moves the replaced rows to the archive, also the ones that the agent can return. That can happen again whenever a chat has grown by more than one replay since its last load. The copies stay until the conversation is cleared or deleted.
 
 IDs of replayed rows start with `acp-transcript-` and stay the same in every replay. A client can use that to tell them from rows of a live turn, which the next replay replaces.
 
