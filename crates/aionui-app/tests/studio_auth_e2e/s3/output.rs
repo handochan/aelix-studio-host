@@ -25,6 +25,20 @@ fn child(mut update: Value) -> Value {
 }
 
 impl Agent {
+    /// The start of `count` calls of one child, in one write.
+    async fn calls_at_once(&mut self, count: usize) -> Vec<String> {
+        let calls: Vec<_> = (0..count).map(|n| format!("sub-b:t{n}")).collect();
+        let lines: Vec<_> = calls
+            .iter()
+            .map(|call| {
+                acp_line(&json!({"jsonrpc":"2.0","method":"session/update",
+                    "params":{"sessionId":"s-42","update":nested(call)}}))
+            })
+            .collect();
+        self.send_line(&lines.join("\n")).await;
+        calls
+    }
+
     /// One update of the turn that `wake` started.
     async fn wake_update(&mut self, wake: &Value, update: Value) {
         let mark = json!({"aelix/noticeTurn":{"requestId":wake["id"]}});
@@ -325,19 +339,54 @@ async fn a_burst_of_childrens_calls_keeps_the_subscription() {
     let (mut agent, binding) = rig.open_full(&conversation).await;
     let mut tab = rig.socket().await;
     tab.acknowledged(&conversation.id, &binding).await;
-    let calls: Vec<_> = (0..200).map(|n| format!("sub-b:t{n}")).collect();
-    let lines: Vec<_> = calls
-        .iter()
-        .map(|call| {
-            acp_line(&json!({"jsonrpc":"2.0","method":"session/update",
-                "params":{"sessionId":"s-42","update":nested(call)}}))
-        })
-        .collect();
-    agent.send_line(&lines.join("\n")).await;
+    let calls = agent.calls_at_once(200).await;
     agent.settled().await;
     let frames = tab.all().await;
     let shown: Vec<_> = seen(&frames).into_iter().map(|(.., call)| call).collect();
     assert_eq!(shown, calls);
+}
+
+/// One window has a slow link. The others get the parent's words, and Stop
+/// ends the turn, as if it were not there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_window_does_not_hold_up_the_agent() {
+    let mut rig = Rig::start().await;
+    let conversation = rig.conversation("slow-window").await;
+    let (mut agent, binding) = rig.open_full(&conversation).await;
+    let (mut tab, slow) = (rig.socket().await, {
+        let mut slow = rig.socket().await;
+        slow.acknowledged(&conversation.id, &binding).await;
+        // The network takes nothing from the socket itself. The link below
+        // takes one frame at a time from its queue instead.
+        slow.stall().await;
+        slow
+    });
+    let queue = slow.queue.clone();
+    let link = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            queue.take(|_| ());
+        }
+    });
+    let (turn, prompt) = rig.prompt(&conversation, &mut agent).await;
+    agent.calls_at_once(200).await;
+    agent.update("s-42", text("the parent goes on")).await;
+    // At the pace of the link this would take eleven seconds.
+    let soon = Duration::from_secs(5);
+    tokio::time::timeout(soon, tab.stream("content"))
+        .await
+        .expect("the other window waits for the slow one");
+    agent.calls_at_once(200).await;
+    rig.stop(&conversation, &turn).await;
+    agent.call("session/cancel").await;
+    agent.reply(&prompt, json!({"stopReason":"cancelled"})).await;
+    tokio::time::timeout(soon, rig.idle(&conversation))
+        .await
+        .expect("Stop waits for the slow window");
+    let url = format!("{}/acp-extensions", conversation.root);
+    let discovery = read(rig.desktop(Method::GET, &url).send().await.unwrap(), StatusCode::OK).await;
+    assert_eq!(discovery["data"]["bindingId"], binding.as_str());
+    link.abort();
 }
 
 /// Text arrives faster than the Host sends one frame after the other.

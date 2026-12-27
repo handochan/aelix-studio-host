@@ -47,7 +47,9 @@ impl EventBroadcaster for Subscribers {
 /// reader gives them a turn before their queues overflow.
 pub(crate) struct Pace {
     relay: Arc<RelayConnection>,
+    /// How long the reader may still pause, and when that was last counted.
     patience: Duration,
+    counted: Instant,
 }
 
 impl Pace {
@@ -55,31 +57,35 @@ impl Pace {
     const BACKLOG: usize = SCOPED_QUEUE_FRAMES / 2;
     const YIELDS: usize = 64;
     const STEP: Duration = Duration::from_millis(1);
-    /// For a socket that takes nothing. It gets this time again once it has
-    /// caught up.
+    /// The reader serves every window, so a slow one must not set its pace.
+    /// The pauses take at most this long at once, and a tenth of the time.
     const PATIENCE: Duration = Duration::from_millis(100);
 
     pub(crate) fn new(relay: Arc<RelayConnection>) -> Self {
         Self {
             relay,
             patience: Self::PATIENCE,
+            counted: Instant::now(),
         }
     }
 
     pub(crate) async fn let_sockets_send(&mut self) {
+        let now = Instant::now();
+        self.patience = Self::PATIENCE.min(self.patience + (now - self.counted) / 10);
+        self.counted = now;
         let mut yields = 0;
         while self.relay.backlog() >= Self::BACKLOG {
             if yields < Self::YIELDS {
                 yields += 1;
                 tokio::task::yield_now().await;
-            } else if self.patience.is_zero() {
+            } else if self.patience < Self::STEP {
                 return;
             } else {
-                self.patience = self.patience.saturating_sub(Self::STEP);
+                let paused = Instant::now();
                 tokio::time::sleep(Self::STEP).await;
+                self.patience = self.patience.saturating_sub(paused.elapsed());
             }
         }
-        self.patience = Self::PATIENCE;
     }
 }
 

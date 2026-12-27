@@ -439,3 +439,46 @@ fn a_task_without_a_conversation_offers_no_notifications() {
     assert!(!RelayConnection::new(false, true).offers_notifications());
     assert!(connected(&[]).offers_notifications());
 }
+
+/// Two windows share one reader. One of them takes a frame now and then, so
+/// it never loses its subscription and never catches up.
+#[tokio::test(start_paused = true)]
+async fn a_slow_socket_does_not_set_the_pace_of_the_reader() {
+    let (relay, binding) = live();
+    let queue = subscribed(&relay, &binding);
+    let relay = Arc::new(relay);
+    let fill = || {
+        while relay.backlog() < Pace::BACKLOG {
+            let session = relay.session.lock().unwrap();
+            let feed = session.binding.as_ref().unwrap().feed.as_ref().unwrap();
+            feed.publish("fixture", json!({}));
+        }
+    };
+    let link = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            queue.take(|_| ());
+        }
+    });
+    let mut pace = Pace::new(relay.clone());
+    let started = Instant::now();
+    for _ in 0..200 {
+        fill();
+        pace.let_sockets_send().await;
+    }
+    assert!(
+        started.elapsed() < Duration::from_millis(150),
+        "{:?}",
+        started.elapsed()
+    );
+
+    // After a quiet second it can wait for a burst again, but not for a
+    // socket that takes nothing at all.
+    link.abort();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    fill();
+    let started = Instant::now();
+    pace.let_sockets_send().await;
+    let paused = started.elapsed().as_millis();
+    assert!((90..=110).contains(&paused), "{paused} ms");
+}

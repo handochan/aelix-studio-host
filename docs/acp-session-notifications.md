@@ -87,7 +87,7 @@ ACP marks each update of such a notice turn with the JSON-RPC ID of the request 
 - **Loss.** If the binding retires first, the stored rows keep their last confirmed state, and no `finish` follows.
 - **Stop.** `POST /api/conversations/{id}/cancel` accepts the notice turn's `turn_id`, or an empty one, since the turn has no name before its first frame. The Host sends one `session/cancel` and cancels the questions of the session. While a user turn is running, only the Stop of that turn has an effect. It ends both.
 - **Next message.** ACP refuses a prompt while a notice turn runs. The Host therefore holds a message that the user sends meanwhile, for at most ten minutes, and sends it again if a wake was faster. The conversation has a running user turn during that time, and its Stop withdraws the message. An agent that is busy for another reason refuses with `USER_AGENT_BUSY`. That never ends the agent.
-- **Pace.** The writer slows down for a socket that falls behind, for at most two seconds per turn. The reader of the agent's output pauses while half a queue waits, so that the sockets get to send during a burst of children's calls. If a socket takes nothing, that costs a tenth of a second. After that the limits below decide.
+- **Pace.** The writer slows down for a socket that falls behind, for at most two seconds per turn. The reader of the agent's output pauses while half a queue waits, so that the sockets get to send during a burst of children's calls. The pauses take at most a tenth of a second at once and a tenth of the time, so a slow socket does not hold up the others. After that the limits below decide.
 
 ## Lifetime of the session
 
