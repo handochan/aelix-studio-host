@@ -3,7 +3,8 @@ use sqlx::{Row, SqliteConnection, SqlitePool};
 use aionui_common::{PaginatedResult, TimestampMs};
 
 use super::acp_transcript::{
-    self, AcpTranscriptApply, AcpTranscriptInputGuard, AcpTranscriptRow, ActiveInputs, NativeMessageKey,
+    self, AcpTranscriptApply, AcpTranscriptInputGuard, AcpTranscriptPage, AcpTranscriptRow, ActiveInputs,
+    NativeMessageKey,
 };
 use super::native_fork_point::{self, NativeForkPoint};
 use crate::error::DbError;
@@ -366,8 +367,42 @@ impl IConversationRepository for SqliteConversationRepository {
             conversation_id,
             session_id,
             rows,
+            None,
         )
         .await
+    }
+
+    async fn apply_partial_acp_transcript(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        session_id: &str,
+        rows: Vec<AcpTranscriptRow>,
+        first_entry: &str,
+    ) -> Result<AcpTranscriptApply, DbError> {
+        acp_transcript::apply(
+            &self.pool,
+            &self.acp_transcript_inputs,
+            user_id,
+            conversation_id,
+            session_id,
+            rows,
+            Some(first_entry),
+        )
+        .await
+    }
+
+    async fn older_acp_history(&self, user_id: &str, conversation_id: &str) -> Result<Option<String>, DbError> {
+        acp_transcript::older_history(&self.pool, user_id, conversation_id).await
+    }
+
+    async fn prepend_acp_transcript(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        page: AcpTranscriptPage,
+    ) -> Result<bool, DbError> {
+        acp_transcript::prepend(&self.pool, user_id, conversation_id, page).await
     }
 
     // ── Conversation CRUD ───────────────────────────────────────────
@@ -1246,6 +1281,23 @@ impl IConversationRepository for SqliteConversationRepository {
                 .bind(source_conversation_id)
                 .execute(&mut *connection)
                 .await?;
+                // A long session is stored from the middle on. Its older hidden
+                // inputs have only an archived receipt. Entry IDs survive the
+                // fork, and the child does not have a native session ID yet.
+                sqlx::query(
+                    "INSERT INTO acp_transcript_display_archive
+                       (conversation_id, message_id, msg_id, type, content, position, status, hidden, created_at,
+                        acp_native_entry_id)
+                     SELECT ?, message_id, msg_id, type, content, position, status, hidden, created_at,
+                            acp_native_entry_id
+                     FROM acp_transcript_display_archive
+                     WHERE conversation_id = ? AND hidden = 1 AND type = 'text' AND position = 'right'
+                       AND acp_native_entry_id IS NOT NULL",
+                )
+                .bind(target_conversation_id)
+                .bind(source_conversation_id)
+                .execute(&mut *connection)
+                .await?;
             }
 
             let rows = sqlx::query_as::<_, acp_transcript::StoredDisplayRow>(
@@ -1335,7 +1387,7 @@ impl IConversationRepository for SqliteConversationRepository {
     async fn native_fork_point(&self, user_id: &str, message: &MessageRow) -> Result<Option<NativeForkPoint>, DbError> {
         self.ensure_conversation_for_user(user_id, &message.conversation_id)
             .await?;
-        native_fork_point::resolve(&self.pool, message).await
+        native_fork_point::resolve(&self.pool, &message.conversation_id, &message.id).await
     }
 
     async fn native_message_ids(
