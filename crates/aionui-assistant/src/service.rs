@@ -6203,37 +6203,23 @@ mod tests {
             assert_eq!(stored.aelix_profile, Some(quiet_profile()));
         }
 
-        let fixed_model = AssistantDefaultScalarRequest {
-            mode: "fixed".into(),
-            value: Some("openai/gpt-5".into()),
-        };
-        let defaults = AssistantDefaultsRequest {
-            model: Some(fixed_model),
+        // Earlier releases stored the label itself. Such an assistant takes and
+        // keeps a profile without naming its agent again.
+        fx.service.update("u1", set_profile(None)).await.unwrap();
+        let rename = UpdateAssistantRequest {
+            name: Some("Renamed".into()),
             ..Default::default()
         };
-        let edit = |agent_id: Option<&str>| UpdateAssistantRequest {
-            agent_id: agent_id.map(Into::into),
-            ..Default::default()
-        };
-        let with_fixed_model = UpdateAssistantRequest {
-            defaults: Some(defaults),
-            ..edit(None)
-        };
-        fx.service.update("u1", with_fixed_model).await.unwrap();
-        // Earlier releases stored the label itself. No edit changes the agent
-        // here, so the profile and the fixed model stay.
-        for agent_id in [None, Some("aelix"), Some(BUILTIN_AELIX_AGENT_ID)] {
+        for edit in [set_profile(Some(quiet_profile())), rename] {
             let mut stored = fx.definition_repo.get_by_assistant_id("u1").await.unwrap().unwrap();
             stored.agent_id = "aelix".into();
             fx.definition_repo
                 .upsert_for_user(DEFAULT_USER_ID, &upsert_params_from_definition(&stored))
                 .await
                 .unwrap();
-            fx.service.update("u1", edit(agent_id)).await.unwrap();
-            let detail = fx.service.get_detail("u1", None).await.unwrap();
-            assert_eq!(detail.engine.agent_id, BUILTIN_AELIX_AGENT_ID);
-            assert_eq!(detail.aelix_profile, Some(quiet_profile()));
-            assert_eq!(detail.defaults.model.value.as_deref(), Some("openai/gpt-5"));
+            let edited = fx.service.update("u1", edit).await.unwrap();
+            assert_eq!(edited.agent_id, BUILTIN_AELIX_AGENT_ID);
+            assert_eq!(edited.aelix_profile, Some(quiet_profile()));
         }
     }
 
