@@ -23,7 +23,7 @@ use aionui_common::ApiError;
 use aionui_common::constants::{COOKIE_MAX_AGE_DAYS, REFRESH_COOKIE_NAME};
 use aionui_db::{DbError, IUserRepository, UserStatus, UserType, models::User};
 
-use crate::account::{AccountError, reset_local_password};
+use crate::account::{AccountError, operator_has_password, reset_local_password};
 use crate::error::AuthError;
 use crate::extract::{extract_cookie_value, extract_token_from_headers};
 use crate::middleware::{AuthIdentityMode, AuthState, CurrentUser, auth_middleware};
@@ -602,11 +602,14 @@ async fn status_handler(
     State(state): State<AuthRouterState>,
     headers: HeaderMap,
 ) -> Result<Json<AuthStatusResponse>, ApiError> {
-    let has_users = state
-        .user_repo
-        .has_users()
-        .await
-        .map_err(|e| ApiError::Internal(format!("Database error: {e}")))?;
+    // The operator is the one account that signs in to a local host. The
+    // database can hold others, for example from `user create`.
+    let has_password = if state.local {
+        operator_has_password(&*state.user_repo).await
+    } else {
+        state.user_repo.has_users().await
+    }
+    .map_err(|e| ApiError::Internal(format!("Database error: {e}")))?;
 
     let user_count = state
         .user_repo
@@ -622,7 +625,7 @@ async fn status_handler(
 
     Ok(Json(AuthStatusResponse {
         success: true,
-        needs_setup: !has_users,
+        needs_setup: !has_password,
         user_count: user_count as u64,
         is_authenticated,
     }))

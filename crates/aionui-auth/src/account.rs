@@ -141,6 +141,15 @@ async fn store_password(repo: &dyn IUserRepository, user_id: &str, hash: &str, r
     }
 }
 
+/// Whether the built-in `system_default_user`, the operator of a local host,
+/// has a login password.
+pub(crate) async fn operator_has_password(repo: &dyn IUserRepository) -> Result<bool, DbError> {
+    let operator = repo.find_by_id(SYSTEM_DEFAULT_USER_ID).await?;
+    Ok(operator
+        .and_then(|user| user.password_hash)
+        .is_some_and(|hash| !hash.trim().is_empty()))
+}
+
 /// Create a *new* local user with the given login password.
 ///
 /// Unlike [`set_local_password`], this never touches an existing account: if a

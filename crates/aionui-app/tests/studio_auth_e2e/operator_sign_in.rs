@@ -305,6 +305,26 @@ async fn a_new_operator_password_withdraws_unused_qr_codes() {
 }
 
 #[tokio::test]
+async fn the_setup_status_is_about_the_operator_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = StudioHost::start_with_db(dir.path(), init_database_memory().await.unwrap(), false).await;
+    let needs_setup = async || {
+        let status = host.client.get(format!("{}/api/auth/status", host.url));
+        let reply = status.header(PRIVATE_HEADER, FIXTURE_TOKEN).send().await.unwrap();
+        reply.json::<Value>().await.unwrap()["needs_setup"].as_bool().unwrap()
+    };
+    assert!(needs_setup().await);
+
+    // `user create` and older databases can add an account that does not sign in to Studio.
+    let password = aionui_auth::hash_password("Synthetic-other-password-3").unwrap();
+    host.users.create_user("other", &password).await.unwrap();
+    assert!(needs_setup().await);
+
+    host.replace_password("reset-password").await;
+    assert!(!needs_setup().await);
+}
+
+#[tokio::test]
 async fn a_refused_operator_password_change_keeps_every_session() {
     let host = StudioHost::start().await;
     let (access, refresh) = host.login_cookies(FIRST_PASSWORD).await;
