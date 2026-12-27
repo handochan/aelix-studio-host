@@ -19,6 +19,16 @@ pub enum McpError {
     #[error("Agent operation failed: {0}")]
     AgentOperationFailed(String),
 
+    #[error("Agent operation failed: {0}")]
+    AgentCliNotStarted(String),
+
+    #[error("Agent operation failed: {0}")]
+    AgentCliTimedOut(String),
+
+    /// The CLI reported an error. The text can quote its output.
+    #[error("Agent operation failed: {0}")]
+    AgentCliExited(String),
+
     #[error("Connection test failed: {0}")]
     ConnectionFailed(String),
 
@@ -45,6 +55,9 @@ impl McpError {
             Self::InvalidTransport(_) => "invalid_transport",
             Self::AgentNotInstalled(_) => "agent_not_installed",
             Self::AgentOperationFailed(_) => "agent_operation_failed",
+            Self::AgentCliNotStarted(_) => "agent_cli_not_started",
+            Self::AgentCliTimedOut(_) => "agent_cli_timed_out",
+            Self::AgentCliExited(_) => "agent_cli_exited",
             Self::ConnectionFailed(_) => "connection_failed",
             Self::ResponseBodyTooLarge => "response_body_too_large",
             Self::OAuth(_) => "oauth",

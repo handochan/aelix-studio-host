@@ -265,7 +265,7 @@ mod tests {
         assert!(configs[1].servers.is_empty());
     }
 
-    /// Host #90: `codex mcp list` quotes the config lines it cannot parse.
+    /// Host #90: the output of an agent CLI can quote config lines.
     #[tokio::test]
     async fn a_failed_detection_does_not_log_the_cli_output() {
         struct FailingCli;
@@ -281,7 +281,7 @@ mod tests {
             }
 
             async fn detect_existing(&self, _user_id: &str) -> Result<Vec<DetectedServer>, McpError> {
-                Err(McpError::AgentOperationFailed(
+                Err(McpError::AgentCliExited(
                     "`codex mcp list --json` exited with exit status: 1: HOST90_CONFIG_CANARY".into(),
                 ))
             }
@@ -324,7 +324,7 @@ mod tests {
         assert!(configs.is_empty());
         let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
         assert!(!log.contains("HOST90_CONFIG_CANARY"), "{log}");
-        assert!(log.contains("error_kind=\"agent_operation_failed\""), "{log}");
+        assert!(log.contains("error_kind=\"agent_cli_exited\""), "{log}");
     }
 
     #[test]
