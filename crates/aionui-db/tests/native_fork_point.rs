@@ -128,4 +128,9 @@ async fn a_message_resolves_to_the_native_end_of_its_turn() {
     assert_eq!(native, ["answer-1", "ask-1"]);
     let foreign = repo.native_fork_point("someone-else", &stored("answer-1").await).await;
     assert!(matches!(foreign, Err(DbError::NotFound(_))));
+
+    // A replay replaced the row after the user had chosen it.
+    let gone = stored("live-3").await;
+    repo.delete_messages_by_conversation(OWNER, CONVERSATION).await.unwrap();
+    assert_eq!(repo.native_fork_point(OWNER, &gone).await.unwrap(), None);
 }

@@ -508,7 +508,8 @@ pub(super) const ACP_REQUEST_FAILED: &str = "ACP request failed";
 pub(super) const MODEL_SELECTION_REQUIRED: &str = "model_selection_required";
 pub(super) const TURN_FAILED_AFTER_DISPATCH: &str = "turn_failed_after_dispatch";
 /// The fork's native message left the session's current branch. The other
-/// `-33003` refusal, a changed HEAD, needs no detail of its own.
+/// `-33003` refusal, a changed HEAD, needs no detail of its own. Both are
+/// defined in aelix-acp@292162ea/src/aelix_acp/wire/errors.py.
 pub(crate) const FORK_POINT_UNAVAILABLE_KIND: &str = "fork_point_unavailable";
 
 /// aelix-acp@e87954b8/docs/studio-integration.md defines the provider causes.

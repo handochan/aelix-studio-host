@@ -118,7 +118,7 @@ fn build_initialize_request() -> InitializeRequest {
     caps.session = Some(session_caps);
     caps.meta = Some(serde_json::Map::from_iter([(
         acp_transcript::META.into(),
-        serde_json::json!({ "version": 1 }),
+        serde_json::json!({ "version": 1, "pages": 1 }),
     )]));
     InitializeRequest::new(ProtocolVersion::LATEST)
         .client_info(Implementation::new(ACP_CLIENT_NAME, ACP_CLIENT_VERSION))
@@ -408,6 +408,21 @@ impl AcpProtocol {
 
     fn supports_session_transcript(&self, meta: Option<&agent_client_protocol::schema::v1::Meta>) -> bool {
         self.supports_transcript() && acp_transcript::version_one(meta, acp_transcript::CAPABILITY)
+    }
+
+    /// Messages in front of `entry_id`, which a replay of a long session left out.
+    pub(crate) async fn transcript_page(
+        &self,
+        session_id: &str,
+        entry_id: &str,
+    ) -> Result<acp_transcript::Page, AcpError> {
+        let method = acp_transcript::PAGE;
+        let params = serde_json::json!({"sessionId": session_id, "beforeEntryId": entry_id});
+        let request = UntypedMessage::new(method, params).map_err(|e| self.map_sdk_error(e, method))?;
+        let page: serde_json::Value = self.send_request(request, method).await?;
+        serde_json::from_value(page).map_err(|_| AcpError::ProtocolParseError {
+            message: format!("Invalid {method} response"),
+        })
     }
 
     /// Fork an existing ACP session into a new session.
