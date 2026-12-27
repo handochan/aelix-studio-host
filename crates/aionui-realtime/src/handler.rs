@@ -202,6 +202,11 @@ async fn close_expired_session(sender: &mut futures_util::stream::SplitSink<WebS
 // Receive loop
 // -------------------------------------------------------------------
 
+/// How long the receive loop leaves the end of a connection to the send loop
+/// after a failed session check. The send loop checks every second, so within
+/// this time the client gets the session error and the close frame.
+const SESSION_END_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Reads messages from the WebSocket stream, parses JSON, routes.
 async fn recv_loop(
     conn_id: ConnectionId,
@@ -214,8 +219,10 @@ async fn recv_loop(
         if let Some(guard) = session
             && !guard.recheck().await
         {
-            // Let the send loop deliver the session error and close frame.
-            std::future::pending::<()>().await;
+            tokio::time::sleep(SESSION_END_GRACE).await;
+            // The send loop's own check can succeed, for example when only this
+            // database read failed. The client then reconnects and is checked again.
+            break;
         }
         let msg = match result {
             Ok(m) => m,
