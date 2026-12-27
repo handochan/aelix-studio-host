@@ -100,13 +100,17 @@ async fn frames_until<T>(socket: &mut Socket, mut pick: impl FnMut(Message) -> O
     tokio::time::timeout(WAIT, search).await.ok().flatten()
 }
 
-/// The code the host closes the socket with, or `None` while it stays open.
+/// The code the host closes the socket with, or `None` if it stays open for four
+/// seconds. The host checks the session behind an open socket every second.
 async fn close_code(socket: &mut Socket) -> Option<CloseCode> {
-    frames_until(socket, |frame| match frame {
+    let closed = frames_until(socket, |frame| match frame {
         Message::Close(Some(close)) => Some(close.code),
         _ => None,
-    })
-    .await
+    });
+    tokio::time::timeout(Duration::from_secs(4), closed)
+        .await
+        .ok()
+        .flatten()
 }
 
 #[tokio::test]
@@ -193,6 +197,47 @@ async fn other_sessions_end(route: &str) {
     assert_eq!(host.api_status(&access).await, StatusCode::OK);
     assert_eq!(host.refresh_status(&refresh).await, StatusCode::OK);
     host.socket("cookie", &access).await;
+}
+
+/// The desktop app's socket and the agents it runs belong to no session.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_running_turn_reaches_the_desktop_across_a_new_operator_password() {
+    use super::acp_relay::{create, ensure_and_discover, fixture, start_relay_host, wait_until};
+
+    let dir = tempfile::tempdir().unwrap();
+    let host = start_relay_host(dir.path(), fixture(dir.path()).await).await;
+    let (access, _) = host.login_cookies(FIRST_PASSWORD).await;
+    let mut browser = host.socket("cookie", &access).await;
+    let mut desktop = host.socket(PRIVATE_HEADER, FIXTURE_TOKEN).await;
+    let id = create(&host, dir.path(), "builtin-aelix").await;
+    let conversation = format!("/api/conversations/{id}");
+    let binding = ensure_and_discover(&host, &format!("{}{conversation}", host.url)).await;
+    let sent = host
+        .desktop_post(&format!("{conversation}/messages"), json!({"content": "keep going"}))
+        .await;
+    assert_eq!(sent.status(), StatusCode::ACCEPTED);
+    wait_until(|| dir.path().join("relay-calls.prompt-started").exists()).await;
+
+    host.replace_password("change-password").await;
+    assert_eq!(close_code(&mut browser).await, Some(CloseCode::Policy));
+
+    // The agent process that holds the turn finishes it on the same binding.
+    let finish = host
+        .desktop_post(
+            &format!("{conversation}/acp-extensions"),
+            json!({"bindingId": binding, "method": "_aelix/session/probe/finish", "payload": {}}),
+        )
+        .await;
+    assert_eq!(finish.status(), StatusCode::OK);
+    let mut last_words = false;
+    let completed = frames_until(&mut desktop, |frame| {
+        let event: Value = serde_json::from_str(frame.to_text().ok()?).ok()?;
+        last_words |= event["name"] == "message.stream" && event["data"]["data"]["content"] == "after input";
+        (event["name"] == "turn.completed").then_some(())
+    })
+    .await;
+    assert_eq!((last_words, completed), (true, Some(())));
 }
 
 #[tokio::test]

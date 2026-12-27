@@ -29,7 +29,7 @@ async fn code(response: reqwest::Response, status: StatusCode, code: &str) {
     assert_eq!(read(response, status).await["code"], code);
 }
 
-async fn fixture(dir: &Path) -> aionui_db::Database {
+pub(super) async fn fixture(dir: &Path) -> aionui_db::Database {
     let db = init_database_memory().await.unwrap();
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp_relay.py");
     std::fs::copy(&script, dir.join("launch.py")).unwrap();
@@ -52,7 +52,7 @@ async fn fixture(dir: &Path) -> aionui_db::Database {
     db
 }
 
-async fn start_relay_host(dir: &Path, db: aionui_db::Database) -> StudioHost {
+pub(super) async fn start_relay_host(dir: &Path, db: aionui_db::Database) -> StudioHost {
     start_relay_host_with_credential(dir, db, FIXTURE_TOKEN).await
 }
 
@@ -70,7 +70,7 @@ async fn start_relay_host_with_credential(dir: &Path, db: aionui_db::Database, c
     StudioHost::start_with_credential(dir, db, true, Some(&launch), credential).await
 }
 
-async fn create(host: &StudioHost, dir: &Path, agent_id: &str) -> String {
+pub(super) async fn create(host: &StudioHost, dir: &Path, agent_id: &str) -> String {
     let response = host
         .client
         .post(format!("{}/api/conversations", host.url))
@@ -755,7 +755,7 @@ async fn acp_relay_protected_router_and_stdio_contract() {
     assert!(!secret_in_logs.0.load(std::sync::atomic::Ordering::Relaxed));
 }
 
-async fn wait_until(mut ready: impl FnMut() -> bool) {
+pub(super) async fn wait_until(mut ready: impl FnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(15), async {
         while !ready() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -765,7 +765,7 @@ async fn wait_until(mut ready: impl FnMut() -> bool) {
     .expect("fixture phase reached");
 }
 
-async fn ensure_and_discover(host: &StudioHost, root: &str) -> String {
+pub(super) async fn ensure_and_discover(host: &StudioHost, root: &str) -> String {
     read(
         host.client
             .post(format!("{root}/runtime/ensure"))
