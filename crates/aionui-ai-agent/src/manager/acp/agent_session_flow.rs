@@ -1,7 +1,7 @@
 use crate::error::AgentError;
 use crate::manager::acp::AcpAgentManager;
 use crate::manager::acp::mode_normalize::agent_metadata_uses_meta_resume;
-use crate::protocol::error::AcpError;
+use crate::protocol::error::{AcpError, FORK_POINT_UNAVAILABLE_KIND};
 use crate::protocol::events::{
     AgentStreamEvent, AvailableCommandsEventData, ErrorEventData, SessionAssignedEventData, StartEventData, TipType,
     TipsEventData,
@@ -13,7 +13,9 @@ use agent_client_protocol::schema::v1::{
     AudioContent, AuthMethod, ContentBlock, ForkSessionRequest, ImageContent, LoadSessionRequest, PromptRequest,
     PromptResponse, SessionId, StopReason, Usage, UsageUpdate,
 };
-use aionui_api_types::{AELIX_EXPECTED_FORK_HEAD, AgentSource, FORK_HEAD_CHANGED};
+use aionui_api_types::{
+    AELIX_EXPECTED_FORK_HEAD, AELIX_FORK_POINT, AgentSource, FORK_HEAD_CHANGED, FORK_POINT_UNAVAILABLE,
+};
 use aionui_db::{AelixPreludeChange, CreateAcpSessionParams, DbError};
 use serde_json::Value;
 use tokio::sync::broadcast::error::TryRecvError;
@@ -25,10 +27,27 @@ use super::legacy_session_model::LegacySessionModelState;
 use super::session::SessionNewPrelude;
 use tracing::warn;
 
+fn aelix_fork_capability(meta: Option<&serde_json::Map<String, Value>>, key: &str) -> bool {
+    meta.and_then(|value| value.get(key)).and_then(Value::as_u64) == Some(1)
+}
+
 fn aelix_fork_head_capability(meta: Option<&serde_json::Map<String, Value>>) -> bool {
-    meta.and_then(|value| value.get(AELIX_EXPECTED_FORK_HEAD))
-        .and_then(Value::as_u64)
-        == Some(1)
+    aelix_fork_capability(meta, AELIX_EXPECTED_FORK_HEAD)
+}
+
+/// ACP refuses both a stale head and an entry off the current branch with this code.
+fn fork_refusal(error: &AcpError) -> Option<&'static str> {
+    let (AcpError::OtherProtocolError { code: -33003, data, .. }
+    | AcpError::ApplicationError { code: -33003, data, .. }) = error
+    else {
+        return None;
+    };
+    let kind = data.as_ref().and_then(|data| data.get("kind")).and_then(Value::as_str);
+    Some(if kind == Some(FORK_POINT_UNAVAILABLE_KIND) {
+        FORK_POINT_UNAVAILABLE
+    } else {
+        FORK_HEAD_CHANGED
+    })
 }
 
 #[derive(Debug)]
@@ -427,7 +446,16 @@ impl AcpAgentManager {
             .initialize_response()
             .and_then(|response| response.agent_info)
             .is_some_and(|info| info.name == "aelix-acp");
-        if requires_head || is_aelix || fork.expected_native_head.is_some() {
+        if let Some(point) = &fork.native_point {
+            if !aelix_fork_capability(capability.meta.as_ref(), AELIX_FORK_POINT) {
+                return Err(AgentError::conflict(
+                    "FORK_POINT_UNSUPPORTED: the agent can only fork its latest message",
+                ));
+            }
+            let point = serde_json::to_value(point)
+                .map_err(|error| AgentError::internal(format!("Failed to serialize the fork point: {error}")))?;
+            req = req.meta(serde_json::Map::from_iter([(AELIX_FORK_POINT.to_owned(), point)]));
+        } else if requires_head || is_aelix || fork.expected_native_head.is_some() {
             let expected = fork
                 .expected_native_head
                 .as_ref()
@@ -440,13 +468,6 @@ impl AcpAgentManager {
         }
         let fork_response = match self.protocol.fork_session(req).await {
             Ok(r) => r,
-            Err(
-                AcpError::OtherProtocolError { code: -33003, .. } | AcpError::ApplicationError { code: -33003, .. },
-            ) if requires_head => {
-                return Err(AgentError::conflict(format!(
-                    "{FORK_HEAD_CHANGED}: the native fork point changed"
-                )));
-            }
             Err(e) if is_acp_session_not_found(&e) => {
                 // NOT rebuild_after_session_not_found: an initial fork must not
                 // silently degrade to a fresh, context-free session.
@@ -456,7 +477,12 @@ impl AcpAgentManager {
                     fork.parent_session_id
                 )));
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                return Err(match fork_refusal(&e).filter(|_| requires_head) {
+                    Some(code) => AgentError::conflict(format!("{code}: the native fork point changed")),
+                    None => e.into(),
+                });
+            }
         };
         let new_sid = fork_response.session_id.to_string();
 

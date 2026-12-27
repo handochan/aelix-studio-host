@@ -5,6 +5,7 @@ use aionui_common::{PaginatedResult, TimestampMs};
 use super::acp_transcript::{
     self, AcpTranscriptApply, AcpTranscriptInputGuard, AcpTranscriptRow, ActiveInputs, NativeMessageKey,
 };
+use super::native_fork_point::{self, NativeForkPoint};
 use crate::error::DbError;
 use crate::models::{
     ConversationArtifactRow, ConversationAssistantSnapshotRow, ConversationRow, MessageRow,
@@ -1329,6 +1330,22 @@ impl IConversationRepository for SqliteConversationRepository {
         .await?;
 
         Ok(anchor)
+    }
+
+    async fn native_fork_point(&self, user_id: &str, message: &MessageRow) -> Result<Option<NativeForkPoint>, DbError> {
+        self.ensure_conversation_for_user(user_id, &message.conversation_id)
+            .await?;
+        native_fork_point::resolve(&self.pool, message).await
+    }
+
+    async fn native_message_ids(
+        &self,
+        user_id: &str,
+        conv_id: &str,
+        message_ids: &[&str],
+    ) -> Result<Vec<String>, DbError> {
+        self.ensure_conversation_for_user(user_id, conv_id).await?;
+        native_fork_point::native_rows(&self.pool, conv_id, message_ids).await
     }
 
     async fn get_message_by_msg_id_any(

@@ -2240,6 +2240,7 @@ mod tests {
             parent_session_id: parent_conversation_id.to_owned(),
             last_turn_id: None,
             expected_native_head: None,
+            native_point: None,
         }
     }
 
