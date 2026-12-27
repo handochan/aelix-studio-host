@@ -287,6 +287,149 @@ async fn stop_withdraws_a_message_that_waits() {
     assert_eq!(messages[0]["content"]["content"], "Fixture prompt");
 }
 
+/// The selections that a session offers.
+fn selections(model: &str, mode: &str) -> Value {
+    let option = |id: &str, current: &str, values: [&str; 2]| {
+        let values = values.map(|value| json!({"value":value,"name":value}));
+        json!({"id":id,"name":id,"category":id,"type":"select","currentValue":current,"options":values})
+    };
+    json!([
+        option("model", model, ["default", "picked"]),
+        option("mode", mode, ["default", "yolo"])
+    ])
+}
+
+impl Rig {
+    /// Open a conversation whose session runs on the model `default`.
+    async fn open_with_selections(&self, conversation: &Conversation) -> (Agent, String) {
+        let (mut agent, binding) = self.open_full(conversation).await;
+        let options = json!({"sessionUpdate":"config_option_update","configOptions":selections("default", "default")});
+        agent.update("s-42", options).await;
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let known = read(self.ensure(conversation).await.unwrap(), StatusCode::OK).await;
+                if known.to_string().contains("picked") {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the Host knows the selections");
+        (agent, binding)
+    }
+
+    async fn errors(&self, conversation: &Conversation) -> Vec<Value> {
+        let mut messages = self.messages(conversation).await;
+        messages.retain(|row| row["type"] == "tips" && row["content"]["type"] == "error");
+        messages
+    }
+}
+
+/// ACP refuses to select a model while a notice turn holds the session, as it
+/// refuses the prompt. A message that expects another model waits with both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_selects_its_model_after_the_notice_turn() {
+    let rig = Rig::start().await;
+    let conversation = rig.conversation("expected-model").await;
+    let (mut agent, binding) = rig.open_with_selections(&conversation).await;
+    let expecting = |model: &str| json!({"content":"Fixture prompt","expected_model":model});
+
+    let waking = rig.wake(&conversation, &binding);
+    let wake = agent.call(WAKE).await;
+    rig.write_body(&conversation, expecting("picked")).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    agent.settled().await;
+    agent.reply(&wake, json!({"started":true})).await;
+    read(waking.await.unwrap(), StatusCode::OK).await;
+    let select = agent.call("session/set_config_option").await;
+    assert_eq!(select["params"]["value"], "picked");
+    agent
+        .reply(&select, json!({"configOptions":selections("picked", "default")}))
+        .await;
+    let prompt = agent.call("session/prompt").await;
+    agent.reply(&prompt, json!({"stopReason":"end_turn"})).await;
+    rig.idle(&conversation).await;
+
+    // The wake of another window is faster than the selection.
+    rig.write_body(&conversation, expecting("default")).await;
+    let refused = agent.call("session/set_config_option").await;
+    let waking = rig.wake(&conversation, &binding);
+    let wake = agent.call(WAKE).await;
+    agent
+        .send(&json!({"jsonrpc":"2.0","id":refused["id"],"error":{"code":-32000,"message":"Session is busy"}}))
+        .await;
+    agent.settled().await;
+    agent.reply(&wake, json!({"started":true})).await;
+    read(waking.await.unwrap(), StatusCode::OK).await;
+    let select = agent.call("session/set_config_option").await;
+    assert_eq!(select["params"], refused["params"]);
+    agent
+        .reply(&select, json!({"configOptions":selections("default", "default")}))
+        .await;
+    let prompt = agent.call("session/prompt").await;
+    agent.reply(&prompt, json!({"stopReason":"end_turn"})).await;
+    rig.idle(&conversation).await;
+
+    // Stop ends the notice turn and the message that waits for its model.
+    let waking = rig.wake(&conversation, &binding);
+    let wake = agent.call(WAKE).await;
+    let user = rig.write_body(&conversation, expecting("picked")).await;
+    rig.stop(&conversation, &user).await;
+    agent.call("session/cancel").await;
+    rig.idle(&conversation).await;
+    agent.reply(&wake, json!({"stopReason":"cancelled"})).await;
+    read(waking.await.unwrap(), StatusCode::OK).await;
+    agent.settled().await;
+    let errors = rig.errors(&conversation).await;
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// A schedule sets its permission mode before every run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scheduled_turn_sets_its_mode_after_the_notice_turn() {
+    use aionui_conversation::{ConversationAgentTurnRequest, ConversationAgentTurnStatus};
+
+    let rig = Rig::start().await;
+    let conversation = rig.conversation("scheduled").await;
+    let (mut agent, binding) = rig.open_with_selections(&conversation).await;
+    let waking = rig.wake(&conversation, &binding);
+    let wake = agent.call(WAKE).await;
+    let (service, id) = (rig.host.conversations.clone(), conversation.id.clone());
+    let run = tokio::spawn(async move {
+        service
+            .run_agent_turn(ConversationAgentTurnRequest {
+                user_id: "system_default_user".into(),
+                conversation_id: id,
+                content: "Scheduled prompt".into(),
+                files: Vec::new(),
+                inject_skills: Vec::new(),
+                required_runtime_mode: Some("yolo".into()),
+                persist_user_message: true,
+                user_message_hidden: false,
+                on_started: None,
+            })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    agent.settled().await;
+    agent.reply(&wake, json!({"started":true})).await;
+    read(waking.await.unwrap(), StatusCode::OK).await;
+    let mode = agent.call("session/set_config_option").await;
+    assert_eq!(
+        (&mode["params"]["configId"], &mode["params"]["value"]),
+        (&json!("mode"), &json!("yolo"))
+    );
+    agent
+        .reply(&mode, json!({"configOptions":selections("default", "yolo")}))
+        .await;
+    let prompt = agent.call("session/prompt").await;
+    agent.update("s-42", text("done")).await;
+    agent.reply(&prompt, json!({"stopReason":"end_turn"})).await;
+    let outcome = run.await.unwrap().unwrap();
+    assert_eq!(outcome.status, ConversationAgentTurnStatus::Completed, "{outcome:?}");
+}
+
 /// Two windows: one sends a message, and the wake of the other is faster.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_prompt_that_a_wake_overtook_goes_again() {

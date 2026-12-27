@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use aionui_ai_agent::types::{BuildTaskOptions, SendMessageData};
+use aionui_ai_agent::types::{BuildTaskOptions, SendMessageData, TurnDispatch};
 use aionui_ai_agent::{
     AgentError, AgentInstance, AgentSendError, AgentSessionKind, IWorkerTaskManager, RequiredFullAutoApplication,
 };
@@ -296,7 +296,7 @@ impl ConversationTurnOrchestrator {
                 .map(str::trim)
                 .filter(|mode| !mode.is_empty())
             {
-                match apply_required_runtime_mode(&agent, backend.as_deref(), mode).await {
+                match apply_required_runtime_mode(&agent, backend.as_deref(), mode, &dispatch).await {
                     Ok(RequiredFullAutoApplication::Applied { effective }) => {
                         info!(
                             conversation_id = %input.conv_id,
@@ -322,6 +322,9 @@ impl ConversationTurnOrchestrator {
                             resolved = %resolved,
                             "Skipped required runtime mode override — keeping session mode"
                         );
+                    }
+                    Err(_) if dispatch.is_stopped() => {
+                        return Err(self.settle_stopped(&input.user_id, &input.conv_id, &input.turn_id, &msg_id));
                     }
                     Err(err) => {
                         let top_level_code = agent_error_top_level_code(&err);
@@ -353,7 +356,7 @@ impl ConversationTurnOrchestrator {
             // A replacement worker can come up on another model. Continuations
             // follow a prompt that was already confirmed on this worker.
             if let Some(model) = input.expected_model.take()
-                && let Err(err) = agent.confirm_model(&model).await
+                && let Err(err) = agent.confirm_model(&model, &dispatch).await
             {
                 // A Stop can interrupt the check. It settles the turn first.
                 if dispatch.is_stopped() {
@@ -824,6 +827,7 @@ async fn apply_required_runtime_mode(
     agent: &AgentInstance,
     backend: Option<&str>,
     mode: &str,
+    gate: &TurnDispatch,
 ) -> Result<RequiredFullAutoApplication, AgentError> {
     let team_managed = match agent {
         AgentInstance::Aionrs(manager) => manager.has_team_permission_policy(),
@@ -839,7 +843,7 @@ async fn apply_required_runtime_mode(
     // resolve cron's full-auto request to the backend-native YOLO id and apply
     // it look-before-leap. This logic is sunk into aionui-ai-agent because the
     // `yolo_id` it needs is only visible on the ACP manager's metadata.
-    if let Some(app) = agent.apply_required_full_auto_mode().await? {
+    if let Some(app) = agent.apply_required_full_auto_mode(gate).await? {
         return Ok(app);
     }
     // Retained legacy path for non-ACP variants (claude/codex Session, aionrs):

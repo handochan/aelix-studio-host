@@ -32,7 +32,7 @@ use agent_client_protocol::schema::v1::{
     InitializeRequest, KillTerminalRequest, KillTerminalResponse, LoadSessionResponse, PromptResponse,
     ReleaseTerminalRequest, ReleaseTerminalResponse, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, ResumeSessionResponse, SelectedPermissionOutcome, SessionConfigOptionsCapabilities,
-    SessionNotification, SetSessionConfigOptionResponse, SetSessionModeResponse, TerminalExitStatus,
+    SessionId, SessionNotification, SetSessionConfigOptionResponse, SetSessionModeResponse, TerminalExitStatus,
     TerminalOutputRequest, TerminalOutputResponse, WaitForTerminalExitRequest, WaitForTerminalExitResponse,
 };
 use agent_client_protocol::{
@@ -76,9 +76,9 @@ fn build_legacy_set_model_params(session_id: &str, model_id: &str) -> serde_json
 /// dropped/absent response self-heals via retry.
 const CONFIG_RPC_TIMEOUT_SECS: u64 = 10;
 
-/// How long a prompt waits behind notice turns. ACP ends a turn after ten
-/// minutes itself.
-const PROMPT_HOLD: std::time::Duration = std::time::Duration::from_secs(600);
+/// How long a prompt, or a selection that its turn needs, waits behind notice
+/// turns. ACP ends a turn after ten minutes itself.
+pub(crate) const PROMPT_HOLD: std::time::Duration = std::time::Duration::from_secs(600);
 /// ACP answers this while a turn holds the session.
 const SESSION_BUSY: i32 = -32000;
 
@@ -481,27 +481,40 @@ impl AcpProtocol {
         // if a wake was faster.
         let deadline = tokio::time::Instant::now() + PROMPT_HOLD;
         loop {
-            let hold = self
-                .relay
-                .notice_turns_over(&req.session_id, deadline, || gate.is_stopped());
-            let wakes = match hold.await {
-                acp_relay::Hold::Over(wakes) => wakes,
-                acp_relay::Hold::Stopped => return Ok(None),
-                acp_relay::Hold::TooLong => {
-                    return Err(AcpError::ApplicationError {
-                        code: SESSION_BUSY,
-                        message: "Session is busy".into(),
-                        data: None,
-                    });
-                }
+            let Some(wakes) = self.notice_turns_over(&req.session_id, deadline, gate).await? else {
+                return Ok(None);
             };
             let result = self.prompt_once(req.clone(), turn_id, hidden, gate).await;
             let refused = matches!(result, Err(AcpError::ApplicationError { code: SESSION_BUSY, .. }));
-            if !refused || !self.relay.woken_since(&req.session_id, wakes) {
+            if !refused || !self.woken_since(&req.session_id, wakes) {
                 return result;
             }
             info!(turn_id, "The prompt goes again after a notice turn that came first");
         }
+    }
+
+    /// Wait until no notice turn holds the session. The number of wakes so far
+    /// tells [`Self::woken_since`] later whether another one came first. `None`
+    /// after a Stop.
+    pub(crate) async fn notice_turns_over(
+        &self,
+        sid: &SessionId,
+        deadline: tokio::time::Instant,
+        gate: &crate::types::TurnDispatch,
+    ) -> Result<Option<u64>, AcpError> {
+        match self.relay.notice_turns_over(sid, deadline, || gate.is_stopped()).await {
+            acp_relay::Hold::Over(wakes) => Ok(Some(wakes)),
+            acp_relay::Hold::Stopped => Ok(None),
+            acp_relay::Hold::TooLong => Err(AcpError::ApplicationError {
+                code: SESSION_BUSY,
+                message: "Session is busy".into(),
+                data: None,
+            }),
+        }
+    }
+
+    pub(crate) fn woken_since(&self, sid: &SessionId, wakes: u64) -> bool {
+        self.relay.woken_since(sid, wakes)
     }
 
     async fn prompt_once(

@@ -504,18 +504,21 @@ impl AgentInstance {
     /// `yolo_id` metadata this resolution needs is only visible on the ACP
     /// manager, so the caller uses the retained legacy apply path (codex
     /// ELECTRON-3Q0 catalog alignment + native pass-through) for the rest.
-    pub async fn apply_required_full_auto_mode(&self) -> Result<Option<RequiredFullAutoApplication>, AgentError> {
+    pub async fn apply_required_full_auto_mode(
+        &self,
+        gate: &crate::types::TurnDispatch,
+    ) -> Result<Option<RequiredFullAutoApplication>, AgentError> {
         match self {
-            Self::Acp(m) => Ok(Some(m.apply_required_full_auto_mode().await?)),
+            Self::Acp(m) => Ok(Some(m.apply_required_full_auto_mode(gate).await?)),
             _ => Ok(None),
         }
     }
 
     /// Confirm that this agent runs the next prompt on `expected`. An agent
     /// that cannot confirm it refuses, so the caller must not send the prompt.
-    pub async fn confirm_model(&self, expected: &str) -> Result<(), AgentError> {
+    pub async fn confirm_model(&self, expected: &str, gate: &crate::types::TurnDispatch) -> Result<(), AgentError> {
         match self {
-            Self::Acp(m) => m.confirm_model(expected).await,
+            Self::Acp(m) => m.confirm_model(expected, gate).await,
             // `AgentSendError` turns this wording into a refusal without a retry.
             _ => Err(AgentError::bad_request(
                 "Method not supported: this agent cannot confirm an expected model",
@@ -842,6 +845,7 @@ mod required_full_auto_dispatch_tests {
             conversation_id: "conv-mock".into(),
             event_tx,
         }));
-        assert!(matches!(instance.apply_required_full_auto_mode().await, Ok(None)));
+        let gate = crate::types::TurnDispatch::default();
+        assert!(matches!(instance.apply_required_full_auto_mode(&gate).await, Ok(None)));
     }
 }

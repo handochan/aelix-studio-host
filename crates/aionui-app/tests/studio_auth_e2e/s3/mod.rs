@@ -76,8 +76,12 @@ impl Rig {
 
     /// Send a user message and return its host turn.
     async fn write(&self, conversation: &Conversation, text: &str) -> String {
+        self.write_body(conversation, json!({"content":text})).await
+    }
+
+    async fn write_body(&self, conversation: &Conversation, body: Value) -> String {
         let url = format!("{}/messages", conversation.root);
-        let request = self.desktop(reqwest::Method::POST, &url).json(&json!({"content":text}));
+        let request = self.desktop(reqwest::Method::POST, &url).json(&body);
         let response = request.send().await.unwrap();
         let status = response.status();
         let body: Value = response.json().await.unwrap();

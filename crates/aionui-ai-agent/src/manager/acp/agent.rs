@@ -27,6 +27,8 @@ use aionui_common::{
     AgentKillReason, AgentType, ConversationStatus, ErrorChain, TimestampMs, normalize_keys_to_snake_case, now_ms,
 };
 use aionui_db::AelixPreludeChange;
+use futures_util::FutureExt as _;
+use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
@@ -943,11 +945,15 @@ impl AcpAgentManager {
     /// turn). A catalog read failure falls back to the conservative pre-fix
     /// behaviour: apply the resolved value and let `set_config_option`
     /// reject it locally if unselectable.
-    pub(crate) async fn apply_required_full_auto_mode(&self) -> Result<RequiredFullAutoApplication, AgentError> {
+    pub(crate) async fn apply_required_full_auto_mode(
+        &self,
+        gate: &crate::types::TurnDispatch,
+    ) -> Result<RequiredFullAutoApplication, AgentError> {
         match self.live_mode_catalog_ids().await {
             Some(ids) => match resolve_required_full_auto_mode(&self.params.metadata, ids.iter().map(String::as_str)) {
                 RequiredFullAutoMode::Apply(mode) => {
-                    self.set_config_option_confirmed("mode", &mode).await?;
+                    let set = || self.set_config_option_confirmed("mode", &mode).boxed();
+                    self.select_for_turn(gate, set).await??;
                     Ok(RequiredFullAutoApplication::Applied { effective: mode })
                 }
                 RequiredFullAutoMode::Skip { resolved } => {
@@ -962,7 +968,8 @@ impl AcpAgentManager {
             },
             None => {
                 let resolved = normalize_requested_mode(&self.params.metadata, "yolo");
-                self.set_config_option_confirmed("mode", &resolved).await?;
+                let set = || self.set_config_option_confirmed("mode", &resolved).boxed();
+                self.select_for_turn(gate, set).await??;
                 Ok(RequiredFullAutoApplication::Applied { effective: resolved })
             }
         }
@@ -973,7 +980,11 @@ impl AcpAgentManager {
     ///
     /// Reconcile only logs a saved model it could not apply, and a loaded
     /// session can report its own default. Neither may decide the turn.
-    pub(crate) async fn confirm_model(&self, expected: &str) -> Result<(), AgentError> {
+    pub(crate) async fn confirm_model(
+        &self,
+        expected: &str,
+        gate: &crate::types::TurnDispatch,
+    ) -> Result<(), AgentError> {
         let mut reported = self.reported_model().await;
         if reported.current == expected {
             return Ok(());
@@ -981,9 +992,11 @@ impl AcpAgentManager {
         if reported.available.iter().any(|model| model == expected) {
             // The turn's own selection does not take the user's update lease.
             // Its error is logged there; the reported model decides.
-            let _ = self
-                .set_config_option_confirmed_inner(&reported.option_id, expected)
-                .await;
+            let select = || {
+                self.set_config_option_confirmed_inner(&reported.option_id, expected)
+                    .boxed()
+            };
+            let _ = self.select_for_turn(gate, select).await?;
             reported = self.reported_model().await;
             if reported.current == expected {
                 info!(
@@ -1002,6 +1015,28 @@ impl AcpAgentManager {
             "Refusing the prompt: the expected model is not confirmed"
         );
         Err(AcpError::model_selection_required(reported.available.len()).into())
+    }
+
+    /// Make a selection that the turn of `gate` needs, and return its result.
+    /// ACP refuses it while a notice turn holds the session. So it waits like
+    /// the prompt, and goes again if a wake was faster. The outer error means
+    /// that it could not go at all: the turn was stopped, or it waited too long.
+    async fn select_for_turn<'a, T>(
+        &'a self,
+        gate: &crate::types::TurnDispatch,
+        select: impl Fn() -> BoxFuture<'a, Result<T, AgentError>>,
+    ) -> Result<Result<T, AgentError>, AgentError> {
+        let sid = SessionId::new(self.session_id().await.unwrap_or_default());
+        let deadline = tokio::time::Instant::now() + crate::protocol::acp::PROMPT_HOLD;
+        loop {
+            let Some(wakes) = self.protocol.notice_turns_over(&sid, deadline, gate).await? else {
+                return Err(AgentError::conflict("The turn was stopped before its selection"));
+            };
+            let result = select().await;
+            if result.is_ok() || !self.protocol.woken_since(&sid, wakes) {
+                return Ok(result);
+            }
+        }
     }
 
     async fn reported_model(&self) -> ReportedModel {
