@@ -55,9 +55,11 @@ impl McpSyncService {
                     });
                 }
                 Err(e) => {
+                    // The text can quote the agent CLI's output, which echoes
+                    // config values.
                     warn!(
                         agent = ?adapter.source(),
-                        error = %e,
+                        error_kind = e.kind(),
                         "failed to detect existing MCP servers"
                     );
                 }
@@ -261,6 +263,68 @@ mod tests {
         assert_eq!(configs[0].servers[0].server.name, "srv1");
         assert_eq!(configs[1].source, McpSource::Qwen);
         assert!(configs[1].servers.is_empty());
+    }
+
+    /// Host #90: the output of an agent CLI can quote config lines.
+    #[tokio::test]
+    async fn a_failed_detection_does_not_log_the_cli_output() {
+        struct FailingCli;
+
+        #[async_trait::async_trait]
+        impl McpAgentAdapter for FailingCli {
+            fn source(&self) -> McpSource {
+                McpSource::Codex
+            }
+
+            async fn is_installed(&self) -> Result<bool, McpError> {
+                Ok(true)
+            }
+
+            async fn detect_existing(&self, _user_id: &str) -> Result<Vec<DetectedServer>, McpError> {
+                Err(McpError::AgentCliExited(
+                    "`codex mcp list --json` exited with exit status: 1: HOST90_CONFIG_CANARY".into(),
+                ))
+            }
+
+            async fn install_server(&self, _name: &str, _transport: &McpServerTransport) -> Result<(), McpError> {
+                unreachable!("write-to-CLI is no longer supported")
+            }
+
+            async fn remove_server(&self, _name: &str) -> Result<(), McpError> {
+                unreachable!("write-to-CLI is no longer supported")
+            }
+        }
+
+        #[derive(Clone, Default)]
+        struct Log(Arc<StdMutex<Vec<u8>>>);
+
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let log = Log::default();
+        let writer = log.clone();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        let configs = make_service(vec![Arc::new(FailingCli)])
+            .get_agent_configs(TEST_USER_ID)
+            .await
+            .unwrap();
+        assert!(configs.is_empty());
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(!log.contains("HOST90_CONFIG_CANARY"), "{log}");
+        assert!(log.contains("error_kind=\"agent_cli_exited\""), "{log}");
     }
 
     #[test]

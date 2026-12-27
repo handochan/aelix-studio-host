@@ -30,7 +30,10 @@ impl From<McpError> for ApiError {
             McpError::InvalidEdit(msg) => ApiError::BadRequest(msg),
             McpError::InvalidTransport(msg) => ApiError::BadRequest(msg),
             McpError::AgentNotInstalled(msg) => ApiError::BadRequest(msg),
-            McpError::AgentOperationFailed(msg) => ApiError::Internal(msg),
+            McpError::AgentOperationFailed(msg)
+            | McpError::AgentCliNotStarted(msg)
+            | McpError::AgentCliTimedOut(msg)
+            | McpError::AgentCliExited(msg) => ApiError::Internal(msg),
             McpError::ConnectionFailed(msg) => ApiError::BadGateway(msg),
             McpError::ResponseBodyTooLarge => ApiError::coded(
                 StatusCode::BAD_GATEWAY,

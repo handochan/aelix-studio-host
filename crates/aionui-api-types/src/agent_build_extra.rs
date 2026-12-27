@@ -58,9 +58,28 @@ pub struct ForkSpec {
     /// fork at HEAD.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_id: Option<String>,
-    /// The native HEAD reference from the parent's selected display message.
+    /// The native reference of the parent's selected display message. Its
+    /// presence keeps the copy unpublished until the native fork is bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_native_head: Option<String>,
+    /// Cut the native session at this settled message, not at its verified
+    /// HEAD. Always accompanied by `expected_native_head`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_point: Option<NativeForkPoint>,
+}
+
+/// A settled message of a native session, in the wire shape of ACP
+/// `_meta["aelix/forkPoint"]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum NativeForkPoint {
+    #[serde(rename_all = "camelCase")]
+    Entry {
+        native_session_id: String,
+        entry_id: String,
+    },
+    /// The host turn whose last stored message is the cut.
+    Turn { turn: String },
 }
 
 /// ACP-specific fields extracted from `extra` in build task options.

@@ -1020,6 +1020,128 @@ async fn native_fork_persists_the_selected_head_and_rejects_a_stale_renderer_ref
 }
 
 #[tokio::test]
+async fn native_fork_at_an_earlier_reply_copies_that_turn_and_names_its_entry() {
+    use aionui_db::{AcpTranscriptRow, IAgentMetadataRepository, NativeMessageKey, UpdateAgentHandshakeParams};
+
+    let db = init_database_memory().await.unwrap();
+    let (svc, repo, acp_repo, _) = setup_fork_in_pool(db.pool());
+    let parent = svc.create(USER_ID, fork_create_req("gemini")).await.unwrap();
+    acp_repo
+        .update_session_id_for_user(USER_ID, &parent.id, "parent-sid")
+        .await
+        .unwrap();
+    let agent = acp_repo.get_for_user(USER_ID, &parent.id).await.unwrap().unwrap();
+    let agents = aionui_db::SqliteAgentMetadataRepository::new(db.pool().clone());
+    let offer = async |capabilities: &str| {
+        let handshake = UpdateAgentHandshakeParams {
+            agent_capabilities: Some(Some(capabilities)),
+            ..Default::default()
+        };
+        agents
+            .apply_handshake(&agent.agent_id, &handshake)
+            .await
+            .unwrap()
+            .unwrap();
+    };
+    offer(r#"{"session_capabilities":{"fork":{"_meta":{"aelix/expectedHead":1,"aelix/forkPoint":1}}}}"#).await;
+
+    // Two replayed turns, then one that is still only known by its turn.
+    let row = |id: &str, kind: &str, position: &str, entry: &str| AcpTranscriptRow {
+        message: MessageRow {
+            id: id.into(),
+            msg_id: Some(id.into()),
+            r#type: kind.into(),
+            position: Some(position.into()),
+            ..make_message(&parent.id, id, 0)
+        },
+        native: Some(NativeMessageKey {
+            session_id: "native-parent".into(),
+            entry_id: entry.into(),
+        }),
+    };
+    let replayed = vec![
+        row("ask-1", "text", "right", "e1"),
+        row("reply-1", "text", "left", "e2"),
+        row("tool-1", "acp_tool_call", "left", "e3"),
+        row("ask-2", "text", "right", "e5"),
+        row("reply-2", "text", "left", "e6"),
+    ];
+    repo.apply_acp_transcript(USER_ID, &parent.id, "parent-sid", replayed)
+        .await
+        .unwrap();
+    let copied = async |request| {
+        let child = svc.fork(USER_ID, &parent.id, request).await?;
+        let page = svc
+            .list_messages(USER_ID, &child.id, ListMessagesQuery::default())
+            .await?;
+        let shown: Vec<_> = page.items.iter().map(|item| item.msg_id.clone().unwrap()).collect();
+        let row = repo.get(USER_ID, &child.id).await?.unwrap();
+        let extra: serde_json::Value = serde_json::from_str(&row.extra).unwrap();
+        Ok::<_, ConversationError>((shown, extra["fork"].clone()))
+    };
+
+    // The replayed head has an entry too. No turn anchor is needed for it.
+    let (shown, fork) = copied(fork_req("reply-2")).await.unwrap();
+    assert_eq!(shown.len(), 5);
+    assert_eq!(
+        fork["native_point"],
+        json!({"nativeSessionId": "native-parent", "entryId": "e6"})
+    );
+
+    for (id, position, turn) in [("ask-3", "right", None), ("reply-3", "left", Some("turn-3"))] {
+        let message = MessageRow {
+            id: id.into(),
+            msg_id: Some(id.into()),
+            position: Some(position.into()),
+            backend_turn_id: turn.map(str::to_owned),
+            ..make_message(&parent.id, id, 60_000)
+        };
+        repo.insert_message(USER_ID, &message).await.unwrap();
+    }
+    let listed = svc
+        .list_messages(USER_ID, &parent.id, ListMessagesQuery::default())
+        .await
+        .unwrap();
+    let native: Vec<_> = listed.items.iter().map(|item| item.native_message).collect();
+    assert_eq!(native, [true, true, true, true, true, false, false]);
+    let detail = svc.get(USER_ID, &parent.id).await.unwrap();
+    let capability = detail.fork_capability.unwrap();
+    assert!(capability.at_turn && capability.requires_native_head);
+
+    let (shown, fork) = copied(fork_req("reply-1")).await.unwrap();
+    assert_eq!(shown, ["ask-1", "reply-1", "tool-1"]);
+    assert_eq!(
+        fork["native_point"],
+        json!({"nativeSessionId": "native-parent", "entryId": "e3"})
+    );
+    assert_eq!(
+        (&fork["expected_native_head"], &fork["parent_message_id"]),
+        (&json!("e3"), &json!("reply-1"))
+    );
+
+    // The live head keeps the digest check.
+    let (shown, fork) = copied(fork_req("reply-3")).await.unwrap();
+    assert_eq!((shown.len(), &fork["expected_native_head"]), (7, &json!("turn-3")));
+    assert!(fork.get("native_point").is_none());
+    let error = copied(fork_req("ask-3")).await.unwrap_err();
+    assert!(matches!(error, ConversationError::Busy { reason } if reason.starts_with("FORK_HEAD_CHANGED")));
+
+    // The same live reply is a turn reference once another turn follows it.
+    repo.insert_message(USER_ID, &make_message(&parent.id, "ask-4", 120_000))
+        .await
+        .unwrap();
+    let mut request = fork_req("reply-3");
+    request.expected_native_head = Some("turn-3".into());
+    let (shown, fork) = copied(request).await.unwrap();
+    assert_eq!((shown.len(), &fork["native_point"]), (7, &json!({"turn": "turn-3"})));
+
+    // An adapter without the capability still only forks its head.
+    offer(r#"{"session_capabilities":{"fork":{"_meta":{"aelix/expectedHead":1}}}}"#).await;
+    let error = copied(fork_req("reply-1")).await.unwrap_err();
+    assert!(matches!(error, ConversationError::Busy { reason } if reason.starts_with("FORK_HEAD_CHANGED")));
+}
+
+#[tokio::test]
 async fn guarded_fork_latest_page_includes_the_first_input_after_a_large_replay_append() {
     use aionui_db::{AcpTranscriptRow, IAgentMetadataRepository, NativeMessageKey, UpdateAgentHandshakeParams};
 
@@ -1131,7 +1253,7 @@ async fn rules_that_an_earlier_release_stored_from_a_replay_stay_hidden_in_a_for
             &agent.agent_id,
             &UpdateAgentHandshakeParams {
                 agent_capabilities: Some(Some(
-                    r#"{"session_capabilities":{"fork":{"_meta":{"aelix/expectedHead":1}}}}"#,
+                    r#"{"session_capabilities":{"fork":{"_meta":{"aelix/expectedHead":1,"aelix/forkPoint":1}}}}"#,
                 )),
                 ..Default::default()
             },
@@ -1147,17 +1269,21 @@ async fn rules_that_an_earlier_release_stored_from_a_replay_stay_hidden_in_a_for
 
     let first = format!("{RULES}Compare the reports");
     let copied = format!("{RULES}Why is this shown?");
-    let sent = ["Compare the reports", PASTED, &copied];
+    let sent = ["Compare the reports", "Done", PASTED, &copied];
+    let row = |conversation: &str, index: usize, text: &str| MessageRow {
+        id: format!("{conversation}-{index}"),
+        content: json!({ "content": text }).to_string(),
+        position: Some(if text == "Done" { "left" } else { "right" }.into()),
+        ..make_message(conversation, "", index as i64)
+    };
     // An earlier release stored a replay as the agent returned it.
-    let replay = async |conversation: &str| {
-        let rows = [&first, PASTED, &copied]
-            .into_iter()
+    let replay = async |conversation: &str, count: usize| {
+        let stored = [first.as_str(), "Done", PASTED, &copied];
+        let rows = stored[..count]
+            .iter()
             .enumerate()
-            .map(|(index, stored)| AcpTranscriptRow {
-                message: MessageRow {
-                    content: json!({ "content": stored }).to_string(),
-                    ..make_message(conversation, "", 0)
-                },
+            .map(|(index, text)| AcpTranscriptRow {
+                message: row(conversation, index, text),
                 native: Some(NativeMessageKey {
                     session_id: format!("native-{conversation}"),
                     entry_id: format!("entry-{index}"),
@@ -1168,32 +1294,34 @@ async fn rules_that_an_earlier_release_stored_from_a_replay_stay_hidden_in_a_for
             .await
             .unwrap();
     };
-    let assert_shows_what_was_sent = async |conversation: &str| {
+    let assert_shows = async |conversation: &str, expected: &[&str]| {
         let page = svc
             .list_messages(USER_ID, conversation, ListMessagesQuery::default())
             .await
             .unwrap();
         let shown: Vec<_> = page.items.iter().map(|item| &item.content["content"]).collect();
-        assert_eq!(shown, sent);
-        page.items.last().unwrap().id.clone()
+        assert_eq!(shown, expected);
+        page.items.into_iter().map(|item| item.id).collect::<Vec<_>>()
     };
     for (index, text) in sent.into_iter().enumerate() {
-        let message = MessageRow {
-            content: json!({ "content": text }).to_string(),
-            backend_turn_id: Some("head".into()),
-            ..make_message(&parent.id, "", index as i64)
+        let typed = MessageRow {
+            id: format!("typed-{index}"),
+            ..row(&parent.id, index, text)
         };
-        repo.insert_message(USER_ID, &message).await.unwrap();
+        repo.insert_message(USER_ID, &typed).await.unwrap();
     }
-    replay(&parent.id).await;
-    let head = assert_shows_what_was_sent(&parent.id).await;
 
-    // Nothing has loaded the parent's session yet, which would repair its rows.
-    let fork = svc.fork(USER_ID, &parent.id, fork_req(&head)).await.unwrap();
-    assert_shows_what_was_sent(&fork.id).await;
-    // The fork's own session has the same stored prompts.
-    replay(&fork.id).await;
-    assert_shows_what_was_sent(&fork.id).await;
+    // Fork at an earlier reply and at the end, both before anything loads the
+    // parent's session, which would repair its rows.
+    for count in [2, sent.len()] {
+        replay(&parent.id, sent.len()).await;
+        let ids = assert_shows(&parent.id, &sent).await;
+        let fork = svc.fork(USER_ID, &parent.id, fork_req(&ids[count - 1])).await.unwrap();
+        assert_shows(&fork.id, &sent[..count]).await;
+        // The fork's own session has the same stored prompts.
+        replay(&fork.id, count).await;
+        assert_shows(&fork.id, &sent[..count]).await;
+    }
 }
 
 #[tokio::test]

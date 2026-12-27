@@ -162,7 +162,11 @@ pub struct ForkCapabilityView {
 }
 
 pub const AELIX_EXPECTED_FORK_HEAD: &str = "aelix/expectedHead";
+/// Fork capability and request key for a cut at an earlier native message.
+pub const AELIX_FORK_POINT: &str = "aelix/forkPoint";
 pub const FORK_HEAD_CHANGED: &str = "FORK_HEAD_CHANGED";
+/// The selected message is no longer on the native session's current branch.
+pub const FORK_POINT_UNAVAILABLE: &str = "FORK_POINT_UNAVAILABLE";
 
 /// Body for `PATCH /api/conversations/:id`.
 ///
@@ -403,6 +407,10 @@ pub struct MessageResponse {
     /// backends without turn-anchored forks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend_turn_id: Option<String>,
+    /// This row is a stored native message, so a fork can cut the session at it
+    /// without a turn anchor. Filled only on message list responses.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native_message: bool,
 }
 
 /// Cursor-paginated list of messages.
@@ -895,6 +903,7 @@ mod tests {
             hidden: false,
             created_at: 1712345678000,
             backend_turn_id: None,
+            native_message: false,
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["id"], "msg_1");
@@ -924,6 +933,7 @@ mod tests {
             hidden: true,
             created_at: 5000,
             backend_turn_id: None,
+            native_message: false,
         };
         let serialized = serde_json::to_string(&resp).unwrap();
         let deserialized: MessageResponse = serde_json::from_str(&serialized).unwrap();
