@@ -159,8 +159,11 @@ while True:
     if method == "initialize":
         relay = params["clientCapabilities"].get("_meta", {}).get("aelix/sessionRelay")
         counter.with_suffix(".initialize").write_text("relay" if relay else "standard")
-        if relay is not None:
-            assert relay == {"version": 1, "notifications": False}
+        # Every trusted Studio launch of this script is the standalone task of
+        # a conversation. A command override gets no offer, and the factory
+        # test covers the offer to a team member.
+        trusted = studio_launch and not counter.with_name("overridden-launch").exists()
+        assert relay == ({"version": 1, "notifications": True} if trusted else None), relay
         capabilities = params["clientCapabilities"].get("_meta", {})
         byte_meta = {}
         byte_methods = []

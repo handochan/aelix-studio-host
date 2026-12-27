@@ -182,6 +182,11 @@ async fn send_loop(
                 warn!(%conn_id, "closing a stalled socket that cannot take a resync notice");
                 break;
             }
+            () = session_ended(&mut interval, session.as_ref()) => {
+                // Its error cannot follow a frame that is still on its way.
+                info!(%conn_id, "closing a stalled socket whose session ended");
+                break;
+            }
             sent = async {
                 match outgoing {
                     Some(outbound) => send_outbound(&mut sender, outbound).await,
@@ -195,6 +200,19 @@ async fn send_loop(
         }
         if close {
             break;
+        }
+    }
+}
+
+/// Resolves once a browser session is no longer valid.
+async fn session_ended(interval: &mut tokio::time::Interval, session: Option<&WsSessionGuard>) {
+    let Some(session) = session else {
+        return std::future::pending().await;
+    };
+    loop {
+        interval.tick().await;
+        if !session.recheck().await {
+            return;
         }
     }
 }

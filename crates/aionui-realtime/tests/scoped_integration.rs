@@ -254,3 +254,31 @@ async fn a_frame_is_handed_over_under_the_revocation_fence() {
     assert!(sequences(&frames).is_empty());
     assert_eq!(frames.last().unwrap()["data"]["code"], "REALTIME_AUTH_EXPIRED");
 }
+
+/// The client never reads, so the send loop waits inside a write.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_socket_ends_with_its_session() {
+    let valid = Arc::new(AtomicBool::new(true));
+    let guard = WsSessionGuard::new(|| true, {
+        let valid = valid.clone();
+        move || {
+            let valid = valid.clone();
+            async move { valid.load(Ordering::Acquire) }
+        }
+    });
+    let mut server = Server::start(Some(guard)).await;
+    let (_client, conn, queue) = server.connect().await;
+    let feed = feed();
+    feed.subscribe(conn, &queue, ack).unwrap();
+    let mut published = 0;
+    while feed.backlog() < 4 {
+        assert!(published < 2_000, "the unread socket never filled up");
+        publish(&feed);
+        published += 1;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!(server.manager.client_count(), 1);
+    valid.store(false, Ordering::Release);
+    until(|| (server.manager.client_count() == 0).then_some(())).await;
+    assert_eq!(feed.subscriber_count(), 0);
+}
