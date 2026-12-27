@@ -84,26 +84,36 @@ impl TestDatabase {
     }
 
     /// Abandon `write` at each of its await points in turn. After every time, an
-    /// ordinary write must be stored and a complete `write` must succeed.
+    /// ordinary write must be stored and a complete `write` must succeed. Every
+    /// call of `write` gets a number of its own.
     async fn later_writes_are_stored<T, F>(&self, write: impl Fn(usize) -> F)
     where
         F: Future<Output = Result<T, DbError>>,
     {
-        for step in 0.. {
-            let abandoned = abandon_at(step, write(2 * step)).await;
+        let mut numbers = 0..;
+        let mut next_write = || write(numbers.next().unwrap());
+        // How often a write waits depends on how fast SQLite's thread answers. A
+        // pass that hardly waited proves little, so it is repeated.
+        for pass in 0..50 {
+            for step in 0.. {
+                let abandoned = abandon_at(step, next_write()).await;
 
-            self.an_ordinary_write_is_stored(&format!("Renamed after await point {step}"))
-                .await;
-            if let Err(error) = write(2 * step + 1).await {
-                panic!("a write failed after one was abandoned at await point {step}: {error}");
-            }
+                self.an_ordinary_write_is_stored(&format!("Renamed after await point {step} of pass {pass}"))
+                    .await;
+                if let Err(error) = next_write().await {
+                    panic!("a write failed after one was abandoned at await point {step}: {error}");
+                }
 
-            if let Some(finished) = abandoned {
-                finished.unwrap();
-                assert!(step > 2, "the write finished after {step} await points");
-                return;
+                if let Some(finished) = abandoned {
+                    finished.unwrap();
+                    if step > 2 {
+                        return;
+                    }
+                    break;
+                }
             }
         }
+        panic!("the write never waited more than twice");
     }
 }
 
