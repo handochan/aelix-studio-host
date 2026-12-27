@@ -1,6 +1,6 @@
 //! What one live binding delivers to its subscribed sockets alone. The Host
-//! reads only the envelope of a relayed notification; the payload crosses
-//! unread.
+//! reads only the envelope of a relayed notification. The payload crosses as
+//! it is, and only `children/activity` tells the Host which children run.
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use super::inbound::json as peer_json;
-use super::{EXT_FRAME_LIMIT, RelayConnection, RelayError, valid_json_bounds};
+use super::{EXT_FRAME_LIMIT, RelayConnection, RelayError, children, valid_json_bounds};
 
 const PER_SECOND: f64 = 30.0;
 const BURST: f64 = 60.0;
@@ -163,15 +163,22 @@ impl RelayConnection {
             .and_then(|payload| peer_json::value(payload));
 
         // The lock orders the frame with a replacement of the binding.
-        let session = self.session.lock().unwrap();
-        let Some(live) = &session.binding else { return true };
-        let Some(feed) = &live.feed else { return true };
+        let mut session = self.session.lock().unwrap();
+        let Some(live) = session.binding.as_mut().filter(|live| live.feed.is_some()) else {
+            return true;
+        };
         if !live.methods.notifications.iter().any(|known| known == method)
             || session_id.as_deref().is_some_and(|id| id != live.session.0.as_ref())
             || binding.as_deref().is_some_and(|id| id != live.id)
         {
             return false;
         }
+        if method == children::ACTIVITY
+            && let Some(payload) = &payload
+        {
+            live.note_activity_rows(payload);
+        }
+        let Some(feed) = &live.feed else { return true };
         match payload {
             Some(payload) => {
                 self.note_activity();

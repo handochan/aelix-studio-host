@@ -431,11 +431,14 @@ impl AcpProtocol {
         self.send_request(req, AGENT_METHOD_NAMES.session_resume).await
     }
 
-    /// Close an ACP session.
+    /// Close an ACP session. While a turn holds it, ACP refuses and the session
+    /// goes on, so its binding ends only with an accepted close.
     pub async fn close_session(&self, req: CloseSessionRequest) -> Result<CloseSessionResponse, AcpError> {
+        let session = req.session_id.clone();
+        let response = self.send_request(req, AGENT_METHOD_NAMES.session_close).await?;
         self.relay.invalidate();
-        self.transcript.set_session(req.session_id.clone(), false);
-        self.send_request(req, AGENT_METHOD_NAMES.session_close).await
+        self.transcript.set_session(session, false);
+        Ok(response)
     }
 
     /// Send a prompt to the agent in an active session.
@@ -702,6 +705,18 @@ impl AcpProtocol {
         admission: acp_relay::RelayWriteAdmission,
     ) -> Result<tokio::sync::oneshot::Receiver<Result<(), RelayError>>, RelayError> {
         self.relay.answer_question(id, call_id, option, admission)
+    }
+
+    pub(crate) fn background_work(&self) -> usize {
+        self.relay.background_work()
+    }
+
+    pub(crate) fn only_children_run(&self) -> Option<String> {
+        self.relay.only_children_run()
+    }
+
+    pub(crate) fn children_listed(&self, binding: &str, epoch: &str, running: &std::collections::HashSet<String>) {
+        self.relay.children_listed(binding, epoch, running);
     }
 
     /// When the relay last delivered something, which counts as activity of

@@ -1623,6 +1623,12 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
         self.runtime.last_activity_at().max(self.protocol.last_relayed_at())
     }
 
+    /// Running children and open questions. They keep the session open while
+    /// nobody looks at the conversation.
+    fn live_background_tasks(&self) -> usize {
+        self.protocol.background_work()
+    }
+
     fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent> {
         self.runtime.subscribe()
     }
@@ -1898,6 +1904,23 @@ impl AcpAgentManager {
         let mut cards = self.permission_router.get_confirmations();
         cards.extend(self.protocol.bound_approvals().confirmations());
         cards
+    }
+
+    /// Children still run, or a question waits, and the agent is there to go
+    /// on with it.
+    pub fn works_in_background(&self) -> bool {
+        self.protocol.is_connected() && self.protocol.background_work() > 0
+    }
+
+    /// The live binding, if only children seem to keep its session in use.
+    pub fn only_children_run(&self) -> Option<String> {
+        self.protocol.only_children_run()
+    }
+
+    /// The complete list of ACP: `running` holds the children of `epoch` that
+    /// have not ended.
+    pub fn children_listed(&self, binding: &str, epoch: &str, running: &std::collections::HashSet<String>) {
+        self.protocol.children_listed(binding, epoch, running);
     }
 
     /// Questions of the live binding for its subscribers, and whether the

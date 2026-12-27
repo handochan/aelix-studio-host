@@ -1,4 +1,5 @@
 //! Host-side ACP session relay. Feature payloads stay opaque at this boundary.
+mod children;
 mod feed;
 mod inbound;
 mod methods;
@@ -148,6 +149,7 @@ struct LiveBinding {
     feed: Option<ExtensionFeed>,
     /// In the order they arrived. Only a binding with a feed has any.
     questions: Vec<Question>,
+    children: children::Children,
 }
 
 pub(crate) struct OpenAttempt {
@@ -509,6 +511,7 @@ impl RelayConnection {
             methods,
             feed,
             questions: Vec::new(),
+            children: Default::default(),
         });
     }
 

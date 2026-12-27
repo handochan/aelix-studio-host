@@ -552,6 +552,9 @@ impl RelayConnection {
         if transcript.observe(&line) {
             return Call::Consumed;
         }
+        if self.candidate && method == "session/update" {
+            self.note_child_card(&call["params"]);
+        }
         if self.candidate
             && call.pointer("/params/update/sessionUpdate").and_then(Value::as_str) == Some("user_message_chunk")
             && !self

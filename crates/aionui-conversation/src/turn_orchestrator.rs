@@ -541,6 +541,10 @@ impl ConversationTurnOrchestrator {
                 );
             }
 
+            // A replay and an eviction both end the agent process, and its
+            // children with it.
+            let working = matches!(self.task_manager.get_task(&conv_id),
+                Some(AgentInstance::Acp(agent)) if agent.works_in_background());
             let mut recovery_outcome = attempt_result.outcome.clone();
             recovery_outcome.attempt = attempt_result.summary.clone();
             let decision = TurnRecoveryPolicy::decide(
@@ -548,7 +552,7 @@ impl ConversationTurnOrchestrator {
                 attempt_result.backend.as_deref(),
                 &recovery_outcome,
                 lifecycle,
-                replayed,
+                replayed || working,
             );
 
             match decision {
@@ -602,7 +606,12 @@ impl ConversationTurnOrchestrator {
                             .await;
                     }
 
-                    match AgentHealthPolicy::decide(attempt_result.agent_type, &attempt_result.outcome, lifecycle) {
+                    match AgentHealthPolicy::decide(
+                        attempt_result.agent_type,
+                        &attempt_result.outcome,
+                        lifecycle,
+                        working,
+                    ) {
                         AgentHealthAction::Keep => {}
                         AgentHealthAction::EvictAcpTask { .. } => {
                             self.service

@@ -155,7 +155,44 @@ pub(super) fn project(snapshot: Snapshot, conversation_id: &str) -> Result<Vec<A
             _ => return Err("unsupported_transcript_update"),
         }
     }
+    // The load that brought this snapshot started a new worker.
+    for row in &mut rows {
+        if let Content::Tool { content, status } = &mut row.content {
+            close_lost_children(content, status);
+        }
+    }
     Ok(rows.into_iter().map(|row| row.into_row(conversation_id)).collect())
+}
+
+/// A child that a card shows as running belonged to a worker that is gone.
+/// Close it as ACP does when it can still report the loss itself.
+fn close_lost_children(content: &mut Value, status: &mut &'static str) {
+    let Some(meta) = content.get_mut("_meta") else { return };
+    let mut lost = None;
+    let children = meta.pointer_mut("/aelix~1subagents/children");
+    for child in children.and_then(Value::as_array_mut).into_iter().flatten() {
+        if child["end"].is_null() && matches!(child["state"].as_str(), Some("starting" | "running")) {
+            child["state"] = json!("stopped");
+            child["end"] = json!("stopped");
+            child["currentTool"] = Value::Null;
+            lost = Some(child["id"].clone());
+        }
+    }
+    let last = &meta["aelix/child"];
+    if last.is_object() && last["end"].is_null() {
+        lost = Some(last["id"].clone());
+    }
+    let Some(id) = lost else { return };
+    meta["aelix/child"] = json!({"id":id, "epoch":last["epoch"], "seq":last["seq"], "event":"state",
+        "end":"stopped", "closedBy":"adapter"});
+    let update = &mut content["update"];
+    if update["tool_call_id"]
+        .as_str()
+        .is_some_and(|id| id.starts_with("aelix-child:"))
+    {
+        update["status"] = json!("failed");
+        *status = "error";
+    }
 }
 
 // Same RFC 7396 semantics as a live ACP tool upsert. In particular, a
@@ -248,5 +285,47 @@ mod tests {
         assert_eq!(display(2)["content"], "c");
         assert_eq!(display(3)["content"], "adapter");
         assert!(rows[3].native.is_none());
+    }
+
+    #[test]
+    fn children_of_an_earlier_worker_are_shown_as_ended() {
+        let child = |id: &str, state: &str, end: Value| {
+            let entry = json!({"id":id, "state":state, "end":end, "currentTool":null, "lastText":"so far"});
+            json!({"aelix/subagents":{"version":1,"children":[entry]},
+                "aelix/child":{"id":id, "epoch":"e", "seq":8, "event":"text"}})
+        };
+        let card = |call: &str, status: &str, meta: Value| json!({"sessionUpdate":"tool_call", "toolCallId":call, "title":"agent", "status":status, "_meta":meta});
+        let mut ended = child("sub-c", "done", json!("completed"));
+        ended["aelix/child"]["end"] = json!("completed");
+        let updates = [
+            card("call", "completed", child("sub-a", "running", Value::Null)),
+            card(
+                "aelix-child:sub-b",
+                "in_progress",
+                child("sub-b", "starting", Value::Null),
+            ),
+            card("done", "completed", ended.clone()),
+        ];
+        let frames = updates
+            .into_iter()
+            .enumerate()
+            .map(|(part, update)| replay("assistant", 1, part, "assistant", update))
+            .collect();
+        let recovered = false;
+        let rows = project(Snapshot { frames, recovered }, "conversation").unwrap();
+        let shown = |index: usize| {
+            let content: Value = serde_json::from_str(&rows[index].message.content).unwrap();
+            (content["_meta"].clone(), rows[index].message.status.clone().unwrap())
+        };
+        for (index, id, status) in [(0, "sub-a", "finish"), (1, "sub-b", "error")] {
+            let (meta, shown_status) = shown(index);
+            let entry = &meta["aelix/subagents"]["children"][0];
+            assert_eq!((&entry["state"], &entry["end"]), (&json!("stopped"), &json!("stopped")));
+            assert_eq!(entry["lastText"], "so far");
+            let closed = json!({"id":id, "epoch":"e", "seq":8, "event":"state", "end":"stopped", "closedBy":"adapter"});
+            assert_eq!(meta["aelix/child"], closed);
+            assert_eq!(shown_status, status);
+        }
+        assert_eq!(shown(2), (ended, "finish".into()));
     }
 }

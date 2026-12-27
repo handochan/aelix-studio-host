@@ -4,7 +4,7 @@ use reqwest::Method;
 
 /// A question about tool call `call`, asked by a background child or by the
 /// parent itself.
-fn question(id: &str, call: &str, child: bool) -> Value {
+pub(super) fn question(id: &str, call: &str, child: bool) -> Value {
     let mut tool = json!({"toolCallId":call,"title":"bash","kind":"execute","status":"pending",
         "rawInput":{"command":"true"}});
     if child {
@@ -15,7 +15,7 @@ fn question(id: &str, call: &str, child: bool) -> Value {
             {"optionId":"reject-once","name":"Reject","kind":"reject_once"}]}})
 }
 
-fn outcome(reply: &Value) -> (&str, &str) {
+pub(super) fn outcome(reply: &Value) -> (&str, &str) {
     let outcome = &reply["result"]["outcome"];
     (
         reply["id"].as_str().unwrap(),
@@ -23,11 +23,11 @@ fn outcome(reply: &Value) -> (&str, &str) {
     )
 }
 
-fn confirm(conversation: &Conversation, call: &str) -> String {
+pub(super) fn confirm(conversation: &Conversation, call: &str) -> String {
     format!("{}/confirmations/{call}/confirm", conversation.root)
 }
 
-fn answer(question: &Value, option: &str) -> Value {
+pub(super) fn answer(question: &Value, option: &str) -> Value {
     json!({"msg_id":question["id"],"data":option})
 }
 
@@ -227,7 +227,17 @@ async fn a_background_question_does_not_block_the_conversation() {
     assert_eq!(summary.pending_confirmations, 2);
     assert_eq!(summary.state, WaitingConfirmation);
     assert!(!summary.can_send_message);
+
+    // ACP can give up on the parent's question without a word. Once the turn
+    // is over, nobody waits for its answer.
     agent.reply(&prompt, json!({"stopReason":"end_turn"})).await;
+    assert_eq!(outcome(&agent.next().await), ("parent", "cancelled"));
+    let state = rig.host.conversations.runtime_state();
+    wait_until(|| state.active_turn_id_for(&conversation.id).is_none()).await;
+    let summary = rig.host.conversations.runtime_summary_for(&conversation.id).await;
+    assert_eq!(summary.pending_confirmations, 1);
+    assert_eq!(summary.state, Idle);
+    assert!(summary.can_send_message);
 }
 
 /// The live frame of a large question does not fit into the socket's queue.

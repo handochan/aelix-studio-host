@@ -67,6 +67,8 @@ use std::sync::RwLock;
 
 pub(crate) const MAX_SYSTEM_RESPONSE_CONTINUATIONS_PER_TURN: usize = 4;
 const ACP_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+/// How often a release that waits for children asks ACP which still run.
+const CHILDREN_CHECK: Duration = Duration::from_secs(30);
 const LEGACY_CONVERSATION_ARCHIVED_MESSAGE: &str =
     "This historical conversation can no longer be continued. Please start a new conversation.";
 const DEPRECATED_AGENT_TYPE_MESSAGE: &str = "This agent type is no longer supported for new conversations.";
@@ -4717,7 +4719,7 @@ impl ConversationService {
         // Own the departure even if the page closes or its HTTP deadline expires.
         let service = self.clone();
         let leases = Arc::clone(active_leases);
-        let view_id = view_id.to_owned();
+        let (user_id, view_id) = (user_id.to_owned(), view_id.to_owned());
         let (first_result, reply) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let id = row.id;
@@ -4745,6 +4747,7 @@ impl ConversationService {
             }
 
             let mut first_result = Some(first_result);
+            let mut checked = tokio::time::Instant::now();
             loop {
                 let result = if leases.release_pending(&id, departure) && service.is_current_release_agent(&id, &agent)
                 {
@@ -4766,6 +4769,10 @@ impl ConversationService {
                 // Recheck the pending departure and exact runtime after yielding:
                 // a new view, replacement runtime or completed operation can win.
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                if checked.elapsed() >= CHILDREN_CHECK {
+                    service.list_running_children(&user_id, &id, &agent).await;
+                    checked = tokio::time::Instant::now();
+                }
                 lifecycle = leases.lock_conversation(&id).await;
             }
         });
