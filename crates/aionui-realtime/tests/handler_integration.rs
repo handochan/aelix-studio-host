@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use aionui_api_types::WebSocketMessage;
@@ -19,8 +20,24 @@ use tokio_tungstenite::tungstenite;
 
 /// Start an axum server with the WebSocket handler and return its address.
 async fn start_server(state: WsHandlerState) -> SocketAddr {
-    let app = Router::new().route("/ws", get(ws_upgrade_handler)).with_state(state);
+    serve(Router::new().route("/ws", get(ws_upgrade_handler)).with_state(state)).await
+}
 
+/// Like `start_server`, with sockets that belong to a browser session. Storing
+/// `false` ends the session on the account while its token stays valid.
+async fn start_session_server(state: WsHandlerState) -> (SocketAddr, Arc<AtomicBool>) {
+    let session = Arc::new(AtomicBool::new(true));
+    let account = session.clone();
+    let guard =
+        aionui_common::WsSessionGuard::new(|| true, move || std::future::ready(account.load(Ordering::Acquire)));
+    let app = Router::new()
+        .route("/ws", get(ws_upgrade_handler))
+        .with_state(state)
+        .layer(axum::Extension(guard));
+    (serve(app).await, session)
+}
+
+async fn serve(app: Router) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
@@ -420,6 +437,73 @@ async fn unknown_message_routed_to_message_router() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     assert!(router.called.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn an_inbound_frame_is_handled_only_while_the_browser_session_lasts() {
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct RecordingRouter(Mutex<Vec<String>>);
+    impl MessageRouter for RecordingRouter {
+        fn route(&self, _conn_id: ConnectionId, _user_id: &str, name: &str, _data: Value) -> bool {
+            self.0.lock().unwrap().push(name.to_owned());
+            true
+        }
+    }
+
+    let router = Arc::new(RecordingRouter::default());
+    let handled = || router.0.lock().unwrap().clone();
+    let (mut state, _) = default_state();
+    state.router = router.clone();
+    let (addr, session) = start_session_server(state).await;
+    let (mut tx, mut rx) = connect_with_token(addr, "valid-token").await;
+
+    let frame = |name: &str| send_json(&json!({"name": name, "data": {}}).to_string());
+    tx.send(frame("test.before")).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while handled().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    session.store(false, Ordering::Release);
+    tx.send(frame("test.after")).await.unwrap();
+    assert_eq!(read_close(&mut rx).await, Some(1008));
+    assert_eq!(handled(), ["test.before"]);
+}
+
+#[tokio::test]
+async fn a_due_session_check_comes_before_the_next_queued_frame() {
+    let (state, manager) = default_state();
+    let (addr, session) = start_session_server(state).await;
+    let mut clients = Vec::new();
+    for _ in 0..8 {
+        clients.push(connect_with_token(addr, "valid-token").await);
+    }
+    while manager.client_count() < clients.len() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // The first frame is larger than the socket buffers, so it is still being
+    // written when the session ends and the next check falls due.
+    manager.broadcast_all(WebSocketMessage::new("test.large", json!("x".repeat(12 * 1024 * 1024))));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    manager.broadcast_all(WebSocketMessage::new("test.queued", json!({})));
+    session.store(false, Ordering::Release);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    for (_tx, rx) in &mut clients {
+        let mut names = Vec::new();
+        while let Some(Ok(tungstenite::Message::Text(text))) = rx.next().await {
+            let frame: Value = serde_json::from_str(&text).unwrap();
+            names.push(frame["name"].as_str().unwrap().to_owned());
+        }
+        names.retain(|name| name != "test.large");
+        assert_eq!(names, ["realtime.error"]);
+    }
 }
 
 #[tokio::test]
