@@ -254,7 +254,10 @@ impl RelaySession {
     pub(super) fn write_wait(&self, method: &str) -> Option<ManualStopWait> {
         if !matches!(
             method,
-            "_aelix/session/profiles/use" | "_aelix/session/selections/set" | "_aelix/session/tools/set-active"
+            "_aelix/session/profiles/use"
+                | "_aelix/session/selections/set"
+                | "_aelix/session/tools/set-active"
+                | "_aelix/session/extensions/overrides/set"
         ) {
             return None;
         }

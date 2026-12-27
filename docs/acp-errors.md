@@ -55,7 +55,7 @@ A new session names a profile only for [an assistant that has one](#assistants-w
 | ACP `-32004` kind | Exact ACP data beyond `kind` | Host before #86 with `aelix/hostBytes` | Studio-facing data |
 | --- | --- | --- | --- |
 | `profile_unavailable` | `profile`, saved profile name string | Fixed label `saved session profile` | `{"kind":"profile_unavailable","profile":"quiet"}` |
-| `profile_reselection_required` | `reason`, one of the seven strings below, and `recovery`, object with `action:"restore-original-and-reopen"` and `original` (ProfileRef or null) | Omitted | Example below |
+| `profile_reselection_required` | `reason`, one of the seven strings below, optional `detail:"undisplayable-change"` with `reason:"unanswered"` only, and `recovery`, object with `action:"restore-original-and-reopen"` and `original` (ProfileRef or null) | Omitted | Example below |
 | `restrictions_unenforceable` | `methods`, array of unique strings from `agents/use`, `tools/set_active`, `permissions/set` | Filtered the array and could keep a partial or empty list | `{"kind":"restrictions_unenforceable","methods":["agents/use","tools/set_active"]}` |
 | `runtime_control_required` | `required`, integer `1` | Kind only | `{"kind":"runtime_control_required","required":1}` |
 | `managed_extension_conflict` | No other fields | Omitted | `{"kind":"managed_extension_conflict"}` |
@@ -64,6 +64,11 @@ A new session names a profile only for [an assistant that has one](#assistants-w
 
 The seven reselection reasons are `declined`, `cancelled`, `unanswered`,
 `changed-again`, `invalid-record`, `guard-unavailable` and `outcome-unknown`.
+`detail:"undisplayable-change"` means that ACP sent no card, because its fields
+cannot describe the change or it exceeds a size limit. It comes only with
+`unanswered`, and the Host forwards it. With any other value or reason the Host
+drops the whole `data` member.
+[Refusal fields](https://github.com/handochan/aelix-acp/blob/2fca8d21b7b02635164274da3bb7e0aa159dc5cc/src/aelix_acp/runtime/manual_approval.py#L39-L43)
 The original is required and is nullable for `invalid-record`. ProfileRef has
 exactly `name`, `scope` (`bundled|user|project`) and `revision` (`sha256:`
 followed by 64 lowercase hexadecimal characters). Both the original ref name

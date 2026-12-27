@@ -207,6 +207,7 @@ impl BoundApprovals {
         let purpose = match method {
             "_aelix/session/profiles/use" => "profile-reselection",
             "_aelix/session/selections/set" => "project-file-create",
+            "_aelix/session/extensions/overrides/set" => "extension-override",
             _ => return false,
         };
         if let Some(b) = self.binding.lock().unwrap().as_mut().filter(|b| !b.opening) {
@@ -334,7 +335,10 @@ impl BoundApprovals {
         }
         let original_call = request.tool_call.tool_call_id.to_string();
         if !matches!(&rpc_id, RequestId::Str(s) if !s.is_empty() && s.len() <= 128)
-            || !matches!(tag.purpose.as_str(), "profile-reselection" | "project-file-create")
+            || !matches!(
+                tag.purpose.as_str(),
+                "profile-reselection" | "project-file-create" | "extension-override"
+            )
             || !nonce(&tag.nonce)
             || b.cards.len() >= 16
             || request.options.len() != 2
