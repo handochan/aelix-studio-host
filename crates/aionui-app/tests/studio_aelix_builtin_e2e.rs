@@ -299,6 +299,8 @@ for raw in sys.stdin:
         else:
             reply['result'] = {'sessions': [session('native-new', '새 질문', '2026-12-20T00:00:00+00:00')],
                                'nextCursor': 'next'}
+        if 'result' in reply:
+            reply['result']['_meta'] = {'aelix/nativeSessions': {'complete': not (here / 'slow-store').is_file()}}
     elif method == 'session/load':
         record([method, params['sessionId'], params['cwd'] == workspace])
         reply['result'] = {}
@@ -319,7 +321,10 @@ async fn native_sessions_are_listed_and_open_as_bound_conversations() {
     let sessions = "/api/native-sessions";
 
     let listed = host.ok(Method::GET, sessions, Value::Null).await;
-    assert_eq!(listed["supported"], true);
+    assert_eq!(
+        (&listed["supported"], &listed["partial"]),
+        (&json!(true), &json!(false))
+    );
     let rows: Vec<_> = listed["sessions"]
         .as_array()
         .unwrap()
@@ -372,14 +377,29 @@ async fn native_sessions_are_listed_and_open_as_bound_conversations() {
     host.ok(Method::DELETE, &route, Value::Null).await;
     let listed = host.ok(Method::GET, sessions, Value::Null).await;
     assert_eq!(listed["sessions"].as_array().unwrap().len(), 2);
+    let log = std::fs::read_to_string(&host.log).unwrap();
+    assert!(log.contains("Listed native Aelix sessions"));
+    for private in ["새 질문", "Older question", "terminal project"] {
+        assert!(!log.contains(private), "the log names {private}");
+    }
     host.stop().await;
 
-    for (marker, supported) in [("broken-store", None), ("old-adapter", Some(false))] {
+    for (marker, supported) in [
+        ("broken-store", None),
+        ("slow-store", Some(true)),
+        ("old-adapter", Some(false)),
+    ] {
         std::fs::write(runtime.join(marker), "").unwrap();
         let host = Host::start(root.path(), &descriptor, true).await;
         let (status, body) = host.call(Method::GET, sessions, Value::Null, None).await;
         match supported {
-            Some(supported) => assert_eq!(body["data"], json!({"supported": supported, "sessions": []})),
+            Some(supported) => {
+                assert_eq!(
+                    (&body["data"]["supported"], &body["data"]["partial"]),
+                    (&json!(supported), &json!(supported))
+                );
+                assert_eq!(body["data"]["sessions"].as_array().unwrap().is_empty(), !supported);
+            }
             None => {
                 assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
                 assert!(!body.to_string().contains(SENTINEL), "{body}");
@@ -1028,6 +1048,32 @@ async fn aelix_generic_multi_user_listener_cannot_use_or_mutate_the_operator_run
         );
         assert_eq!(override_body["code"], "FORBIDDEN");
         assert_eq!(health_body["code"], "FORBIDDEN");
+
+        // The sessions belong to the OS account that runs the host, so nobody on this listener sees them.
+        let (status, body) = host
+            .call(Method::GET, "/api/native-sessions", Value::Null, Some(&token))
+            .await;
+        assert_eq!(
+            (status, &body["data"]),
+            (
+                StatusCode::OK,
+                &json!({"supported": false, "partial": false, "sessions": []})
+            )
+        );
+        let open = json!({"session_id": "native-new"});
+        let (status, _) = host
+            .call(Method::POST, "/api/native-sessions/open", open.clone(), Some(&token))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{principal}");
+        let without_csrf = host
+            .client
+            .post(format!("{}/api/native-sessions/open", host.base))
+            .bearer_auth(&token)
+            .json(&open)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(without_csrf.status(), StatusCode::FORBIDDEN, "{principal}");
     }
     assert!(!peer.join("spawned").exists());
     host.stop().await;

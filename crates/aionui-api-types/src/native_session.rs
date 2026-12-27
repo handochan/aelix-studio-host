@@ -9,6 +9,8 @@ pub struct NativeSessionListResponse {
     /// False when no agent of this user can list its own sessions. The client
     /// then shows no entry point.
     pub supported: bool,
+    /// The list was cut off: older sessions are missing.
+    pub partial: bool,
     /// Newest first.
     pub sessions: Vec<NativeSessionResponse>,
 }

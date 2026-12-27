@@ -22,11 +22,13 @@ use crate::studio_aelix;
 
 const NATIVE_SESSIONS: &str = "aelix/nativeSessions";
 /// Newest sessions first. Older ones stay reachable in the terminal client.
-const MAX_SESSIONS: usize = 500;
+const MAX_SESSIONS: usize = 2_000;
 /// The adapter allows its own scan 60 seconds.
 const LIST_TIMEOUT: Duration = Duration::from_secs(90);
 /// Several windows can ask at once. One scan answers all of them.
 const REUSE_FOR: Duration = Duration::from_secs(5);
+/// A session picked from an older listing is looked up again: it can be gone.
+const PICK_FOR: Duration = Duration::from_secs(300);
 const CLOSE_GRACE: Duration = Duration::from_millis(500);
 
 /// A session that `session/load` can open with this ID and workspace.
@@ -39,31 +41,38 @@ pub struct NativeSession {
     pub updated_at: String,
 }
 
+/// The newest sessions of one user.
+#[derive(Debug, Clone, Default)]
+pub struct NativeSessionList {
+    pub sessions: Arc<[NativeSession]>,
+    /// Older sessions are missing: the agent ran out of time, or there are too many.
+    pub partial: bool,
+}
+
+impl NativeSessionList {
+    fn find(&self, session_id: &str) -> Option<NativeSession> {
+        self.sessions.iter().find(|session| session.id == session_id).cloned()
+    }
+}
+
 #[async_trait::async_trait]
 pub trait NativeSessionCatalog: Send + Sync {
     /// The agent that opens the listed sessions.
     fn agent_id(&self) -> &str;
 
     /// The newest sessions, or `None` when this user has no agent that lists them.
-    async fn list(&self, user_id: &str) -> Result<Option<Arc<[NativeSession]>>, AgentError>;
+    async fn list(&self, user_id: &str) -> Result<Option<NativeSessionList>, AgentError>;
 
     /// One session of this user's listing.
     async fn find(&self, user_id: &str, session_id: &str) -> Result<Option<NativeSession>, AgentError> {
-        Ok(self
-            .list(user_id)
-            .await?
-            .and_then(|sessions| pick(&sessions, session_id)))
+        Ok(self.list(user_id).await?.and_then(|listed| listed.find(session_id)))
     }
-}
-
-fn pick(sessions: &[NativeSession], session_id: &str) -> Option<NativeSession> {
-    sessions.iter().find(|session| session.id == session_id).cloned()
 }
 
 struct Listing {
     user_id: String,
     read_at: Instant,
-    sessions: Option<Arc<[NativeSession]>>,
+    listed: Option<NativeSessionList>,
 }
 
 /// Asks the builtin Aelix adapter for the sessions in the user's native store.
@@ -83,14 +92,14 @@ impl AelixSessionCatalog {
         }
     }
 
-    fn from_last<T>(&self, user_id: &str, take: impl FnOnce(&Listing) -> Option<T>) -> Option<T> {
+    fn with_last<T>(&self, user_id: &str, take: impl FnOnce(&Listing) -> Option<T>) -> Option<T> {
         let last = self.last.lock().unwrap();
         last.as_ref()
             .filter(|listing| listing.user_id == user_id)
             .and_then(take)
     }
 
-    async fn read(&self, user_id: &str) -> Result<Option<Arc<[NativeSession]>>, AgentError> {
+    async fn read(&self, user_id: &str) -> Result<Option<NativeSessionList>, AgentError> {
         let Some(launch) = self.registry.studio_aelix_launch(user_id) else {
             return Ok(None);
         };
@@ -109,14 +118,15 @@ impl AelixSessionCatalog {
         if let Err(error) = process.kill(CLOSE_GRACE).await {
             warn!(error = %error, "Native session listing could not end its agent process");
         }
-        let sessions = result.map_err(|_| AgentError::timeout("Aelix did not list its sessions in time"))??;
+        let listed = result.map_err(|_| AgentError::timeout("Aelix did not list its sessions in time"))??;
         info!(
-            supported = sessions.is_some(),
-            sessions = sessions.as_ref().map_or(0, |sessions| sessions.len()),
+            supported = listed.is_some(),
+            sessions = listed.as_ref().map_or(0, |listed| listed.sessions.len()),
+            partial = listed.as_ref().is_some_and(|listed| listed.partial),
             elapsed_ms = started.elapsed().as_millis() as u64,
             "Listed native Aelix sessions"
         );
-        Ok(sessions)
+        Ok(listed)
     }
 }
 
@@ -126,37 +136,39 @@ impl NativeSessionCatalog for AelixSessionCatalog {
         studio_aelix::AGENT_ID
     }
 
-    async fn list(&self, user_id: &str) -> Result<Option<Arc<[NativeSession]>>, AgentError> {
+    async fn list(&self, user_id: &str) -> Result<Option<NativeSessionList>, AgentError> {
         let _reading = self.reading.lock().await;
         let recent = |listing: &Listing| {
             let recent = listing.read_at.elapsed() < REUSE_FOR;
-            recent.then(|| listing.sessions.clone())
+            recent.then(|| listing.listed.clone())
         };
-        if let Some(sessions) = self.from_last(user_id, recent) {
-            return Ok(sessions);
+        if let Some(listed) = self.with_last(user_id, recent) {
+            return Ok(listed);
         }
-        let sessions = self.read(user_id).await?;
+        let listed = self.read(user_id).await?;
         *self.last.lock().unwrap() = Some(Listing {
             user_id: user_id.to_owned(),
             read_at: Instant::now(),
-            sessions: sessions.clone(),
+            listed: listed.clone(),
         });
-        Ok(sessions)
+        Ok(listed)
     }
 
-    /// The listing the user picked from is enough, however old it is: the
-    /// agent checks the session again when it loads it.
+    /// The listing the user picked from is enough. The agent checks the
+    /// session again when it loads it.
     async fn find(&self, user_id: &str, session_id: &str) -> Result<Option<NativeSession>, AgentError> {
-        let known = self.from_last(user_id, |listing| pick(listing.sessions.as_deref()?, session_id));
+        let known = self.with_last(user_id, |listing| {
+            let listed = listing.listed.as_ref()?;
+            (listing.read_at.elapsed() < PICK_FOR).then(|| listed.find(session_id))?
+        });
         if known.is_some() {
             return Ok(known);
         }
-        let sessions = self.list(user_id).await?;
-        Ok(sessions.and_then(|sessions| pick(&sessions, session_id)))
+        Ok(self.list(user_id).await?.and_then(|listed| listed.find(session_id)))
     }
 }
 
-async fn read_sessions(process: &CliAgentProcess) -> Result<Option<Arc<[NativeSession]>>, AgentError> {
+async fn read_sessions(process: &CliAgentProcess) -> Result<Option<NativeSessionList>, AgentError> {
     let (stdin, stdout) = process
         .take_stdio()
         .await
@@ -205,6 +217,12 @@ async fn read_sessions(process: &CliAgentProcess) -> Result<Option<Arc<[NativeSe
         let page = protocol
             .list_sessions(ListSessionsRequest::new().cursor(cursor.take()).meta(meta))
             .await?;
+        // Every page repeats whether the scan behind the first one read all files.
+        let partial = page
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get(NATIVE_SESSIONS))
+            .is_some_and(|scan| scan["complete"] == false);
         let read = page.sessions.len();
         sessions.extend(page.sessions.into_iter().filter_map(|session| {
             Some(NativeSession {
@@ -217,8 +235,12 @@ async fn read_sessions(process: &CliAgentProcess) -> Result<Option<Arc<[NativeSe
         }));
         sessions.truncate(MAX_SESSIONS);
         cursor = page.next_cursor;
-        if cursor.is_none() || read == 0 || sessions.len() == MAX_SESSIONS {
-            return Ok(Some(sessions.into()));
+        let full = sessions.len() == MAX_SESSIONS;
+        if cursor.is_none() || read == 0 || full {
+            return Ok(Some(NativeSessionList {
+                sessions: sessions.into(),
+                partial: partial || (full && cursor.is_some()),
+            }));
         }
     }
 }

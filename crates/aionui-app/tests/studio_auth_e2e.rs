@@ -250,6 +250,23 @@ async fn conversation_helper_retains_api_access_without_desktop_authority() {
         .await
         .unwrap();
     assert_eq!(approval.status(), StatusCode::FORBIDDEN);
+
+    // An agent process must not read the sessions of the user's terminal, or open one.
+    assert_eq!(
+        helper_get("/api/native-sessions").send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let open = host
+        .client
+        .post(format!("{}/api/native-sessions/open", host.url))
+        .header("x-aionui-runtime-token", &host.helper_token)
+        .header("x-aionui-user-id", "system_default_user")
+        .header("x-aionui-conversation-id", "fixture-conversation")
+        .json(&serde_json::json!({"session_id": "native"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(open.status(), StatusCode::FORBIDDEN);
 }
 
 #[test]

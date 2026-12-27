@@ -7,5 +7,5 @@ pub mod remote;
 
 pub use agent::AgentService;
 pub use availability::AgentAvailabilityFeedbackPort;
-pub use native_sessions::{AelixSessionCatalog, NativeSession, NativeSessionCatalog};
+pub use native_sessions::{AelixSessionCatalog, NativeSession, NativeSessionCatalog, NativeSessionList};
 pub use remote::RemoteAgentService;

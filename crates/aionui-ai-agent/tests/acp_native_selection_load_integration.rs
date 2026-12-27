@@ -89,7 +89,8 @@ for line in sys.stdin:
             else:
                 notification(sid, replay('one', 1, 'From CLI'))
                 marker = {'version': 1, 'nativeSessionId': 'native', 'leafId': 'one',
-                          'totalMessages': 2 if load_surface == 'transcript-partial' else 1, 'recovered': False}
+                          'totalMessages': 2 if load_surface == 'transcript-partial' else 1,
+                          'recovered': load_surface == 'transcript-recovered'}
                 if load_surface == 'transcript-untagged-display':
                     notification(sid, {'sessionUpdate': 'user_message_chunk', 'content': {'type': 'text', 'text': 'tail'}})
                 if load_surface in ('transcript-count-ok', 'transcript-count-extra'):
@@ -1255,6 +1256,47 @@ async fn transcript_load_applies_only_complete_success_for_a_capable_session() {
             .await
             .unwrap();
         assert_eq!(count, i64::from(applied), "{surface}");
+        AgentInstance::Acp(Arc::new(manager)).kill_and_wait(None).await;
+    }
+}
+
+/// A terminal session with a damaged line has no earlier view to protect.
+#[tokio::test]
+async fn a_replay_of_a_damaged_session_fills_only_an_empty_conversation() {
+    use aionui_db::{IConversationRepository, SqliteConversationRepository, models::MessageRow};
+
+    for has_history in [false, true] {
+        let (temp, registry, sync, db) = setup_with_db().await;
+        sync.repo()
+            .update_session_id_for_user(USER, CONVERSATION, SESSION)
+            .await
+            .unwrap();
+        let repo = Arc::new(SqliteConversationRepository::new(db.pool().clone()));
+        if has_history {
+            let earlier = MessageRow {
+                id: "earlier".into(),
+                conversation_id: CONVERSATION.into(),
+                msg_id: None,
+                r#type: "text".into(),
+                content: r#"{"content":"Earlier view"}"#.into(),
+                position: Some("left".into()),
+                status: Some("finish".into()),
+                hidden: false,
+                created_at: 20,
+                backend_turn_id: None,
+            };
+            repo.insert_message(USER, &earlier).await.unwrap();
+        }
+        let surface = "transcript-recovered";
+        let (manager, domain_rx) = build_session(temp.path(), &registry, &sync, "aelix-acp", "load.txt", surface).await;
+        let manager = manager.with_conversation_repository(Some(repo.clone()));
+        sync.attach(USER.into(), CONVERSATION.into(), domain_rx).await;
+        manager.warmup_session().await.unwrap();
+        let shown: Vec<String> = sqlx::query_scalar("SELECT json_extract(content, '$.content') FROM messages")
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(shown, [if has_history { "Earlier view" } else { "From CLI" }]);
         AgentInstance::Acp(Arc::new(manager)).kill_and_wait(None).await;
     }
 }

@@ -3,7 +3,9 @@
 use std::sync::{Arc, Mutex};
 
 use aionui_ai_agent::types::BuildTaskOptions;
-use aionui_ai_agent::{AgentError, AgentInstance, IWorkerTaskManager, NativeSession, NativeSessionCatalog};
+use aionui_ai_agent::{
+    AgentError, AgentInstance, IWorkerTaskManager, NativeSession, NativeSessionCatalog, NativeSessionList,
+};
 use aionui_api_types::{ListConversationsQuery, WebSocketMessage};
 use aionui_common::{AgentKillReason, TimestampMs};
 use aionui_conversation::skill_resolver::SkillResolver;
@@ -68,9 +70,14 @@ impl NativeSessionCatalog for Catalog {
     fn agent_id(&self) -> &str {
         "builtin-aelix"
     }
-    async fn list(&self, user_id: &str) -> Result<Option<Arc<[NativeSession]>>, AgentError> {
+    async fn list(&self, user_id: &str) -> Result<Option<NativeSessionList>, AgentError> {
         let sessions = self.0.lock().unwrap().clone();
-        Ok(sessions.filter(|_| user_id == USER_ID).map(Into::into))
+        Ok(sessions
+            .filter(|_| user_id == USER_ID)
+            .map(|sessions| NativeSessionList {
+                partial: sessions.len() == 1,
+                sessions: sessions.into(),
+            }))
     }
 }
 
@@ -157,7 +164,7 @@ async fn a_listed_session_gets_exactly_one_conversation() {
     service.with_native_session_catalog(catalog.clone());
 
     let listed = service.list_native_sessions(USER_ID).await.unwrap();
-    assert!(listed.supported);
+    assert!(listed.supported && !listed.partial);
     let rows: Vec<_> = listed
         .sessions
         .iter()
@@ -212,6 +219,9 @@ async fn a_listed_session_gets_exactly_one_conversation() {
     assert_eq!(ids().await, ["native-2"]);
     service.delete(USER_ID, &opened.id).await.unwrap();
     assert_eq!(ids().await, ["native-1", "native-2"]);
+
+    catalog.0.lock().unwrap().as_mut().unwrap().truncate(1);
+    assert!(service.list_native_sessions(USER_ID).await.unwrap().partial);
 
     let foreign = service.list_native_sessions("another-user").await.unwrap();
     assert!(!foreign.supported && foreign.sessions.is_empty());

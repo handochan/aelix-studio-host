@@ -50,10 +50,11 @@ impl ConversationService {
         let Some(listed) = listed else {
             return Ok(NativeSessionListResponse {
                 supported: false,
+                partial: false,
                 sessions: Vec::new(),
             });
         };
-        let ids: Vec<&str> = listed.iter().map(|session| session.id.as_str()).collect();
+        let ids: Vec<&str> = listed.sessions.iter().map(|session| session.id.as_str()).collect();
         let shown: HashSet<String> = self
             .acp_session_repo
             .conversations_for_sessions(user_id, &ids)
@@ -63,7 +64,9 @@ impl ConversationService {
             .collect();
         Ok(NativeSessionListResponse {
             supported: true,
+            partial: listed.partial,
             sessions: listed
+                .sessions
                 .iter()
                 .filter(|session| !shown.contains(&session.id))
                 .map(|session| NativeSessionResponse {
