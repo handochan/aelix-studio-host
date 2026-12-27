@@ -430,6 +430,34 @@ async fn a_scheduled_turn_sets_its_mode_after_the_notice_turn() {
     assert_eq!(outcome.status, ConversationAgentTurnStatus::Completed, "{outcome:?}");
 }
 
+/// ACP forks a session only while no turn holds it. The Host says so before it
+/// creates a conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_notice_turn_keeps_its_conversation_from_being_forked() {
+    let rig = Rig::start().await;
+    let conversation = rig.conversation("fork").await;
+    let (mut agent, binding) = rig.open_full(&conversation).await;
+    let (_, prompt) = rig.prompt(&conversation, &mut agent).await;
+    agent.reply(&prompt, json!({"stopReason":"end_turn"})).await;
+    rig.idle(&conversation).await;
+    let message = rig.messages(&conversation).await[0]["id"].clone();
+    let fork = async || {
+        let url = format!("{}/fork", conversation.root);
+        let request = rig.desktop(Method::POST, &url).json(&json!({"message_id":message}));
+        let response = request.send().await.unwrap();
+        (response.status(), response.text().await.unwrap())
+    };
+    let waking = rig.wake(&conversation, &binding);
+    let wake = agent.call(WAKE).await;
+    let (status, body) = fork().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("FORK_TURN_IN_FLIGHT"), "{body}");
+    agent.reply(&wake, json!({"started":true})).await;
+    read(waking.await.unwrap(), StatusCode::OK).await;
+    let (_, body) = fork().await;
+    assert!(!body.contains("FORK_TURN_IN_FLIGHT"), "{body}");
+}
+
 /// Two windows: one sends a message, and the wake of the other is faster.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_prompt_that_a_wake_overtook_goes_again() {

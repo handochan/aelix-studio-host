@@ -769,6 +769,10 @@ impl AcpProtocol {
         self.relay.take_notice_turns()
     }
 
+    pub(crate) fn runs_notice_turn(&self) -> bool {
+        self.relay.runs_notice_turn()
+    }
+
     pub(crate) fn stop_notice_turn(&self, turn_id: &str) -> bool {
         let Some(session) = self.relay.notice_session(turn_id) else {
             return false;

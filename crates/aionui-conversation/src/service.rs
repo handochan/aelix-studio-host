@@ -2859,8 +2859,11 @@ impl ConversationService {
         }
         // A turn in flight means the parent's backend session is advancing
         // right now — the snapshotted sid would race the stream (and claude's
-        // HEAD-fork point would be mid-sentence).
-        if self.runtime_state.active_turn_id_for(id).is_some() {
+        // HEAD-fork point would be mid-sentence). ACP also refuses to fork a
+        // session that a turn without a user message holds.
+        let notice_turn = matches!(self.task_manager.get_task(id),
+            Some(AgentInstance::Acp(agent)) if agent.runs_notice_turn());
+        if notice_turn || self.runtime_state.active_turn_id_for(id).is_some() {
             return Err(ConversationError::Busy {
                 reason: "FORK_TURN_IN_FLIGHT: wait for the current reply to finish before forking".into(),
             });

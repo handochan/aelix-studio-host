@@ -207,6 +207,11 @@ impl RelayConnection {
         turns > 0 || now != wakes
     }
 
+    pub(crate) fn runs_notice_turn(&self) -> bool {
+        let session = self.session.lock().unwrap();
+        session.binding.as_ref().is_some_and(|live| live.notice_turns() > 0)
+    }
+
     fn wakes(&self, sid: &SessionId) -> (usize, u64) {
         let session = self.session.lock().unwrap();
         let live = session.binding.as_ref().filter(|live| live.session == *sid);

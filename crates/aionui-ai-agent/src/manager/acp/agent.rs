@@ -1992,6 +1992,11 @@ impl AcpAgentManager {
         self.protocol.take_notice_turns()
     }
 
+    /// Whether a turn that no user message started holds the session.
+    pub fn runs_notice_turn(&self) -> bool {
+        self.protocol.runs_notice_turn()
+    }
+
     /// End the turn that an extension request started, or any if `turn_id` is
     /// empty, with the questions of the session.
     pub fn stop_notice_turn(&self, turn_id: &str) -> bool {
