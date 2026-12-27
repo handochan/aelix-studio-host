@@ -75,7 +75,7 @@ impl Rejections {
     }
 
     #[cfg(test)]
-    pub(super) fn total(&self) -> u64 {
+    pub(in crate::protocol::acp_relay) fn total(&self) -> u64 {
         self.counts.iter().map(|count| count.load(Ordering::Relaxed)).sum()
     }
 

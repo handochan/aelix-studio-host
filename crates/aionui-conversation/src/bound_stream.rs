@@ -1,4 +1,4 @@
-//! Names the live ACP binding on a conversation's stream frames.
+//! Where the stream frames of an ACP conversation go, and the binding they name.
 use std::sync::{Arc, Weak};
 
 use aionui_ai_agent::AgentInstance;
@@ -13,13 +13,26 @@ struct BoundStream {
     /// Weak, because the watcher that owns this ends with the agent.
     agent: Weak<AcpAgentManager>,
     inner: Arc<dyn EventBroadcaster>,
+    between_turns: bool,
 }
 
-pub(crate) fn for_agent(inner: &Arc<dyn EventBroadcaster>, agent: &AgentInstance) -> Arc<dyn EventBroadcaster> {
+/// For the output of a user turn, which every socket of the owner receives.
+pub(crate) fn for_turn(inner: &Arc<dyn EventBroadcaster>, agent: &AgentInstance) -> Arc<dyn EventBroadcaster> {
+    bound(inner, agent, false)
+}
+
+/// For output between turns. The subscribers of a binding receive it, or
+/// every socket of the owner if the binding cannot have any.
+pub(crate) fn between_turns(inner: &Arc<dyn EventBroadcaster>, agent: &AgentInstance) -> Arc<dyn EventBroadcaster> {
+    bound(inner, agent, true)
+}
+
+fn bound(inner: &Arc<dyn EventBroadcaster>, agent: &AgentInstance, between_turns: bool) -> Arc<dyn EventBroadcaster> {
     match agent {
         AgentInstance::Acp(agent) => Arc::new(BoundStream {
             agent: Arc::downgrade(agent),
             inner: inner.clone(),
+            between_turns,
         }),
         _ => inner.clone(),
     }
@@ -32,10 +45,16 @@ impl EventBroadcaster for BoundStream {
         let question = |frame: &Value| matches!(frame["type"].as_str(), Some("permission" | "acp_permission"));
         if event.name == "message.stream"
             && !question(&event.data)
-            && let Some(binding) = self.agent.upgrade().and_then(|agent| agent.relay_binding())
-            && let Some(frame) = event.data.as_object_mut()
+            && let Some(agent) = self.agent.upgrade()
         {
-            frame.insert("bindingId".into(), json!(binding));
+            if self.between_turns
+                && let Some(subscribers) = agent.relay_subscribers()
+            {
+                return subscribers.broadcast(event);
+            }
+            if let Some(binding) = agent.relay_binding() {
+                event.data["bindingId"] = json!(binding);
+            }
         }
         self.inner.broadcast(event);
     }

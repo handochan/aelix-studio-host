@@ -7539,7 +7539,10 @@ async fn list_confirmations_empty_when_no_agent() {
     let task_mgr: Arc<dyn IWorkerTaskManager> = Arc::new(MockTaskManager::new());
 
     let conv = svc.create("user_1", make_create_req()).await.unwrap();
-    let result = svc.list_confirmations("user_1", &conv.id, &task_mgr).await.unwrap();
+    let result = svc
+        .list_confirmations("user_1", &conv.id, true, &task_mgr)
+        .await
+        .unwrap();
     assert!(result.is_empty());
 }
 
@@ -7557,12 +7560,12 @@ async fn list_confirmations_returns_items() {
     task_mgr.insert_agent(&conv.id, agent);
 
     let result = svc
-        .list_confirmations("user_1", &conv.id, &(task_mgr as Arc<dyn IWorkerTaskManager>))
+        .list_confirmations("user_1", &conv.id, true, &(task_mgr as Arc<dyn IWorkerTaskManager>))
         .await
         .unwrap();
     assert_eq!(result.len(), 2);
-    assert_eq!(result[0].call_id, "call-1");
-    assert_eq!(result[1].call_id, "call-2");
+    assert_eq!(result[0].confirmation.call_id, "call-1");
+    assert_eq!(result[1].confirmation.call_id, "call-2");
 }
 
 #[tokio::test]
@@ -7571,7 +7574,7 @@ async fn list_confirmations_not_found() {
     let task_mgr: Arc<dyn IWorkerTaskManager> = Arc::new(MockTaskManager::new());
 
     let err = svc
-        .list_confirmations("user_1", "no-such-id", &task_mgr)
+        .list_confirmations("user_1", "no-such-id", true, &task_mgr)
         .await
         .unwrap_err();
     assert!(matches!(err, ConversationError::NotFound { .. }));
@@ -7583,7 +7586,10 @@ async fn list_confirmations_wrong_user() {
     let task_mgr: Arc<dyn IWorkerTaskManager> = Arc::new(MockTaskManager::new());
 
     let conv = svc.create("user_1", make_create_req()).await.unwrap();
-    let err = svc.list_confirmations("user_2", &conv.id, &task_mgr).await.unwrap_err();
+    let err = svc
+        .list_confirmations("user_2", &conv.id, true, &task_mgr)
+        .await
+        .unwrap_err();
     assert!(matches!(err, ConversationError::NotFound { .. }));
 }
 

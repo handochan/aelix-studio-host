@@ -24,6 +24,9 @@ const BODY_LIMIT: usize = 64 * 1024;
 pub struct AcpExtensionAdmission {
     pub owner: String,
     pub browser_session: Option<(WsSessionGuard, i64)>,
+    /// The request comes from the desktop app, or its CSRF cookie and header
+    /// match. The routes of this module refuse any other write beforehand.
+    pub csrf_checked: bool,
 }
 
 pub fn acp_extension_routes(state: ConversationRouterState) -> Router {
@@ -175,6 +178,17 @@ fn invalid_request() -> Response {
 
 fn coded(status: StatusCode, code: &'static str, message: &'static str) -> Response {
     ApiError::coded(status, code, message, None).into_response()
+}
+
+/// Whatever retired a question, a late answer gets the same error, and ACP
+/// gets nothing.
+pub(crate) fn answer_error(error: ExtensionError) -> Response {
+    match error {
+        ExtensionError::Relay(RelayError::StaleBinding | RelayError::NoLiveTask) => {
+            ApiError::BadRequest("Pending permission expired".into()).into_response()
+        }
+        error => extension_error(error),
+    }
 }
 
 pub(crate) fn extension_error(error: ExtensionError) -> Response {

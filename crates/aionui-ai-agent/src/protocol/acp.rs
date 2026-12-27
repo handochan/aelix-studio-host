@@ -76,6 +76,12 @@ fn build_legacy_set_model_params(session_id: &str, model_id: &str) -> serde_json
 /// dropped/absent response self-heals via retry.
 const CONFIG_RPC_TIMEOUT_SECS: u64 = 10;
 
+/// How long a prompt waits behind notice turns. ACP ends a turn after ten
+/// minutes itself.
+const PROMPT_HOLD: std::time::Duration = std::time::Duration::from_secs(600);
+/// ACP answers this while a turn holds the session.
+const SESSION_BUSY: i32 = -32000;
+
 /// Client identity reported in the ACP `initialize` handshake (`clientInfo`).
 ///
 /// Always send non-empty name/version: regression protection for upstream #3326.
@@ -446,11 +452,14 @@ impl AcpProtocol {
         self.send_request(req, AGENT_METHOD_NAMES.session_resume).await
     }
 
-    /// Close an ACP session.
+    /// Close an ACP session. While a turn holds it, ACP refuses and the session
+    /// goes on, so its binding ends only with an accepted close.
     pub async fn close_session(&self, req: CloseSessionRequest) -> Result<CloseSessionResponse, AcpError> {
+        let session = req.session_id.clone();
+        let response = self.send_request(req, AGENT_METHOD_NAMES.session_close).await?;
         self.relay.invalidate();
-        self.transcript.set_session(req.session_id.clone(), false);
-        self.send_request(req, AGENT_METHOD_NAMES.session_close).await
+        self.transcript.set_session(session, false);
+        Ok(response)
     }
 
     /// Send a prompt to the agent in an active session.
@@ -458,6 +467,44 @@ impl AcpProtocol {
     /// Blocks until the agent returns a `PromptResponse` (turn completed).
     /// Streaming events arrive via the `event_tx` broadcast channel.
     pub async fn prompt(
+        &self,
+        req: PromptRequest,
+        turn_id: Option<&str>,
+        hidden: Option<&CaptureGuard<'_, HiddenInputStage>>,
+        gate: &crate::types::TurnDispatch,
+    ) -> Result<Option<PromptResponse>, AcpError> {
+        if !self.relay.candidate {
+            return self.prompt_once(req, turn_id, hidden, gate).await;
+        }
+        // ACP refuses a prompt while a notice turn holds the session, before
+        // it does anything with it. So the prompt waits here, and goes again
+        // if a wake was faster.
+        let deadline = tokio::time::Instant::now() + PROMPT_HOLD;
+        loop {
+            let hold = self
+                .relay
+                .notice_turns_over(&req.session_id, deadline, || gate.is_stopped());
+            let wakes = match hold.await {
+                acp_relay::Hold::Over(wakes) => wakes,
+                acp_relay::Hold::Stopped => return Ok(None),
+                acp_relay::Hold::TooLong => {
+                    return Err(AcpError::ApplicationError {
+                        code: SESSION_BUSY,
+                        message: "Session is busy".into(),
+                        data: None,
+                    });
+                }
+            };
+            let result = self.prompt_once(req.clone(), turn_id, hidden, gate).await;
+            let refused = matches!(result, Err(AcpError::ApplicationError { code: SESSION_BUSY, .. }));
+            if !refused || !self.relay.woken_since(&req.session_id, wakes) {
+                return result;
+            }
+            info!(turn_id, "The prompt goes again after a notice turn that came first");
+        }
+    }
+
+    async fn prompt_once(
         &self,
         req: PromptRequest,
         turn_id: Option<&str>,
@@ -699,6 +746,59 @@ impl AcpProtocol {
 
     pub(crate) fn relay_unsubscribe(&self, binding: &str, conn: aionui_realtime::ConnectionId) {
         self.relay.unsubscribe(binding, conn);
+    }
+
+    pub(crate) fn relay_subscribers(&self) -> Option<acp_relay::Subscribers> {
+        self.relay.subscribers()
+    }
+
+    pub(crate) fn take_notice_turns(&self) -> Option<mpsc::UnboundedReceiver<acp_relay::NoticeTurn>> {
+        self.relay.take_notice_turns()
+    }
+
+    pub(crate) fn stop_notice_turn(&self, turn_id: &str) -> bool {
+        let Some(session) = self.relay.notice_session(turn_id) else {
+            return false;
+        };
+        self.cancel(CancelNotification::new(session));
+        self.relay.cancel_questions();
+        true
+    }
+
+    pub(crate) fn questions(&self) -> Vec<(aionui_api_types::PendingConfirmation, bool)> {
+        self.relay.questions()
+    }
+
+    pub(crate) fn cancel_questions(&self) {
+        self.relay.cancel_questions();
+    }
+
+    pub(crate) fn answer_question(
+        &self,
+        id: &str,
+        call_id: &str,
+        option: &str,
+        admission: acp_relay::RelayWriteAdmission,
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<(), RelayError>>, RelayError> {
+        self.relay.answer_question(id, call_id, option, admission)
+    }
+
+    pub(crate) fn background_work(&self) -> usize {
+        self.relay.background_work()
+    }
+
+    pub(crate) fn only_children_run(&self) -> Option<String> {
+        self.relay.only_children_run()
+    }
+
+    pub(crate) fn children_listed(&self, binding: &str, epoch: &str, running: &std::collections::HashSet<String>) {
+        self.relay.children_listed(binding, epoch, running);
+    }
+
+    /// When the relay last delivered something, which counts as activity of
+    /// an agent whose children work between turns.
+    pub(crate) fn last_relayed_at(&self) -> aionui_common::TimestampMs {
+        self.relay.last_relayed_at()
     }
 
     pub(crate) fn stop_idle_approvals(&self) -> Option<acp_relay::ManualStopWait> {
@@ -1044,9 +1144,11 @@ async fn run_sdk_background(
     let stdout = FramedRead::new(stdout, acp_relay::PeerLines::new(relay.clone()));
     let (raw_incoming, drain_stdout) = if candidate {
         let stdout = Arc::new(tokio::sync::Mutex::new(stdout));
-        let incoming = futures_util::stream::unfold(stdout.clone(), |stdout| async move {
+        let pace = acp_relay::Pace::new(relay.clone());
+        let incoming = futures_util::stream::unfold((stdout.clone(), pace), |(stdout, mut pace)| async move {
+            pace.let_sockets_send().await;
             let line = stdout.lock().await.next().await?;
-            Some((line, stdout))
+            Some((line, (stdout, pace)))
         });
         (futures_util::future::Either::Left(incoming), Some(stdout))
     } else {
@@ -1272,6 +1374,13 @@ async fn run_sdk_background(
                             "notifications": handshake_relay.offers_notifications(),
                         }),
                     );
+                    if handshake_relay.offers_notifications() {
+                        // Subscribers see and answer what has no place in the
+                        // ordinary stream.
+                        for opt_in in acp_relay::SUBSCRIBER_OPT_INS {
+                            meta.insert(opt_in.into(), serde_json::json!(true));
+                        }
+                    }
                     if handshake_relay.approvals.offered() {
                         meta.insert(super::bound_approval::META.into(), serde_json::json!({"version":1}));
                     }

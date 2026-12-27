@@ -644,6 +644,15 @@ impl ConversationRuntimeStateService {
         StopAction::Ready(agent, lease)
     }
 
+    /// Run `action` if no turn holds the conversation, and keep one from
+    /// claiming it meanwhile.
+    pub(crate) fn while_unclaimed(&self, conversation: &str, action: impl FnOnce()) {
+        let state = self.state.lock().unwrap();
+        if !state.active_turns.contains_key(conversation) {
+            action();
+        }
+    }
+
     fn check_stop_handoff(state: &ConversationRuntimeState, conversation: &str) -> Result<(), ConversationError> {
         if state.pending_stops.contains_key(conversation) {
             Err(ConversationError::Busy {

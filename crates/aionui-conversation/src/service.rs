@@ -69,6 +69,8 @@ use std::sync::RwLock;
 
 pub(crate) const MAX_SYSTEM_RESPONSE_CONTINUATIONS_PER_TURN: usize = 4;
 const ACP_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+/// How often a release that waits for children asks ACP which still run.
+const CHILDREN_CHECK: Duration = Duration::from_secs(30);
 const LEGACY_CONVERSATION_ARCHIVED_MESSAGE: &str =
     "This historical conversation can no longer be continued. Please start a new conversation.";
 const DEPRECATED_AGENT_TYPE_MESSAGE: &str = "This agent type is no longer supported for new conversations.";
@@ -743,14 +745,33 @@ impl ConversationService {
             conversation_id: conversation_id.to_owned(),
             user_id: user_id.to_owned(),
             repo: self.conversation_repo.clone(),
-            broadcaster: crate::bound_stream::for_agent(&self.broadcaster, agent),
+            broadcaster: crate::bound_stream::between_turns(&self.broadcaster, agent),
             persistence: self.runtime_persistence(),
             runtime_state: Arc::clone(&self.runtime_state),
             title_only,
             pending_started_ttl: crate::background_stream::PENDING_STARTED_TTL,
         };
+        let notices = match agent {
+            AgentInstance::Acp(acp) => acp.take_notice_turns(),
+            _ => None,
+        };
+        let writer = crate::notice_turns::NoticeWriter {
+            conversation_id: conversation_id.to_owned(),
+            user_id: user_id.to_owned(),
+            repo: self.conversation_repo.clone(),
+            broadcaster: self.broadcaster.clone(),
+            persistence: self.runtime_persistence(),
+            runtime_state: Arc::clone(&self.runtime_state),
+        };
         let rx = agent.subscribe();
-        let join = tokio::spawn(watcher.run(rx));
+        let join = tokio::spawn(async move {
+            let notices = async {
+                if let Some(notices) = notices {
+                    writer.run(notices).await;
+                }
+            };
+            tokio::join!(watcher.run(rx), notices);
+        });
         map.insert(
             conversation_id.to_owned(),
             crate::background_stream::BackgroundWatcherHandle { instance_ptr, join },
@@ -853,7 +874,14 @@ impl ConversationService {
         let agent = self.task_manager.get_task(conversation_id);
         let has_task = agent.is_some();
         let task_status = agent.as_ref().and_then(|agent| agent.status());
-        let pending_confirmations = agent.as_ref().map(|agent| agent.get_confirmations().len()).unwrap_or(0);
+        let ordinary = agent.as_ref().map(|agent| agent.get_confirmations().len()).unwrap_or(0);
+        let questions = match agent.as_ref() {
+            Some(AgentInstance::Acp(acp)) => acp.questions(),
+            _ => Vec::new(),
+        };
+        // A background child can ask while the conversation is idle. That
+        // must not keep the operator from sending the next message.
+        let blocking = ordinary + questions.iter().filter(|(_, in_turn)| *in_turn).count();
         // `supports_midturn_delivery` is a STATIC property of the backend TYPE:
         // a live agent reads it from its capabilities (authoritative), and
         // without one it MUST come from the conversation's backend identity —
@@ -869,9 +897,10 @@ impl ConversationService {
             conversation_id,
             task_status,
             has_task,
-            pending_confirmations,
+            blocking,
             supports_midturn_delivery,
         );
+        summary.pending_confirmations = ordinary + questions.len();
         // After an unconfirmed protected Stop the binding refuses prompts
         // until Restart replaces it. Do not advertise a Send that would fail.
         if agent.as_ref().is_some_and(AgentInstance::refuses_prompts) {
@@ -3703,11 +3732,14 @@ impl ConversationService {
 // ── Confirmation System ─────────────────────────────────────────────
 
 impl ConversationService {
-    /// Get the list of pending confirmations for a conversation.
+    /// Get the list of pending confirmations for a conversation. Questions of
+    /// a subscribed binding appear only with `questions`, which takes the
+    /// admission of the protected listener.
     pub async fn list_confirmations(
         &self,
         user_id: &str,
         conversation_id: &str,
+        questions: bool,
         task_manager: &Arc<dyn IWorkerTaskManager>,
     ) -> Result<ConfirmationListResponse, ConversationError> {
         self.conversation_repo
@@ -3719,8 +3751,14 @@ impl ConversationService {
 
         let mut cards = Vec::new();
         task_manager.visit_approval_task(conversation_id, &mut |agent, _opening| {
-            if !matches!(agent, AgentInstance::Acp(a) if !a.relay_owned_by(user_id)) {
-                cards = agent.get_confirmations();
+            if matches!(agent, AgentInstance::Acp(acp) if !acp.relay_owned_by(user_id)) {
+                return;
+            }
+            cards = agent.get_confirmations().into_iter().map(Into::into).collect();
+            if let AgentInstance::Acp(acp) = agent
+                && questions
+            {
+                cards.extend(acp.questions().into_iter().map(|(row, _)| row));
             }
         });
         Ok(cards)
@@ -4797,6 +4835,9 @@ impl ConversationService {
                 });
             }
             StopAction::Idle | StopAction::Unmatched => {
+                if idle_wait.is_none() && cause == TurnCancelCause::UserRequested {
+                    self.stop_notice_turn(user_id, conversation_id, turn_id);
+                }
                 if let Some(receipt) = idle_wait {
                     receipt.wait().await.map_err(|reason| {
                         warn!(
@@ -4856,6 +4897,22 @@ impl ConversationService {
         Ok(CancelConversationResponse {
             runtime: self.runtime_summary_for(conversation_id).await,
         })
+    }
+
+    /// A turn that an extension request started has no claim, so Stop reaches
+    /// it here. A user turn waiting behind it has one, and its own Stop ends
+    /// both. The lock keeps a new claim from getting this cancel.
+    fn stop_notice_turn(&self, user_id: &str, conversation_id: &str, turn_id: &str) {
+        self.runtime_state.while_unclaimed(conversation_id, || {
+            self.task_manager.visit_task(conversation_id, &mut |agent| {
+                if let AgentInstance::Acp(agent) = agent
+                    && agent.relay_owned_by(user_id)
+                    && agent.stop_notice_turn(turn_id)
+                {
+                    info!(conversation_id, turn_id, "Stop sent for a turn without a user message");
+                }
+            });
+        });
     }
 
     pub async fn renew_active_lease(
@@ -4943,7 +5000,7 @@ impl ConversationService {
         // Own the departure even if the page closes or its HTTP deadline expires.
         let service = self.clone();
         let leases = Arc::clone(active_leases);
-        let view_id = view_id.to_owned();
+        let (user_id, view_id) = (user_id.to_owned(), view_id.to_owned());
         let (first_result, reply) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let id = row.id;
@@ -4971,6 +5028,7 @@ impl ConversationService {
             }
 
             let mut first_result = Some(first_result);
+            let mut checked = tokio::time::Instant::now();
             loop {
                 let result = if leases.release_pending(&id, departure) && service.is_current_release_agent(&id, &agent)
                 {
@@ -4992,6 +5050,10 @@ impl ConversationService {
                 // Recheck the pending departure and exact runtime after yielding:
                 // a new view, replacement runtime or completed operation can win.
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                if checked.elapsed() >= CHILDREN_CHECK {
+                    service.list_running_children(&user_id, &id, &agent).await;
+                    checked = tokio::time::Instant::now();
+                }
                 lifecycle = leases.lock_conversation(&id).await;
             }
         });

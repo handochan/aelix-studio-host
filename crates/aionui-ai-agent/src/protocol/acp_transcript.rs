@@ -293,6 +293,8 @@ impl<'a, T> CaptureGuard<'a, T> {
         let (id, sent) = send();
         if let Some(request) = staged.as_deref_mut().and_then(Option::as_mut) {
             request.id = Some(serde_json::to_value(id).expect("ACP request ID serializes"));
+            // A refused prompt can go again under a new ID.
+            request.sealed = false;
         }
         sent
     }

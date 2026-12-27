@@ -24,6 +24,9 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 const TRANSCRIPT_SETTLED: &str = "_aelix/transcript/settled";
+/// A waiting notice, from an ACP whose binding has no relayed form for it. The
+/// Host shows none.
+const DIRECT_NOTICE: &str = "_aelix/notice";
 /// Host-built stand-in for a peer request to a Host method whose params
 /// failed admission. A Host SDK handler answers it with `-32602` and no data.
 pub(crate) const INVALID_PARAMS_STUB: &str = "_aelix/session/invalid_params";
@@ -360,6 +363,11 @@ impl RelayConnection {
             return Err(Rejection::Envelope);
         };
         let version_ok = version == Some("2.0");
+        let answered = fields.contains_key("error") != fields.contains_key("result");
+        if version_ok && answered && !self.extension_pending(&id) && self.end_origin(&id) {
+            // The HTTP request has timed out. The turn it started ends here.
+            return Ok(None);
+        }
         match (fields.get("error"), fields.get("result")) {
             (Some(error), None) => {
                 let error = error
@@ -528,14 +536,29 @@ impl RelayConnection {
             }
             return rejected();
         }
+        if self.candidate && method == DIRECT_NOTICE && id.is_none() {
+            return Call::Consumed;
+        }
         let Some(params) = call_params(method, id.is_some(), params) else {
             return rejected();
         };
         if method == "$/cancel_request"
             && let Ok(request) = serde_json::from_value::<RequestId>(params["requestId"].clone())
         {
-            // The peer withdrew its request; a manual card for it goes too.
+            // The peer withdrew its request; a manual card or a question of
+            // the live binding goes too. The SDK never saw the latter.
             self.approvals.withdraw(&request);
+            if self.withdraw_question(&request) {
+                return Call::Consumed;
+            }
+        }
+        if self.candidate
+            && method == "session/request_permission"
+            && id
+                .as_ref()
+                .is_some_and(|id| self.admit_question(id, &params, raw.len()))
+        {
+            return Call::Consumed;
         }
         let mut call = json!({"jsonrpc":"2.0", "method":method, "params":params});
         if let Some(id) = id {
@@ -544,6 +567,19 @@ impl RelayConnection {
         let line = call.to_string();
         if transcript.observe(&line) {
             return Call::Consumed;
+        }
+        if self.candidate && method == "session/update" {
+            self.note_child_card(&call["params"]);
+        }
+        if self.candidate
+            && method == "session/update"
+            && let Some(delivered) = self.scoped_output(&call["params"])
+        {
+            return if delivered {
+                Call::Consumed
+            } else {
+                Call::Rejected { reply: None }
+            };
         }
         if self.candidate
             && call.pointer("/params/update/sessionUpdate").and_then(Value::as_str) == Some("user_message_chunk")
@@ -621,11 +657,9 @@ impl RelayConnection {
     }
 
     fn extension_pending(&self, id: &RequestId) -> bool {
-        self.wire
-            .lock()
-            .unwrap()
-            .get(id)
-            .is_some_and(|r| r.started.load(std::sync::atomic::Ordering::Acquire))
+        self.wire.lock().unwrap().get(id).is_some_and(|r| {
+            r.started.load(std::sync::atomic::Ordering::Acquire) && r.deadline > tokio::time::Instant::now()
+        })
     }
 
     fn finish_extension(&self, id: &RequestId, result: Result<Value, RelayError>) -> Option<IncomingFrame> {
@@ -640,6 +674,8 @@ impl RelayConnection {
             wire.remove(id)?
         };
         self.extension_retired(id, &result);
+        // The turn ends before its caller learns the result.
+        self.end_origin(id);
         let _ = request.reply.send(result);
         Some(IncomingFrame::Sdk(sdk_ack(id)))
     }

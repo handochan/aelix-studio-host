@@ -164,7 +164,7 @@ impl RelayConnection {
                 .to_string()
                 + "\n",
             request_id: None,
-            manual: None,
+            answer: None,
             idle_cancel: Some(IdleCancelFrame {
                 id: cancel_id.clone(),
                 retired: session.binding_generation.subscribe(),

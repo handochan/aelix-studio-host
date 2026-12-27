@@ -1660,7 +1660,13 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
     }
 
     fn last_activity_at(&self) -> TimestampMs {
-        self.runtime.last_activity_at()
+        self.runtime.last_activity_at().max(self.protocol.last_relayed_at())
+    }
+
+    /// Running children and open questions. They keep the session open while
+    /// nobody looks at the conversation.
+    fn live_background_tasks(&self) -> usize {
+        self.protocol.background_work()
     }
 
     fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent> {
@@ -1783,6 +1789,7 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
     #[tracing::instrument(skip_all, fields(conversation_id = %self.params.conversation_id))]
     async fn cancel(&self) -> Result<(), AgentError> {
         self.stop_bound_approvals();
+        self.protocol.cancel_questions();
         info!("Cancelling ACP session");
         let session_id = self.session.read().await.session_id().map(ToOwned::to_owned);
         if let Some(sid) = &session_id {
@@ -1937,6 +1944,60 @@ impl AcpAgentManager {
         let mut cards = self.permission_router.get_confirmations();
         cards.extend(self.protocol.bound_approvals().confirmations());
         cards
+    }
+
+    /// The subscribers of the live binding, if it can have any.
+    pub fn relay_subscribers(&self) -> Option<crate::protocol::acp_relay::Subscribers> {
+        self.protocol.relay_subscribers()
+    }
+
+    /// The turns that extension requests start. Only the first caller gets
+    /// them.
+    pub fn take_notice_turns(&self) -> Option<mpsc::UnboundedReceiver<crate::protocol::acp_relay::NoticeTurn>> {
+        self.protocol.take_notice_turns()
+    }
+
+    /// End the turn that an extension request started, or any if `turn_id` is
+    /// empty, with the questions of the session.
+    pub fn stop_notice_turn(&self, turn_id: &str) -> bool {
+        self.protocol.stop_notice_turn(turn_id)
+    }
+
+    /// Children still run, or a question waits, and the agent is there to go
+    /// on with it.
+    pub fn works_in_background(&self) -> bool {
+        self.protocol.is_connected() && self.protocol.background_work() > 0
+    }
+
+    /// The live binding, if only children seem to keep its session in use.
+    pub fn only_children_run(&self) -> Option<String> {
+        self.protocol.only_children_run()
+    }
+
+    /// The complete list of ACP: `running` holds the children of `epoch` that
+    /// have not ended.
+    pub fn children_listed(&self, binding: &str, epoch: &str, running: &std::collections::HashSet<String>) {
+        self.protocol.children_listed(binding, epoch, running);
+    }
+
+    /// Questions of the live binding for its subscribers, and whether the
+    /// running prompt waits for each of them.
+    pub fn questions(&self) -> Vec<(aionui_api_types::PendingConfirmation, bool)> {
+        self.protocol.questions()
+    }
+
+    pub fn answer_question(
+        &self,
+        id: &str,
+        call_id: &str,
+        data: &Value,
+        admission: crate::protocol::acp_relay::RelayWriteAdmission,
+    ) -> Result<
+        tokio::sync::oneshot::Receiver<Result<(), crate::protocol::acp_relay::RelayError>>,
+        crate::protocol::acp_relay::RelayError,
+    > {
+        let option = confirm_option_id(data).ok_or(crate::protocol::acp_relay::RelayError::StaleBinding)?;
+        self.protocol.answer_question(id, call_id, &option, admission)
     }
 
     pub(crate) fn disable_bound_approvals(&self) {

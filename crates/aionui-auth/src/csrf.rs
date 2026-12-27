@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
-use axum::http::{HeaderValue, Method, header};
+use axum::http::{HeaderMap, HeaderValue, Method, header};
 use axum::middleware::Next;
 use axum::response::Response;
 
@@ -64,21 +64,8 @@ pub async fn csrf_middleware(
         || is_antigravity_hook
         || is_runtime_token_request;
 
-    if needs_validation && !is_exempt {
-        let header_token = request
-            .headers()
-            .get(CSRF_HEADER_NAME)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_owned());
-
-        match (&csrf_cookie, header_token) {
-            (Some(cookie), Some(ref hdr)) if !cookie.is_empty() && cookie == hdr => {
-                // Valid: cookie and header match
-            }
-            _ => {
-                return Err(ApiError::CsrfInvalid("CSRF token validation failed".into()));
-            }
-        }
+    if needs_validation && !is_exempt && !csrf_token_matches(request.headers()) {
+        return Err(ApiError::CsrfInvalid("CSRF token validation failed".into()));
     }
 
     let mut response = next.run(request).await;
@@ -93,6 +80,13 @@ pub async fn csrf_middleware(
     }
 
     Ok(response)
+}
+
+/// Whether the request repeats the token of its CSRF cookie in the header.
+pub fn csrf_token_matches(headers: &HeaderMap) -> bool {
+    let cookie = extract_cookie_value(headers, CSRF_COOKIE_NAME).filter(|cookie| !cookie.is_empty());
+    let header = headers.get(CSRF_HEADER_NAME).and_then(|value| value.to_str().ok());
+    cookie.is_some() && cookie.as_deref() == header
 }
 
 /// Generate a cryptographically random 32-byte CSRF token as a hex string.
