@@ -3,6 +3,7 @@ use std::{
     future::{Future, poll_fn},
     pin::Pin,
     task::Poll,
+    time::Duration,
 };
 
 use aionui_api_types::WebSocketMessage;
@@ -145,12 +146,14 @@ async fn send_loop(
     mut sender: WsSender,
     session: Option<WsSessionGuard>,
 ) {
-    let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let aborted = scoped.aborted();
     tokio::pin!(aborted);
     // Neither queue may starve the other on a slow link.
     let mut scoped_next = true;
+    // A write that ends drops the session check that ran beside it.
+    let mut unchecked = false;
     loop {
         let outgoing = tokio::select! {
             biased;
@@ -158,7 +161,12 @@ async fn send_loop(
                 warn!(%conn_id, "closing a socket that cannot take a resync notice");
                 break;
             }
-            _ = interval.tick(), if session.is_some() => {
+            () = async {
+                if !unchecked {
+                    interval.tick().await;
+                }
+            }, if session.is_some() => {
+                unchecked = false;
                 if let Some(guard) = &session
                     && !guard.recheck().await
                 {
@@ -187,7 +195,7 @@ async fn send_loop(
                 warn!(%conn_id, "closing a stalled socket that cannot take a resync notice");
                 break;
             }
-            () = session_ended(&mut interval, session.as_ref()) => {
+            () = session_ended(&mut interval, &mut unchecked, session.as_ref()) => {
                 // Its error cannot follow a frame that is still on its way.
                 info!(%conn_id, "closing a stalled socket whose session ended");
                 break;
@@ -209,16 +217,19 @@ async fn send_loop(
     }
 }
 
-/// Resolves once a browser session is no longer valid.
-async fn session_ended(interval: &mut tokio::time::Interval, session: Option<&WsSessionGuard>) {
+/// Resolves once a browser session is no longer valid. If this is dropped
+/// during a check, `unchecked` stays set.
+async fn session_ended(interval: &mut tokio::time::Interval, unchecked: &mut bool, session: Option<&WsSessionGuard>) {
     let Some(session) = session else {
         return std::future::pending().await;
     };
     loop {
         interval.tick().await;
+        *unchecked = true;
         if !session.recheck().await {
             return;
         }
+        *unchecked = false;
     }
 }
 
@@ -242,8 +253,8 @@ async fn send_outbound(sender: &mut WsSender, outbound: WsOutbound) -> Result<()
 /// Send one scoped frame. The hand-off runs under the token issuer's
 /// revocation fence and the queue's lock, so a logout, a closed binding or an
 /// unsubscribe comes either before it, and the frame is never sent, or after
-/// it. Each write to the socket runs under the fence as well: a frame that a
-/// client has not read completely by a logout never arrives whole.
+/// it. Each write to the socket runs under the fence as well, so an ended
+/// session stops a frame that is still being written.
 async fn send_scoped(
     sender: &mut WsSender,
     scoped: &ScopedQueue,
@@ -268,16 +279,23 @@ async fn send_scoped(
     .await
 }
 
-async fn close_expired_session(sender: &mut WsSender) {
-    if let Ok(text) = serde_json::to_string(&RealtimeError::AuthExpired.into_event()) {
-        let _ = sender.send(Message::Text(text.into())).await;
-    }
-    let _ = sender
-        .send(Message::Close(Some(CloseFrame {
-            code: WebSocketCloseCode::PolicyViolation.as_u16(),
-            reason: "session expired".into(),
-        })))
-        .await;
+/// How long a client may take to receive the notice of its ended session.
+const CLOSE_LIMIT: Duration = Duration::from_secs(5);
+
+async fn close_expired_session(sender: &mut (impl Sink<Message> + Unpin)) {
+    let notice = async {
+        if let Ok(text) = serde_json::to_string(&RealtimeError::AuthExpired.into_event()) {
+            let _ = sender.send(Message::Text(text.into())).await;
+        }
+        let _ = sender
+            .send(Message::Close(Some(CloseFrame {
+                code: WebSocketCloseCode::PolicyViolation.as_u16(),
+                reason: "session expired".into(),
+            })))
+            .await;
+    };
+    // The connection ends with or without it.
+    let _ = tokio::time::timeout(CLOSE_LIMIT, notice).await;
 }
 
 // -------------------------------------------------------------------
@@ -410,6 +428,17 @@ mod tests {
             token_user_resolver: Arc::new(|_| Box::pin(async { Some("system_default_user".into()) })),
             token_extractor: Arc::new(|_| None),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_notice_of_an_ended_session_has_a_time_limit() {
+        // A client that takes nothing.
+        let mut sink = Box::pin(futures_util::sink::unfold((), |(), _: Message| {
+            std::future::pending::<Result<(), axum::Error>>()
+        }));
+        tokio::time::timeout(2 * CLOSE_LIMIT, close_expired_session(&mut sink))
+            .await
+            .expect("the connection stays open");
     }
 
     fn assert_invalid_message_error(text: &str) {
