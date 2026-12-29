@@ -848,6 +848,24 @@ fn pause_cancels_running_batch_and_retains_queued_work() {
     assert_eq!(coordinator.slot_snapshot("lead-1").unwrap().queued_background_count, 1);
 }
 
+/// The slot's loop can see a notice in the mailbox before its enqueue commits.
+/// Counting that row twice would let the batch fail its reread forever.
+#[test]
+fn message_with_two_intents_is_claimed_once() {
+    let coordinator = coordinator();
+    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+    coordinator.reconcile_mailbox("lead-1", &["notice".into()], TeamRunTargetRole::Lead);
+    enqueue(&coordinator, WorkSource::InterruptedNotification, "notice");
+
+    let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
+        panic!("the notice must be claimable");
+    };
+    assert_eq!(batch.intent_ids.len(), 2);
+    assert_eq!(batch.mailbox_message_ids, vec!["notice"]);
+    assert_eq!(coordinator.complete_batch(&batch), CommitResult::Committed);
+    assert_eq!(coordinator.next("lead-1"), ReconcileDecision::Quiescent);
+}
+
 #[test]
 fn pause_queued_only_slot_publishes_paused_snapshot() {
     let (coordinator, recorder) = coordinator_with_recorder();

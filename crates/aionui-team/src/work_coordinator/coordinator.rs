@@ -550,7 +550,11 @@ impl SlotWorkCoordinator {
                 batch_id: batch_id.clone(),
                 operation_id,
             };
-            if let Some(message_id) = &intent.mailbox_message_id {
+            // The mailbox snapshot can see a row before its enqueue commits. Two
+            // intents then stand for one message.
+            if let Some(message_id) = &intent.mailbox_message_id
+                && !mailbox_message_ids.contains(message_id)
+            {
                 mailbox_message_ids.push(message_id.clone());
             }
             if let Some(team_run_id) = &intent.team_run_id
