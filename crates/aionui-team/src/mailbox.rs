@@ -168,6 +168,23 @@ impl Mailbox {
 
     /// Runtime-only cancel helper: mark currently unread mailbox rows as read
     /// for the provided agents so a cancelled run does not consume them later.
+    /// Records that an agent gets these messages now. The window hears of them
+    /// at the end of the turn, through [`Self::mark_read_batch`].
+    pub async fn mark_delivered(&self, team_id: &str, ids: &[String]) -> Result<(), TeamError> {
+        Ok(self.repo.mark_delivered(&self.user_id, team_id, ids).await?)
+    }
+
+    /// The agent has not got these messages after all: they are unread again.
+    pub async fn mark_undelivered(&self, team_id: &str, ids: &[String]) -> Result<(), TeamError> {
+        Ok(self.repo.mark_undelivered(&self.user_id, team_id, ids).await?)
+    }
+
+    /// Messages that were delivered and whose turn has not ended.
+    pub async fn list_delivered(&self, team_id: &str) -> Result<Vec<MailboxMessage>, TeamError> {
+        let rows = self.repo.list_delivered(&self.user_id, team_id).await?;
+        Ok(rows.iter().filter_map(MailboxMessage::from_row).collect())
+    }
+
     pub async fn mark_all_unread_for_agents_read(
         &self,
         team_id: &str,

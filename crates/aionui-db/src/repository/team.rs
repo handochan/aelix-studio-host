@@ -111,6 +111,17 @@ pub trait ITeamRepository: Send + Sync {
     /// Marks the given message IDs as read. IDs that don't exist are silently ignored.
     async fn mark_read_batch(&self, user_id: &str, team_id: &str, ids: &[String]) -> Result<(), DbError>;
 
+    /// Records that an agent gets these unread messages now. They are not unread
+    /// any more, so nobody delivers them again if the app ends before the turn.
+    async fn mark_delivered(&self, user_id: &str, team_id: &str, ids: &[String]) -> Result<(), DbError>;
+
+    /// Takes `mark_delivered` back, because the agent has not got them after all.
+    /// Messages that are read stay read.
+    async fn mark_undelivered(&self, user_id: &str, team_id: &str, ids: &[String]) -> Result<(), DbError>;
+
+    /// Returns the messages that were delivered and whose turn has not ended.
+    async fn list_delivered(&self, user_id: &str, team_id: &str) -> Result<Vec<MailboxMessageRow>, DbError>;
+
     /// Returns message history for an agent, optionally limited.
     /// Messages are ordered by `created_at` ascending.
     async fn get_history(

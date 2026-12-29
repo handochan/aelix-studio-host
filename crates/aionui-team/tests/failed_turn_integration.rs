@@ -21,7 +21,7 @@ async fn message_of_a_failed_turn_is_not_delivered_again() {
             let mut stage = Stage::new().await;
             let (failed, turn) = stage.work_on(slot_id, "run the command").await;
             turn.fail(input);
-            stage.wait_until_read(slot_id, &failed).await;
+            stage.wait_until_read(&failed).await;
             stage.expect_quiet(slot_id).await;
             assert_eq!(stage.read_events(&failed), 1, "the window hears of it once");
 
@@ -44,7 +44,7 @@ async fn message_of_a_failed_turn_stays_over_after_a_restart() {
         let mut stage = Stage::create(init_database(&path).await.unwrap()).await;
         let (failed, turn) = stage.work_on(slot_id, "run the command").await;
         turn.fail(AgentTurnInput::Kept);
-        stage.wait_until_read(slot_id, &failed).await;
+        stage.wait_until_read(&failed).await;
         stage.session.stop();
         stage.db.close().await;
 
@@ -97,7 +97,7 @@ async fn three_failed_turns_in_a_row_pause_the_agent() {
         } else {
             turn.complete();
         }
-        stage.wait_until_read(MEMBER, &message).await;
+        stage.wait_until_read(&message).await;
     }
     let from_lead = stage.leave_in_mailbox(MEMBER, "try it again").await;
     stage.session.event_loops().notify(MEMBER);
@@ -126,15 +126,15 @@ async fn message_that_the_agent_never_got_is_tried_three_times() {
         .send_message_to_agent(MEMBER, "run the command", Some(files.clone()));
     let refused = sent.await.unwrap().message_id;
     for attempt in 1..=3 {
-        assert!(stage.unread(MEMBER).await.contains(&refused), "attempt {attempt}");
         let mut turn = stage.turn(MEMBER).await;
+        assert_eq!(stage.unread(MEMBER).await, from_ref(&refused), "attempt {attempt}");
         assert_eq!(turn.message_ids, from_ref(&refused));
         assert_eq!(turn.files, files);
         assert!(turn.content.contains(RULES), "the agent has none yet");
         turn.run().await;
         turn.fail(AgentTurnInput::Undelivered);
     }
-    stage.wait_until_read(MEMBER, &refused).await;
+    stage.wait_until_read(&refused).await;
     stage.expect_quiet(MEMBER).await;
     assert_eq!(stage.read_events(&refused), 1);
 
@@ -149,26 +149,91 @@ async fn message_that_the_agent_never_got_is_tried_three_times() {
 /// that has ended is not run again and again because of that.
 #[tokio::test(flavor = "multi_thread")]
 async fn message_that_cannot_be_marked_read_is_not_delivered_again() {
-    for fails in [false, true] {
+    for (from_the_start, fails) in [(true, false), (true, true), (false, false), (false, true)] {
         let mut stage = Stage::new().await;
-        let (done, turn) = stage.work_on(MEMBER, "run the command").await;
         let refuse_marks = "CREATE TRIGGER refuse_marks BEFORE UPDATE ON mailbox \
                             BEGIN SELECT RAISE(ABORT, 'forced failure'); END";
-        sqlx::query(refuse_marks).execute(stage.db.pool()).await.unwrap();
+        if from_the_start {
+            sqlx::query(refuse_marks).execute(stage.db.pool()).await.unwrap();
+        }
+        let (done, turn) = stage.work_on(MEMBER, "run the command").await;
+        if !from_the_start {
+            sqlx::query(refuse_marks).execute(stage.db.pool()).await.unwrap();
+        }
         if fails {
             turn.fail(AgentTurnInput::Kept);
         } else {
             turn.complete();
         }
         stage.expect_quiet(MEMBER).await;
-        assert_eq!(stage.unread(MEMBER).await, from_ref(&done));
+        assert_eq!(stage.read_state(&done).await, if from_the_start { 0 } else { 2 });
 
         let accept_marks = "DROP TRIGGER refuse_marks";
         sqlx::query(accept_marks).execute(stage.db.pool()).await.unwrap();
         let next = stage.send(MEMBER, "something else").await;
         stage.expect_turn(MEMBER, &[&next]).await;
-        stage.wait_until_read(MEMBER, &done).await;
+        stage.wait_until_read(&done).await;
         assert_eq!(stage.read_events(&done), 1);
         stage.session.stop();
     }
+}
+
+/// The Host is killed, or the user signs out, in the middle of the work.
+/// Nothing is written at that moment. Only what has not begun goes on by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_in_work_are_over_when_the_session_is_interrupted() {
+    for slot_id in [LEAD, MEMBER] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("host.db");
+        let mut stage = Stage::create(init_database(&path).await.unwrap()).await;
+        let (working, _turn) = stage.work_on(slot_id, "run the command").await;
+        assert_eq!(stage.read_state(&working).await, 2);
+        assert_eq!(stage.read_events(&working), 0);
+        let waiting = stage.send(slot_id, "then this").await;
+        stage.session.stop();
+        stage.db.close().await;
+
+        let mut stage = Stage::open(init_database(&path).await.unwrap()).await;
+        assert_eq!(stage.read_state(&working).await, 1);
+        assert_eq!(stage.read_events(&working), 1);
+        stage.session.event_loops().notify(slot_id);
+        stage.expect_turn(slot_id, &[&waiting]).await;
+        stage.expect_quiet(slot_id).await;
+        if slot_id == MEMBER {
+            stage.session.event_loops().notify(LEAD);
+            let is_told = |notices: &str| notices.contains("[idle_notification]: idle") && notices.contains(TOLD);
+            let notices = stage.notices_until(is_told).await;
+            let interrupted = "Teammate worker-1 was working on 1 message(s) when the team session was interrupted.";
+            assert_eq!(notices.matches(interrupted).count(), 1);
+        } else {
+            assert!(stage.unread(LEAD).await.is_empty(), "the user sees the lead's own chat");
+        }
+        stage.session.stop();
+        stage.db.close().await;
+
+        // It was settled once and for all.
+        let mut stage = Stage::open(init_database(&path).await.unwrap()).await;
+        stage.session.event_loops().notify(slot_id);
+        stage.expect_quiet(slot_id).await;
+        assert_eq!(stage.read_events(&working), 0);
+        stage.session.stop();
+    }
+}
+
+/// The loop had asked for a turn, but the turn had not begun.
+#[tokio::test(flavor = "multi_thread")]
+async fn message_whose_turn_has_not_begun_goes_on_in_the_next_session() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("host.db");
+    let mut stage = Stage::create(init_database(&path).await.unwrap()).await;
+    let waiting = stage.send(MEMBER, "run the command").await;
+    let _not_begun = stage.turn(MEMBER).await;
+    stage.session.stop();
+    stage.db.close().await;
+
+    let mut stage = Stage::open(init_database(&path).await.unwrap()).await;
+    stage.session.event_loops().notify(MEMBER);
+    stage.expect_turn(MEMBER, &[&waiting]).await;
+    assert!(stage.unread(LEAD).await.is_empty());
+    stage.session.stop();
 }

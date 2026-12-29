@@ -236,7 +236,7 @@ impl TeamSession {
             "TeamSession started"
         );
 
-        Ok(Self {
+        let session = Self {
             team,
             scheduler,
             mailbox,
@@ -258,7 +258,92 @@ impl TeamSession {
             prompt_dump,
             recovery_scan_completed: AtomicBool::new(false),
             done_read_lock: tokio::sync::Mutex::new(()),
-        })
+        };
+        // Before anything runs, so that these are messages of an earlier session.
+        if let Err(error) = session.settle_interrupted_messages().await {
+            warn!(
+                team_id = %session.team.id,
+                error = %error,
+                "messages of an interrupted team session could not be settled"
+            );
+        }
+        Ok(session)
+    }
+
+    /// The last session ended while agents worked, for example because the app
+    /// was killed. They may have run commands for the messages that they had,
+    /// so nobody delivers those again. The lead hears of its teammates' ones.
+    async fn settle_interrupted_messages(&self) -> Result<(), TeamError> {
+        let interrupted = self.mailbox.list_delivered(&self.team.id).await?;
+        if interrupted.is_empty() {
+            return Ok(());
+        }
+        for agent in self.scheduler.list_agents().await {
+            let mine = interrupted
+                .iter()
+                .filter(|message| message.to_agent_id == agent.slot_id);
+            let count = mine.count();
+            if count == 0 || agent.role == TeammateRole::Lead {
+                continue;
+            }
+            let Some(lead_slot_id) = self.scheduler.find_lead_slot_id().await else {
+                break;
+            };
+            let content = format!(
+                "Teammate {} was working on {count} message(s) when the team session was interrupted. They \
+                 will not be sent again, because part of the work may be done already. Check what is done \
+                 before you assign the rest. It can take new work.",
+                agent.slot_id
+            );
+            self.mailbox
+                .write(
+                    &self.team.id,
+                    &lead_slot_id,
+                    &agent.slot_id,
+                    MailboxMessageType::Message,
+                    &content,
+                    Some("Work interrupted"),
+                )
+                .await?;
+        }
+        let ids = interrupted.iter().map(|message| message.id.clone()).collect::<Vec<_>>();
+        self.mailbox.mark_read_batch(&self.team.id, &ids).await?;
+        info!(
+            team_id = %self.team.id,
+            message_count = ids.len(),
+            "messages of an interrupted team session settled"
+        );
+        Ok(())
+    }
+
+    /// Written before the agent gets the messages, so that no end of the app can
+    /// bring them back. This session does not repeat them in any case.
+    pub(crate) async fn mark_delivered(&self, batch: &WorkBatch) {
+        let ids = &batch.mailbox_message_ids;
+        if let Err(error) = self.mailbox.mark_delivered(&self.team.id, ids).await {
+            warn!(
+                team_id = %self.team.id,
+                slot_id = %batch.slot_id,
+                batch_id = %batch.batch_id,
+                error = %error,
+                "team messages could not be marked delivered"
+            );
+        }
+    }
+
+    /// The agent certainly did not get the messages. The next attempt finds them
+    /// unread again.
+    pub(crate) async fn mark_undelivered(&self, batch: &WorkBatch) {
+        let ids = &batch.mailbox_message_ids;
+        if let Err(error) = self.mailbox.mark_undelivered(&self.team.id, ids).await {
+            warn!(
+                team_id = %self.team.id,
+                slot_id = %batch.slot_id,
+                batch_id = %batch.batch_id,
+                error = %error,
+                "undelivered team messages could not be marked unread"
+            );
+        }
     }
 
     /// Inject the composition-layer slash-command recognizer. Called once right

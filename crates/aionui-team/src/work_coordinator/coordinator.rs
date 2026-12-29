@@ -828,6 +828,10 @@ impl SlotWorkCoordinator {
         let mut state = self.lock_state();
         if !self.is_current_batch(&state, batch) {
             self.log_stale_batch(batch, "settle_delivered_batch");
+            // Its work may be back in the queue, but the agent has had it.
+            if let Some(slot) = state.slots.get_mut(&batch.slot_id) {
+                slot.finish_messages(&batch.mailbox_message_ids);
+            }
             return BatchCompletionResult {
                 commit_result: CommitResult::StaleOwner,
                 ack_message_ids: Vec::new(),

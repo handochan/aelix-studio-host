@@ -17,6 +17,32 @@ impl SqliteTeamRepository {
     }
 }
 
+impl SqliteTeamRepository {
+    /// `read` is an SQL expression for the new value of the column.
+    async fn set_read(&self, user_id: &str, team_id: &str, ids: &[String], read: &'static str) -> Result<(), DbError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        // SQLite placeholder limit is 999; batch if needed.
+        for chunk in ids.chunks(500) {
+            let placeholders: String = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "UPDATE mailbox SET read = {read} \
+                 WHERE team_id = ? AND id IN ({placeholders}) \
+                   AND EXISTS (SELECT 1 FROM teams t WHERE t.id = mailbox.team_id AND t.user_id = ?)"
+            );
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+            query = query.bind(team_id);
+            for id in chunk {
+                query = query.bind(id);
+            }
+            query = query.bind(user_id);
+            query.execute(&self.pool).await?;
+        }
+        Ok(())
+    }
+}
+
 #[async_trait::async_trait]
 impl ITeamRepository for SqliteTeamRepository {
     // ── Team CRUD ────────────────────────────────────────────────────
@@ -305,26 +331,33 @@ impl ITeamRepository for SqliteTeamRepository {
     }
 
     async fn mark_read_batch(&self, user_id: &str, team_id: &str, ids: &[String]) -> Result<(), DbError> {
-        if ids.is_empty() {
-            return Ok(());
-        }
-        // SQLite placeholder limit is 999; batch if needed.
-        for chunk in ids.chunks(500) {
-            let placeholders: String = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-            let sql = format!(
-                "UPDATE mailbox SET read = 1 \
-                 WHERE team_id = ? AND id IN ({placeholders}) \
-                   AND EXISTS (SELECT 1 FROM teams t WHERE t.id = mailbox.team_id AND t.user_id = ?)"
-            );
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
-            query = query.bind(team_id);
-            for id in chunk {
-                query = query.bind(id);
-            }
-            query = query.bind(user_id);
-            query.execute(&self.pool).await?;
-        }
-        Ok(())
+        self.set_read(user_id, team_id, ids, "1").await
+    }
+
+    async fn mark_delivered(&self, user_id: &str, team_id: &str, ids: &[String]) -> Result<(), DbError> {
+        self.set_read(user_id, team_id, ids, "CASE read WHEN 0 THEN 2 ELSE read END")
+            .await
+    }
+
+    async fn mark_undelivered(&self, user_id: &str, team_id: &str, ids: &[String]) -> Result<(), DbError> {
+        self.set_read(user_id, team_id, ids, "CASE read WHEN 2 THEN 0 ELSE read END")
+            .await
+    }
+
+    async fn list_delivered(&self, user_id: &str, team_id: &str) -> Result<Vec<MailboxMessageRow>, DbError> {
+        let rows = sqlx::query_as::<_, MailboxMessageRow>(
+            "SELECT id, team_id, to_agent_id, from_agent_id, \
+                    type, content, summary, files, read, created_at \
+             FROM mailbox \
+             WHERE team_id = ? AND read = 2 \
+               AND EXISTS (SELECT 1 FROM teams t WHERE t.id = mailbox.team_id AND t.user_id = ?) \
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(team_id)
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
     }
 
     async fn get_history(

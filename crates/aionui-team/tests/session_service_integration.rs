@@ -1050,6 +1050,19 @@ impl ITeamRepository for FullMockTeamRepo {
     async fn mark_read_batch(&self, user_id: &str, team_id: &str, ids: &[String]) -> Result<(), DbError> {
         self.inner.mark_read_batch(user_id, team_id, ids).await
     }
+    async fn mark_delivered(&self, user_id: &str, team_id: &str, ids: &[String]) -> Result<(), DbError> {
+        self.inner.mark_delivered(user_id, team_id, ids).await
+    }
+    async fn mark_undelivered(&self, user_id: &str, team_id: &str, ids: &[String]) -> Result<(), DbError> {
+        self.inner.mark_undelivered(user_id, team_id, ids).await
+    }
+    async fn list_delivered(
+        &self,
+        user_id: &str,
+        team_id: &str,
+    ) -> Result<Vec<aionui_db::models::MailboxMessageRow>, DbError> {
+        self.inner.list_delivered(user_id, team_id).await
+    }
     async fn get_history(
         &self,
         user_id: &str,

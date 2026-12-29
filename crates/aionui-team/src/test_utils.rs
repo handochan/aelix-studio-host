@@ -158,6 +158,24 @@ impl ITeamRepository for MockTeamRepo {
         Ok(())
     }
 
+    async fn mark_delivered(&self, user_id: &str, team_id: &str, ids: &[String]) -> Result<(), DbError> {
+        self.mark_read_batch(user_id, team_id, ids).await
+    }
+
+    async fn mark_undelivered(&self, _user_id: &str, team_id: &str, ids: &[String]) -> Result<(), DbError> {
+        for message in &mut self.state.lock().unwrap().messages {
+            if message.team_id == team_id && ids.contains(&message.id) {
+                message.read = false;
+            }
+        }
+        Ok(())
+    }
+
+    /// The tests of an interrupted session use a real database.
+    async fn list_delivered(&self, _user_id: &str, _team_id: &str) -> Result<Vec<MailboxMessageRow>, DbError> {
+        Ok(Vec::new())
+    }
+
     async fn get_history(
         &self,
         _user_id: &str,
@@ -767,6 +785,28 @@ pub(crate) mod workspace_harness {
                 }
             }
             Ok(())
+        }
+
+        async fn mark_delivered(&self, user_id: &str, team_id: &str, ids: &[String]) -> Result<(), DbError> {
+            self.mark_read_batch(user_id, team_id, ids).await
+        }
+
+        async fn mark_undelivered(&self, _user_id: &str, team_id: &str, ids: &[String]) -> Result<(), DbError> {
+            for message in self.messages.lock().unwrap().iter_mut() {
+                if message.team_id == team_id && ids.contains(&message.id) {
+                    message.read = false;
+                }
+            }
+            Ok(())
+        }
+
+        /// The tests of an interrupted session use a real database.
+        async fn list_delivered(
+            &self,
+            _user_id: &str,
+            _team_id: &str,
+        ) -> Result<Vec<aionui_db::models::MailboxMessageRow>, DbError> {
+            Ok(Vec::new())
         }
 
         async fn get_history(

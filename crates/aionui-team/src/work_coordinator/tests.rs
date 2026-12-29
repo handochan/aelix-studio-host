@@ -622,6 +622,31 @@ fn messages_of_an_ended_turn_never_become_work_again() {
     }
 }
 
+/// The runtime failed while the agent worked, so the work is back in the queue.
+/// The agent has had the messages all the same.
+#[test]
+fn work_that_was_put_back_during_its_turn_is_over_when_the_turn_ends() {
+    let coordinator = coordinator();
+    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+    coordinator.reconcile_mailbox("lead-1", &["m1".into()], TeamRunTargetRole::Lead);
+    let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
+        panic!("message must be claimable");
+    };
+    coordinator.mark_started(&batch, "turn-1");
+    let failed = RuntimeConstraint::Failed {
+        operation_id: 1,
+        classification: "runtime_failed",
+    };
+    coordinator.set_runtime_constraint("lead-1", failed);
+    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+
+    let ended = coordinator.complete_batch_with_ack(&batch);
+    assert_eq!(ended.commit_result, CommitResult::StaleOwner);
+    coordinator.reconcile_mailbox("lead-1", &["m1".into()], TeamRunTargetRole::Lead);
+    assert_eq!(coordinator.next("lead-1"), ReconcileDecision::Quiescent);
+    assert_eq!(coordinator.done_unread("lead-1"), vec!["m1"]);
+}
+
 #[test]
 fn only_failed_turns_in_a_row_pause_the_slot() {
     let coordinator = coordinator();

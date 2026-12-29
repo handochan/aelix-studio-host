@@ -424,14 +424,20 @@ impl Stage {
         unread.into_iter().map(|message| message.id).collect()
     }
 
-    pub async fn wait_until_read(&self, slot_id: &str, message_id: &String) {
+    /// The value of the `read` column: 0 for unread, 2 in a turn, 1 after it.
+    pub async fn read_state(&self, message_id: &str) -> i64 {
+        let state = sqlx::query_scalar("SELECT read FROM mailbox WHERE id = ?");
+        state.bind(message_id).fetch_one(self.db.pool()).await.unwrap()
+    }
+
+    pub async fn wait_until_read(&self, message_id: &str) {
         let read = async {
-            while self.unread(slot_id).await.contains(message_id) {
+            while self.read_state(message_id).await != 1 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         };
         let read = tokio::time::timeout(PATIENCE, read).await;
-        read.expect("the message stays unread");
+        read.expect("the message is not marked read");
     }
 
     /// How often the window was told that this message is read.

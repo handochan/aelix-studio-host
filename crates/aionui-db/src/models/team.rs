@@ -28,7 +28,8 @@ pub struct TeamRow {
 /// Row mapping for the `mailbox` table.
 ///
 /// Represents an inter-agent message within a team.
-/// The `read` column tracks whether the message has been consumed.
+/// The `read` column is 0 for an unread message, 2 while an agent has it in its
+/// turn and 1 after that. As a `bool`, it is only `false` for an unread one.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct MailboxMessageRow {
     pub id: String,

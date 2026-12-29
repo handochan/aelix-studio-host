@@ -214,6 +214,7 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
     let callback_batch = batch.clone();
     let callback_started = started_seen.clone();
     let callback_emitter = ctx.session.team_event_emitter();
+    let callback_session = ctx.session.clone();
     let on_started: AgentTurnStartedCallback = Arc::new(move |started: AgentTurnStarted| {
         let coordinator = coordinator.clone();
         let cancellation_port = cancellation_port.clone();
@@ -222,9 +223,14 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
         let batch = callback_batch.clone();
         let callback_started = callback_started.clone();
         let emitter = callback_emitter.clone();
+        let session = callback_session.clone();
         Box::pin(async move {
             callback_started.store(true, Ordering::SeqCst);
-            match coordinator.mark_started(&batch, &started.turn_id) {
+            let start = coordinator.mark_started(&batch, &started.turn_id);
+            if start != StartCommitResult::CancelImmediately {
+                session.mark_delivered(&batch).await;
+            }
+            match start {
                 StartCommitResult::Accepted => {
                     if let Some(team_run_id) = started.team_run_id {
                         emitter.broadcast_child_turn(
@@ -296,6 +302,9 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
     };
 
     let result = ctx.turn_port.run_agent_turn(request).await;
+    if matches!(&result, Ok(outcome) if outcome.input == AgentTurnInput::Undelivered) {
+        ctx.session.mark_undelivered(&batch).await;
+    }
     // The turn can end before the user's Stop has settled its batch. It then
     // counts neither as completed nor as a failed delivery to repeat.
     ctx.session

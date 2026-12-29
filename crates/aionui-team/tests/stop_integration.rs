@@ -19,7 +19,7 @@ async fn stopped_message_is_not_delivered_again_with_the_next_one() {
         let (stopped, turn) = stage.work_on(slot_id, "run the command").await;
 
         stage.stop_running(slot_id, turn).await;
-        assert!(!stage.unread(slot_id).await.contains(&stopped));
+        assert_eq!(stage.read_state(&stopped).await, 1);
         stage.expect_quiet(slot_id).await;
 
         let next = stage.send(slot_id, "something else").await;
@@ -58,7 +58,7 @@ async fn stop_before_the_turn_starts_ends_the_message_too() {
     let mut turn = stage.turn(MEMBER).await;
 
     assert_eq!(stage.stop(MEMBER).await.unwrap().unwrap(), TeamPauseOutcome::Stopped);
-    assert!(stage.unread(MEMBER).await.is_empty());
+    assert_eq!(stage.read_state(&stopped).await, 1);
 
     // The turn begins all the same, so the agent is stopped now.
     turn.begin();
@@ -91,7 +91,7 @@ async fn turn_that_ends_during_the_stop_is_not_repeated() {
         let cancel = stage.cancel().await;
 
         turn.end(end);
-        stage.wait_until_read(MEMBER, &stopped).await;
+        stage.wait_until_read(&stopped).await;
         if is_accepted {
             cancel.accept();
         } else {
@@ -123,9 +123,9 @@ async fn stop_of_an_ended_turn_spares_the_next_message() {
     turn.run().await;
     let late_stop = stage.session.pause_agent(MEMBER, Some(&ended), None);
     assert_eq!(late_stop.await.unwrap(), TeamPauseOutcome::TurnEnded);
-    assert_eq!(stage.unread(MEMBER).await, from_ref(&next));
+    assert_eq!(stage.read_state(&next).await, 2, "it is still in work");
     turn.complete();
-    stage.wait_until_read(MEMBER, &next).await;
+    stage.wait_until_read(&next).await;
 
     // Nothing runs now. The agent is not paused, so it takes what comes.
     let late_stop = stage.session.pause_agent(MEMBER, Some(&ended), None);
@@ -205,7 +205,7 @@ async fn refused_stop_does_not_undo_another_one() {
         refused_cancel.refuse();
         assert!(refused.await.unwrap().is_err());
         turn.end(Ok(AgentTurnStatus::Failed));
-        stage.wait_until_read(LEAD, &stopped).await;
+        stage.wait_until_read(&stopped).await;
         accepted_cancel.accept();
         assert_eq!(accepted.await.unwrap().unwrap(), TeamPauseOutcome::Stopped);
 
@@ -361,10 +361,10 @@ async fn refused_stop_reports_the_error_and_another_one_can_follow() {
     stage.cancel().await.refuse();
     let error = stop.await.unwrap().unwrap_err();
     assert_eq!(error.to_string(), "Invalid request: agent turn failed: agent is gone");
-    assert_eq!(stage.unread(MEMBER).await, from_ref(&message));
+    assert_eq!(stage.read_state(&message).await, 2);
 
     stage.stop_running(MEMBER, turn).await;
-    assert!(stage.unread(MEMBER).await.is_empty());
+    assert_eq!(stage.read_state(&message).await, 1);
     let next = stage.send(MEMBER, "something else").await;
     stage.expect_turn(MEMBER, &[&next]).await;
     stage.expect_quiet(MEMBER).await;
@@ -384,14 +384,15 @@ async fn failed_read_mark_neither_blocks_the_slot_nor_repeats_the_message() {
     let next = stage.send(MEMBER, "something else").await;
     let mut turn = stage.turn(MEMBER).await;
     assert_eq!(turn.message_ids, from_ref(&next));
-    assert_eq!(stage.unread(MEMBER).await, [stopped.clone(), next]);
+    assert_eq!(stage.unread(MEMBER).await, [next]);
+    assert_eq!(stage.read_state(&stopped).await, 2);
     assert_eq!(stage.read_events(&stopped), 0);
 
     let accept_marks = "DROP TRIGGER refuse_marks";
     sqlx::query(accept_marks).execute(stage.db.pool()).await.unwrap();
     turn.run().await;
     turn.complete();
-    stage.wait_until_read(MEMBER, &stopped).await;
+    stage.wait_until_read(&stopped).await;
     stage.expect_quiet(MEMBER).await;
     assert_eq!(stage.read_events(&stopped), 1);
     stage.session.stop();
