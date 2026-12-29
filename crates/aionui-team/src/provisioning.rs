@@ -20,6 +20,13 @@ use crate::service::spawn_support::{agent_type_for_backend, cli_backend_metadata
 use crate::types::{Team, TeamAgent, TeammateRole};
 use crate::workspace::TeamWorkspaceResolver;
 
+/// With what an attach has started an agent.
+#[derive(Debug, Clone)]
+pub(crate) struct AttachedAgent {
+    pub(crate) mcp_fingerprint: Option<String>,
+    pub(crate) tool_transport: TeamToolTransport,
+}
+
 #[derive(Clone)]
 pub struct TeamAgentProvisioner {
     repo: Arc<dyn ITeamRepository>,
@@ -500,7 +507,7 @@ impl TeamAgentProvisioner {
         mcp_stdio_cfg: TeamMcpStdioConfig,
         task_manager: &Arc<dyn IWorkerTaskManager>,
         kill_existing: bool,
-    ) -> Result<Option<String>, TeamError> {
+    ) -> Result<AttachedAgent, TeamError> {
         let team_id = mcp_stdio_cfg.team_id.clone();
         let (transport, capabilities) = self.resolve_team_tool_transport(user_id, agent).await?;
         info!(
@@ -553,7 +560,10 @@ impl TeamAgentProvisioner {
             outcome = "attached",
             "Team agent provisioner attached runtime process"
         );
-        Ok(mcp_resolution.fingerprint)
+        Ok(AttachedAgent {
+            mcp_fingerprint: mcp_resolution.fingerprint,
+            tool_transport: transport,
+        })
     }
 
     /// Resolve the MCP selection for an agent that is about to be CREATED.
@@ -600,16 +610,6 @@ impl TeamAgentProvisioner {
     /// Pick how team tools reach this agent from the unified capability port.
     /// The Team domain deliberately does not know vendor ids or persistence
     /// formats; constructed descriptors and ACP handshakes are resolved outside.
-    pub(crate) async fn team_tool_transport(
-        &self,
-        user_id: &str,
-        agent: &TeamAgent,
-    ) -> Result<TeamToolTransport, TeamError> {
-        self.resolve_team_tool_transport(user_id, agent)
-            .await
-            .map(|(transport, _)| transport)
-    }
-
     async fn resolve_team_tool_transport(
         &self,
         user_id: &str,
@@ -1493,7 +1493,11 @@ mod tests {
         let mut agent = test_agent();
         agent.backend = "aionrs".into();
 
-        let transport = provisioner.team_tool_transport("user-test", &agent).await.unwrap();
+        let transport = provisioner
+            .resolve_team_tool_transport("user-test", &agent)
+            .await
+            .unwrap()
+            .0;
 
         assert_eq!(transport, TeamToolTransport::Mcp);
     }
@@ -1506,7 +1510,11 @@ mod tests {
             let mut agent = test_agent();
             agent.backend = backend.into();
 
-            let transport = provisioner.team_tool_transport("user-test", &agent).await.unwrap();
+            let transport = provisioner
+                .resolve_team_tool_transport("user-test", &agent)
+                .await
+                .unwrap()
+                .0;
 
             assert_eq!(
                 transport,
@@ -1522,7 +1530,11 @@ mod tests {
         let mut agent = test_agent();
         agent.backend = "custom-acp".into();
 
-        let transport = provisioner.team_tool_transport("user-test", &agent).await.unwrap();
+        let transport = provisioner
+            .resolve_team_tool_transport("user-test", &agent)
+            .await
+            .unwrap()
+            .0;
 
         assert_eq!(transport, TeamToolTransport::CliAssumed);
     }

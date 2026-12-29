@@ -12,6 +12,7 @@ use aionui_api_types::{
 use aionui_common::{AgentKillReason, generate_id};
 use aionui_db::ITeamRepository;
 use aionui_realtime::EventBroadcaster;
+use dashmap::DashMap;
 use tracing::{info, warn};
 
 use crate::error::TeamError;
@@ -32,7 +33,7 @@ use crate::ports::{
 };
 use crate::prompt_dump::{TeamPromptDumpConfig, TeamWakePromptDump, dump_team_wake_prompt};
 use crate::prompts::{build_lead_prompt_for_transport, build_teammate_prompt_for_transport, build_wake_payload};
-use crate::provisioning::PersistSpawnedAgentRequest;
+use crate::provisioning::{AttachedAgent, PersistSpawnedAgentRequest};
 use crate::scheduler::{TeammateManager, normalize_name};
 use crate::service::TeamSessionService;
 use crate::task_board::TaskBoard;
@@ -142,6 +143,7 @@ pub struct TeamSession {
     /// Reset only by constructing a fresh `TeamSession` during a new restore,
     /// reconnect, or explicit re-ensure lifecycle.
     recovery_scan_completed: AtomicBool,
+    tool_transports: DashMap<String, TeamToolTransport>,
     /// The user's Stop and the end of the stopped turn arrive together. Only
     /// one of them at a time marks the messages read.
     done_read_lock: tokio::sync::Mutex<()>,
@@ -257,6 +259,7 @@ impl TeamSession {
             member_runtimes,
             prompt_dump,
             recovery_scan_completed: AtomicBool::new(false),
+            tool_transports: DashMap::new(),
             done_read_lock: tokio::sync::Mutex::new(()),
         };
         // Before anything runs, so that these are messages of an earlier session.
@@ -414,11 +417,20 @@ impl TeamSession {
         }
     }
 
-    async fn team_tool_transport_for_agent(&self, agent: &TeamAgent) -> Result<TeamToolTransport, TeamError> {
-        let Some(service) = self.service.upgrade() else {
-            return Ok(TeamToolTransport::Mcp);
-        };
-        service.provisioner().team_tool_transport(&self.user_id, agent).await
+    /// The way to the team's tools that this agent was started with. It cannot
+    /// be looked up later: the first start of an agent tells what it can do, and
+    /// the rules would then name tools that this agent does not have.
+    fn tool_transport(&self, slot_id: &str) -> TeamToolTransport {
+        let started_with = self.tool_transports.get(slot_id).map(|transport| *transport);
+        started_with.unwrap_or(TeamToolTransport::Mcp)
+    }
+
+    /// An agent that gets another way than before needs the rules again.
+    async fn set_tool_transport(&self, slot_id: &str, transport: TeamToolTransport) {
+        let previous = self.tool_transports.insert(slot_id.to_owned(), transport);
+        if previous.is_some_and(|previous| previous != transport) {
+            let _ = self.scheduler.require_role_prompt(slot_id).await;
+        }
     }
 
     pub(crate) async fn prepare_next_batch(&self, slot_id: &str) -> Result<PrepareBatchResult, TeamError> {
@@ -543,7 +555,7 @@ impl TeamSession {
                     let wake_body = build_wake_payload(&agent, &tasks, &claimed_unread, &current_slot_ids);
                     let needs_role_prompt = self.scheduler.take_needs_role_prompt(slot_id).await;
                     let first_message = if needs_role_prompt {
-                        let tool_transport = self.team_tool_transport_for_agent(&agent).await?;
+                        let tool_transport = self.tool_transport(slot_id);
                         let role_prompt = match agent.role {
                             TeammateRole::Lead => build_lead_prompt_for_transport(
                                 &agent,
@@ -2165,7 +2177,7 @@ impl TeamSession {
         user_id: &str,
         task_manager: &Arc<dyn IWorkerTaskManager>,
         kill_existing: bool,
-    ) -> Result<Option<String>, TeamError> {
+    ) -> Result<AttachedAgent, TeamError> {
         service
             .provisioner()
             .attach_agent_process(user_id, agent, mcp_stdio_cfg, task_manager, kill_existing)
@@ -2452,8 +2464,9 @@ async fn attach_member_runtime_inner(
             kill_existing,
         )
         .await
+        .map(Some)
     };
-    let mcp_fingerprint = attach_result.as_ref().ok().and_then(|value| value.clone());
+    let attached = attach_result.as_ref().ok().cloned().flatten();
     if let Err(error) = attach_result {
         service.cleanup_stale_member_runtime_task(&session, &agent).await;
         let failure = sanitize_member_runtime_failure(&error);
@@ -2546,6 +2559,12 @@ async fn attach_member_runtime_inner(
         return lease.waiter().wait().await;
     }
 
+    if let Some(attached) = &attached {
+        session
+            .set_tool_transport(&agent.slot_id, attached.tool_transport)
+            .await;
+    }
+
     let registered_event_loop = if session.event_loops.has(&agent.slot_id) {
         false
     } else {
@@ -2598,7 +2617,7 @@ async fn attach_member_runtime_inner(
     session
         .work_coordinator
         .set_runtime_constraint(&agent.slot_id, RuntimeConstraint::Ready);
-    if let Some(fingerprint) = mcp_fingerprint {
+    if let Some(fingerprint) = attached.and_then(|attached| attached.mcp_fingerprint) {
         session
             .work_coordinator
             .complete_mcp_refresh(&agent.slot_id, &fingerprint);

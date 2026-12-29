@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use aionui_api_types::BUILTIN_AELIX_AGENT_ID;
 use aionui_common::{CapabilityOrigin, McpTransportCapabilities, ResolvedBackendCapabilities};
 use aionui_db::{IAgentMetadataRepository, resolve_agent_binding_from_rows};
 use aionui_team::{TeamError, TeamToolCapabilityPort};
@@ -68,6 +69,22 @@ fn resolve_acp_handshake(capabilities: Option<&serde_json::Value>) -> ResolvedBa
     }
 }
 
+/// Aelix has not told yet what it can do. The adapter that Studio pins
+/// announces these transports (aelix-acp@8184db575, server.py, `initialize`).
+/// Without this, the first team of a new user would start its agents without
+/// the tools of the team.
+fn before_the_first_start_of_aelix() -> ResolvedBackendCapabilities {
+    ResolvedBackendCapabilities {
+        mcp: McpTransportCapabilities {
+            stdio: true,
+            sse: true,
+            streamable_http: true,
+        },
+        cli_fallback: true,
+        origin: CapabilityOrigin::InternalDescriptor,
+    }
+}
+
 #[async_trait::async_trait]
 impl TeamToolCapabilityPort for TeamCapabilityResolver {
     async fn resolve(
@@ -98,9 +115,12 @@ impl TeamToolCapabilityPort for TeamCapabilityResolver {
             .map(str::trim)
             .filter(|value| !value.is_empty())
         else {
-            return Ok(ResolvedBackendCapabilities {
-                cli_fallback: true,
-                ..Default::default()
+            return Ok(match row.id.as_str() {
+                BUILTIN_AELIX_AGENT_ID => before_the_first_start_of_aelix(),
+                _ => ResolvedBackendCapabilities {
+                    cli_fallback: true,
+                    ..Default::default()
+                },
             });
         };
         let capabilities = match serde_json::from_str::<serde_json::Value>(raw) {
@@ -178,6 +198,47 @@ mod tests {
                 .iter()
                 .all(|caps| caps.origin == CapabilityOrigin::DirectDescriptor)
         );
+    }
+
+    /// The first team of a new user. Once an agent has told what it can do,
+    /// only that counts.
+    #[tokio::test]
+    async fn only_aelix_has_the_tools_of_the_team_before_its_first_start() {
+        let db = init_database_memory().await.unwrap();
+        let repo = Arc::new(SqliteAgentMetadataRepository::new(db.pool().clone()));
+        let resolver = TeamCapabilityResolver::new(repo.clone());
+        let user = "system_default_user";
+        let rows = repo.list_all_for_user(user).await.unwrap();
+        let other = rows.iter().find(|row| {
+            row.agent_type == "acp"
+                && row.agent_capabilities.is_none()
+                && row.id != BUILTIN_AELIX_AGENT_ID
+                && row
+                    .backend
+                    .as_deref()
+                    .is_some_and(|backend| aionui_session::backend_capability_descriptor(backend).is_none())
+        });
+        let resolve = |id: &str| {
+            let (resolver, id) = (&resolver, id.to_owned());
+            async move { resolver.resolve(user, "acp", Some(&id)).await.unwrap() }
+        };
+
+        let aelix = resolve(BUILTIN_AELIX_AGENT_ID).await;
+        assert!(aelix.mcp.stdio);
+        assert_eq!(aelix.origin, CapabilityOrigin::InternalDescriptor);
+        let unknown = resolve(&other.unwrap().id).await;
+        assert!(!unknown.mcp.stdio && unknown.cli_fallback);
+        assert_eq!(unknown.origin, CapabilityOrigin::Unknown);
+
+        sqlx::query("UPDATE agent_metadata SET agent_capabilities = ? WHERE agent_id = ?")
+            .bind(r#"{"mcp_capabilities":{}}"#)
+            .bind(BUILTIN_AELIX_AGENT_ID)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let told = resolve(BUILTIN_AELIX_AGENT_ID).await;
+        assert!(!told.mcp.stdio);
+        assert_eq!(told.origin, CapabilityOrigin::AcpHandshake);
     }
 
     #[test]

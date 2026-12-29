@@ -2303,6 +2303,17 @@ fn setup_with_recording_turn_port() -> (
     Arc<RecordingTurnPort>,
     Arc<MockConversationRepo>,
 ) {
+    setup_with_recording_turn_port_and(Arc::new(TestTeamToolCapabilityPort))
+}
+
+fn setup_with_recording_turn_port_and(
+    capability_port: Arc<dyn TeamToolCapabilityPort>,
+) -> (
+    Arc<TeamSessionService>,
+    Arc<FullMockTeamRepo>,
+    Arc<RecordingTurnPort>,
+    Arc<MockConversationRepo>,
+) {
     let team_repo = Arc::new(FullMockTeamRepo::new());
     let team_repo_dyn: Arc<dyn ITeamRepository> = team_repo.clone();
     let conv_repo = Arc::new(MockConversationRepo::new());
@@ -2327,7 +2338,7 @@ fn setup_with_recording_turn_port() -> (
         task_manager,
         turn_port.clone(),
         noop_cancellation_port(),
-        Arc::new(TestTeamToolCapabilityPort),
+        capability_port,
         backend_binary_path,
     );
     (svc, team_repo, turn_port, conv_repo)
@@ -2459,6 +2470,108 @@ async fn teammate_first_wake_uses_canonical_prompt_at_service_boundary() {
         "You execute tasks assigned by the Lead Agent. Focus on completing your assigned work thoroughly and reporting back."
     ));
     assert!(first_message.contains("do X"));
+}
+
+/// An agent that has never run. Its first start tells what it can do.
+#[derive(Default)]
+struct NewAgentCapabilityPort {
+    has_started: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl TeamToolCapabilityPort for NewAgentCapabilityPort {
+    async fn resolve(
+        &self,
+        _user_id: &str,
+        _backend: &str,
+        _agent_id: Option<&str>,
+    ) -> Result<ResolvedBackendCapabilities, TeamError> {
+        let has_started = self.has_started.load(std::sync::atomic::Ordering::SeqCst);
+        Ok(ResolvedBackendCapabilities {
+            mcp: McpTransportCapabilities {
+                stdio: has_started,
+                ..Default::default()
+            },
+            cli_fallback: true,
+            ..Default::default()
+        })
+    }
+}
+
+/// The rules name the tools that the agent was started with, not the ones that
+/// it could have by now. It gets new rules together with new tools.
+#[tokio::test]
+async fn rules_and_tools_of_an_agent_never_contradict_each_other() {
+    let within = std::time::Duration::from_secs(5);
+    let pause = std::time::Duration::from_millis(10);
+    for member in [0, 1] {
+        let capabilities = Arc::new(NewAgentCapabilityPort::default());
+        let (svc, _team_repo, turn_port, conv_repo) = setup_with_recording_turn_port_and(capabilities.clone());
+        let request = CreateTeamRequest {
+            name: "First Team".into(),
+            agents: two_agent_input(),
+            workspace: None,
+        };
+        let team = svc.create_team("user1", request).await.unwrap();
+        let agent = &team.assistants[member];
+        let tools = || conv_repo.get_extra(&agent.conversation_id).unwrap()["team_mcp_stdio_config"].clone();
+        // The rules that came with the message, by the way to the tools.
+        let rules_with = async |message: &str| {
+            svc.send_message_to_agent("user1", &team.id, &agent.slot_id, message, None)
+                .await
+                .unwrap();
+            let content = tokio::time::timeout(within, async {
+                loop {
+                    let requests = turn_port.requests.lock().unwrap().clone();
+                    if let Some(request) = requests.iter().find(|request| request.content.contains(message)) {
+                        return request.content.clone();
+                    }
+                    tokio::time::sleep(pause).await;
+                }
+            });
+            let content = content.await.expect("the message must arrive");
+            let mcp = content.contains("You MUST use the `team_*` MCP tools");
+            (mcp, content.contains("You MUST use AionCore Team CLI"))
+        };
+
+        svc.attach_agent_runtime("user1", &team.id, &agent.slot_id)
+            .await
+            .unwrap();
+        tokio::time::timeout(within, async {
+            while conv_repo
+                .get_extra(&agent.conversation_id)
+                .unwrap()
+                .get("team_mcp_stdio_config")
+                .is_none()
+            {
+                tokio::time::sleep(pause).await;
+            }
+        })
+        .await
+        .expect("the agent must be started");
+        assert!(tools().is_null());
+        capabilities
+            .has_started
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(rules_with("first message").await, (false, true));
+        assert_eq!(rules_with("second message").await, (false, false));
+
+        tokio::time::timeout(within, async {
+            while svc
+                .restart_agent_runtime("user1", &team.id, &agent.slot_id)
+                .await
+                .is_err()
+            {
+                tokio::time::sleep(pause).await;
+            }
+        })
+        .await
+        .expect("an idle agent must restart");
+        assert!(tools().is_object());
+        assert_eq!(rules_with("third message").await, (true, false));
+        assert_eq!(rules_with("fourth message").await, (false, false));
+        svc.stop_session("user1", &team.id).await.unwrap();
+    }
 }
 
 #[tokio::test]
