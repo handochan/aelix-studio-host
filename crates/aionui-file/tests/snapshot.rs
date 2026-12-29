@@ -935,3 +935,185 @@ async fn snapshot_stage_and_discard_flow() {
     let content = std::fs::read_to_string(tmp.path().join("doc.txt")).unwrap();
     assert_eq!(content, "initial");
 }
+
+// =======================================================================
+// Names that libgit2 can read as patterns
+// =======================================================================
+
+/// A file, and another one that the first name also selected when it was read as a
+/// pattern.
+fn look_alikes() -> Vec<(&'static str, &'static str)> {
+    let mut names = vec![
+        ("[id].tsx", "i.tsx"),
+        ("app/[slug]/page.tsx", "app/s/page.tsx"),
+        ("#notes.md", "#notes.md.bak"),
+    ];
+    // Windows does not allow these names.
+    if cfg!(unix) {
+        names.extend([
+            ("*", "x/y.txt"),
+            ("a?.txt", "ab.txt"),
+            ("back\\slash.txt", "backslash.txt"),
+        ]);
+    }
+    names
+}
+
+#[tokio::test]
+async fn git_repo_actions_touch_only_the_named_file() {
+    for (file, look_alike) in look_alikes() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_repo_with_file(tmp.path(), file, "original");
+        let svc = SnapshotService::new();
+        let ws = tmp.path().to_str().unwrap();
+        svc.init(ws).await.unwrap();
+        let path = |rel: &str| tmp.path().join(rel);
+        let read = |rel: &str| std::fs::read_to_string(path(rel)).unwrap();
+        std::fs::create_dir_all(path(look_alike).parent().unwrap()).unwrap();
+        std::fs::write(path(look_alike), "original").unwrap();
+        svc.stage_all(ws).await.unwrap();
+        let repo = Repository::open(tmp.path()).unwrap();
+        let tree = repo.find_tree(repo.index().unwrap().write_tree().unwrap()).unwrap();
+        let sig = Signature::now("test", "test@test.com").unwrap();
+        let parent = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "add the look-alike", &tree, &[&parent])
+            .unwrap();
+        let edit_both = || {
+            std::fs::write(path(file), "edited here").unwrap();
+            std::fs::write(path(look_alike), "edited here").unwrap();
+        };
+
+        // Discard
+        edit_both();
+        svc.discard_file(ws, file, FileChangeOperation::Modify).await.unwrap();
+        assert_eq!(read(file), "original", "discard {file:?}");
+        assert_eq!(read(look_alike), "edited here", "discard {file:?} keeps {look_alike:?}");
+
+        // Unstage
+        edit_both();
+        svc.stage_all(ws).await.unwrap();
+        svc.unstage_file(ws, file).await.unwrap();
+        let state = svc.compare(ws).await.unwrap();
+        let paths = |list: &[aionui_file::FileChangeInfo]| -> Vec<String> {
+            list.iter().map(|change| change.relative_path.clone()).collect()
+        };
+        assert_eq!(paths(&state.staged), [look_alike], "unstage {file:?}");
+        assert_eq!(paths(&state.unstaged), [file], "unstage {file:?}");
+
+        // Reset: unstage and restore
+        svc.stage_all(ws).await.unwrap();
+        svc.reset_file(ws, file, FileChangeOperation::Modify).await.unwrap();
+        assert_eq!(read(file), "original", "reset {file:?}");
+        assert_eq!(read(look_alike), "edited here", "reset {file:?} keeps {look_alike:?}");
+        let state = svc.compare(ws).await.unwrap();
+        assert_eq!(paths(&state.staged), [look_alike], "reset {file:?}");
+    }
+}
+
+/// A new file that is staged and then edited is listed as modified. HEAD has no
+/// version of it, so discard goes back to the staged one. It used to delete the file.
+#[tokio::test]
+async fn git_repo_discard_of_a_new_file_goes_back_to_the_staged_version() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_repo_with_file(tmp.path(), "a.txt", "original");
+    let svc = SnapshotService::new();
+    let ws = tmp.path().to_str().unwrap();
+    svc.init(ws).await.unwrap();
+    std::fs::write(tmp.path().join("new.txt"), "staged").unwrap();
+    svc.stage_file(ws, "new.txt").await.unwrap();
+    std::fs::write(tmp.path().join("new.txt"), "edited since").unwrap();
+    let state = svc.compare(ws).await.unwrap();
+    assert_eq!(state.unstaged[0].operation, FileChangeOperation::Modify);
+
+    svc.discard_file(ws, "new.txt", FileChangeOperation::Modify)
+        .await
+        .unwrap();
+
+    assert_eq!(std::fs::read_to_string(tmp.path().join("new.txt")).unwrap(), "staged");
+    let state = svc.compare(ws).await.unwrap();
+    assert!(state.unstaged.is_empty());
+    assert_eq!(state.staged[0].relative_path, "new.txt");
+    assert_eq!(state.staged[0].operation, FileChangeOperation::Create);
+}
+
+/// Without any version to go back to, discard has to say so and keep the file.
+#[tokio::test]
+async fn git_repo_discard_without_any_version_fails_and_keeps_the_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_repo_with_file(tmp.path(), "a.txt", "original");
+    let svc = SnapshotService::new();
+    let ws = tmp.path().to_str().unwrap();
+    svc.init(ws).await.unwrap();
+    std::fs::write(tmp.path().join("untracked.txt"), "only copy").unwrap();
+
+    let result = svc.discard_file(ws, "untracked.txt", FileChangeOperation::Modify).await;
+
+    assert!(result.is_err());
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("untracked.txt")).unwrap(),
+        "only copy"
+    );
+}
+
+/// A folder with new files stands in the place of a deleted file. Bringing the file
+/// back used to delete the folder and everything in it.
+#[tokio::test]
+async fn git_repo_discard_does_not_delete_a_folder_in_the_place_of_the_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_repo_with_file(tmp.path(), "a", "original");
+    let svc = SnapshotService::new();
+    let ws = tmp.path().to_str().unwrap();
+    svc.init(ws).await.unwrap();
+    std::fs::remove_file(tmp.path().join("a")).unwrap();
+    std::fs::create_dir(tmp.path().join("a")).unwrap();
+    std::fs::write(tmp.path().join("a").join("new.txt"), "only copy").unwrap();
+
+    let result = svc.discard_file(ws, "a", FileChangeOperation::Delete).await;
+
+    assert!(result.is_err());
+    let kept = std::fs::read_to_string(tmp.path().join("a").join("new.txt")).unwrap();
+    assert_eq!(kept, "only copy");
+}
+
+/// HEAD has no version of a new file. Reset has to say so before it changes anything:
+/// it used to drop the staged version first.
+#[tokio::test]
+async fn git_repo_reset_of_a_new_file_keeps_its_staged_version() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_repo_with_file(tmp.path(), "a.txt", "original");
+    let svc = SnapshotService::new();
+    let ws = tmp.path().to_str().unwrap();
+    svc.init(ws).await.unwrap();
+    std::fs::write(tmp.path().join("new.txt"), "staged").unwrap();
+    svc.stage_file(ws, "new.txt").await.unwrap();
+    std::fs::write(tmp.path().join("new.txt"), "edited since").unwrap();
+
+    let result = svc.reset_file(ws, "new.txt", FileChangeOperation::Modify).await;
+
+    assert!(result.is_err());
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("new.txt")).unwrap(),
+        "edited since"
+    );
+    let state = svc.compare(ws).await.unwrap();
+    assert_eq!(state.staged[0].relative_path, "new.txt");
+}
+
+/// These actions are for one file. For a folder they used to delete new files in it.
+#[tokio::test]
+async fn git_repo_discard_and_reset_refuse_a_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_repo_with_file(tmp.path(), "src/a.rs", "original");
+    let svc = SnapshotService::new();
+    let ws = tmp.path().to_str().unwrap();
+    svc.init(ws).await.unwrap();
+    let new = tmp.path().join("src").join("new.rs");
+    std::fs::write(&new, "only copy").unwrap();
+    svc.stage_file(ws, "src/new.rs").await.unwrap();
+
+    assert!(svc.discard_file(ws, "src", FileChangeOperation::Modify).await.is_err());
+    assert!(svc.reset_file(ws, "src", FileChangeOperation::Modify).await.is_err());
+
+    assert_eq!(std::fs::read_to_string(&new).unwrap(), "only copy");
+    assert_eq!(svc.compare(ws).await.unwrap().staged[0].relative_path, "src/new.rs");
+}

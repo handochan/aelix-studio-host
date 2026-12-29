@@ -16,6 +16,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use git2::{Delta, DiffOptions, ErrorClass, ErrorCode, Repository, Status, StatusOptions, StatusShow};
 
+use crate::exact_paths::{is_only_announced, restore_committed_exactly, restore_staged_exactly, unstage_exactly};
+
 use super::error::ScmError;
 use super::provider::{IScmProvider, IScmStaging};
 use super::trash_sink::{PlatformTrash, TrashSink};
@@ -705,11 +707,16 @@ fn revert_paths(repo: &Repository, rels: &[String], trash: &dyn TrashSink) -> Re
 
     // One scan for the whole request; consulted per file below.
     let rename_sources = rename_sources(repo);
+    let mut staged = repo.index().map_err(|e| engine_error("revert", &e))?;
+    let is_announced = |index: &git2::Index, rel: &str| {
+        let entry = index.get_path(Path::new(rel), 0);
+        entry.is_some_and(|entry| is_only_announced(&entry))
+    };
 
     // Indices into `rels`, so a failure can be reported against the exact request
     // item it came from.
     let mut tracked: Vec<(usize, &String)> = Vec::new();
-    let mut to_trash: Vec<(usize, PathBuf)> = Vec::new();
+    let mut to_trash: Vec<(usize, &String)> = Vec::new();
     // Renames: (request index, path it came from, absolute path it moved to).
     let mut renamed: Vec<(usize, String, PathBuf)> = Vec::new();
 
@@ -735,8 +742,9 @@ fn revert_paths(repo: &Repository, rels: &[String], trash: &dyn TrashSink) -> Re
             continue;
         }
 
-        if status.contains(Status::WT_NEW) && !status.intersects(Status::INDEX_NEW) {
-            to_trash.push((index, workdir.join(rel)));
+        let is_untracked = status.contains(Status::WT_NEW) && !status.intersects(Status::INDEX_NEW);
+        if is_untracked || is_announced(&staged, rel) {
+            to_trash.push((index, rel));
         } else {
             tracked.push((index, rel));
         }
@@ -765,11 +773,8 @@ fn revert_paths(repo: &Repository, rels: &[String], trash: &dyn TrashSink) -> Re
         // Checked out one at a time so one unreadable path does not cost the other
         // files their restore.
         for (index, rel) in &tracked {
-            let mut builder = git2::build::CheckoutBuilder::new();
-            builder.force().remove_untracked(false).update_index(false);
-            builder.path(rel.as_str());
-            // `None` = the repository's own index.
-            if let Err(err) = repo.checkout_index(None, Some(&mut builder)) {
+            // `false`: staged as deleted, so there is nothing in the work tree to undo.
+            if let Err(err) = restore_staged_exactly(repo, rel) {
                 failed.push((*index, err.message().to_owned()));
             }
         }
@@ -779,15 +784,24 @@ fn revert_paths(repo: &Repository, rels: &[String], trash: &dyn TrashSink) -> Re
     // destination. Source first, so a failure to restore leaves the file present at
     // its new path rather than at neither.
     for (index, from, to) in renamed {
-        let mut builder = git2::build::CheckoutBuilder::new();
-        builder.force().remove_untracked(false).update_index(false);
-        builder.path(from.as_str());
-        // From HEAD, not the index: a staged rename has removed the source from the
-        // index, so the index has nothing to restore it from.
-        let restored = match repo.head().and_then(|h| h.peel(git2::ObjectType::Commit)) {
-            Ok(obj) => repo
-                .checkout_tree(&obj, Some(&mut builder))
-                .map_err(|err| err.message().to_owned()),
+        // Something can have the old name again: a new file, or the same file on a disk
+        // that ignores case. A restore would overwrite it.
+        if std::fs::symlink_metadata(workdir.join(&from)).is_ok() {
+            failed.push((index, format!("restoring {from} failed: `{from}` is in the way")));
+            continue;
+        }
+        // From the index if it still has the old name. A staged move has taken it out
+        // there, so then from HEAD.
+        let restored = restore_staged_exactly(repo, &from).and_then(|done| {
+            if done {
+                return Ok(true);
+            }
+            let commit = repo.head()?.peel(git2::ObjectType::Commit)?;
+            restore_committed_exactly(repo, &commit, &from)
+        });
+        let restored = match restored {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("git has no version of it".to_owned()),
             Err(err) => Err(err.message().to_owned()),
         };
         if let Err(message) = restored {
@@ -799,11 +813,34 @@ fn revert_paths(repo: &Repository, rels: &[String], trash: &dyn TrashSink) -> Re
         }
     }
 
-    for (index, path) in to_trash {
+    let mut unannounced: Vec<(usize, &String)> = Vec::new();
+    for (index, rel) in to_trash {
+        let path = workdir.join(rel);
+        let is_announced = is_announced(&staged, rel);
+        // Announced and deleted since: only the announcement is left to remove.
+        let is_gone = is_announced && std::fs::symlink_metadata(&path).is_err();
         // Never swallowed and never followed by a delete: a failed trash move must
         // leave the file in place.
-        if let Err(message) = trash.trash(&path) {
+        if let Err(message) = if is_gone { Ok(()) } else { trash.trash(&path) } {
             failed.push((index, format!("move to trash failed: {message}")));
+        } else if is_announced {
+            unannounced.push((index, rel));
+        }
+    }
+    if !unannounced.is_empty() {
+        // The announcement goes with the file, or the list would show it as deleted.
+        // Read again first: another program may have staged something since.
+        let removed = staged.read(true).and_then(|()| {
+            for (_, rel) in &unannounced {
+                if is_announced(&staged, rel) {
+                    staged.remove_path(Path::new(rel.as_str()))?;
+                }
+            }
+            staged.write()
+        });
+        if let Err(err) = removed {
+            let reason = format!("the entry of `git add -N` is still there: {}", err.message());
+            failed.extend(unannounced.iter().map(|(index, _)| (*index, reason.clone())));
         }
     }
 
@@ -1187,9 +1224,9 @@ impl IScmStaging for GitScmProvider {
                     // out *which* entries are at fault; correctness of the per-file
                     // report is preserved without paying for it on every request.
                     let mut failed: Vec<(usize, String)> = Vec::new();
-                    if r.reset_default(Some(&obj), rels.iter().map(String::as_str)).is_err() {
+                    if unstage_exactly(r, &obj, rels.iter().map(String::as_str)).is_err() {
                         for (index, rel) in rels.iter().enumerate() {
-                            if let Err(err) = r.reset_default(Some(&obj), [rel.as_str()].iter()) {
+                            if let Err(err) = unstage_exactly(r, &obj, [rel.as_str()]) {
                                 failed.push((index, err.message().to_owned()));
                             }
                         }
