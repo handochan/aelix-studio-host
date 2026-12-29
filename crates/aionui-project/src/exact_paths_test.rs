@@ -342,3 +342,24 @@ fn a_submodule_needs_a_folder_in_its_place() {
     let inside = std::fs::read_to_string(tmp.path().join("sub/edited.txt")).expect("read");
     assert_eq!(inside, "edited inside\n");
 }
+
+/// `git add -N` puts the name into the index with an empty text. Restoring that would
+/// empty the file.
+#[test]
+fn an_announced_file_has_no_staged_version() {
+    let (tmp, repo) = every_kind_of_change();
+    let mut index = repo.index().expect("index");
+    let mut announced = index.get_path(Path::new("untouched.txt"), 0).expect("entry");
+    announced.path = b"new.txt".to_vec();
+    announced.id = repo.blob(b"").expect("empty blob");
+    announced.flags = git2::IndexEntryFlag::EXTENDED.bits();
+    announced.flags_extended = IndexEntryExtendedFlag::INTENT_TO_ADD.bits();
+    index.add(&announced).expect("announce");
+    index.write().expect("write index");
+    write(tmp.path(), "new.txt", "the only copy\n");
+
+    assert!(!restore_staged_exactly(&repo, "new.txt").expect("answered"));
+
+    let kept = std::fs::read_to_string(tmp.path().join("new.txt")).expect("read");
+    assert_eq!(kept, "the only copy\n");
+}
