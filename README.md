@@ -164,7 +164,12 @@ checks do not establish that Studio launches it.
    and writes the receipt and archive. Linux builds run in [`hostBuild.Dockerfile`](scripts/release/hostBuild.Dockerfile)
    (Debian 11, pinned image digest and apt snapshot) and must stay within the
    upstream GLIBC ceilings (x64 2.34, arm64 2.30). Windows uses
-   `-C target-feature=+crt-static`.
+   `-C target-feature=+crt-static`. A binary may only need shared libraries that
+   the operating system itself provides: `systemLibraries` in
+   [`policy.json`](scripts/release/policy.json) lists them for each target, and
+   [`linked_libraries.py`](scripts/release/linked_libraries.py) refuses any
+   other. The smoke cannot find such a library, because it runs on the machine
+   that has it. The bundled libgit2 is always used (`vendored-libgit2`).
 4. **Host smoke** ([`smoke.py`](scripts/release/smoke.py)) runs each built
    binary on its runner: startup and listening event, `/health`,
    `update_check_disabled_by_default` (HTTP 400 / `UPDATE_CHECK_DISABLED`), custom ACP

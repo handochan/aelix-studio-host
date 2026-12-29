@@ -27,6 +27,7 @@ ROOT = HERE.parents[1]
 TAG_PATTERN = re.compile(r'^host-v(\d+\.\d+\.\d+)-aelix\.([1-9]\d*)$')
 sys.path.insert(0, str(HERE))
 from build import archive_name, asset_label  # noqa: E402
+import linked_libraries  # noqa: E402
 import notices  # noqa: E402
 import lgpl_notice  # noqa: E402
 
@@ -134,8 +135,11 @@ def assemble(label, source, output, commit, environment):
         binary = receipt['binary']
         if member_names(archive) != [binary, *MEMBERS]:
             raise ValueError(name + ': unexpected archive members ' + repr(member_names(archive)))
-        if digest_bytes(read_member(archive, binary)) != receipt['binarySha256']:
+        raw = read_member(archive, binary)
+        if digest_bytes(raw) != receipt['binarySha256']:
             raise ValueError(name + ': archived binary differs from its receipt')
+        if linked_libraries.check(linked_libraries.linked(raw, name), name, spec) != receipt.get('linkedLibraries'):
+            raise ValueError(name + ': linked libraries differ from the build receipt')
         if json.loads(read_member(archive, 'build-receipt.json')) != receipt:
             raise ValueError(name + ': archived receipt differs')
         for notice in ('LICENSE', 'NOTICE'):
@@ -159,6 +163,7 @@ def assemble(label, source, output, commit, environment):
             'buildContainer': receipt.get('buildContainer'),
             'maximumGlibcVersionNeeded': receipt.get('maximumGlibcVersionNeeded'),
             'glibcCeiling': receipt.get('glibcCeiling'),
+            'linkedLibraries': receipt['linkedLibraries'],
             'thirdPartyNotices': receipt['thirdPartyNotices'],
             'smoke': {key: smoke.get(key) for key in ('status', 'checks', 'version')},
         }

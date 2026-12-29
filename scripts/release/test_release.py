@@ -15,10 +15,12 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import build  # noqa: E402
 import identity  # noqa: E402
+import linked_libraries  # noqa: E402
 import provenance  # noqa: E402
 import smoke  # noqa: E402
 import notices  # noqa: E402
 import lgpl_notice  # noqa: E402
+from test_linked_libraries import binary_for  # noqa: E402
 from test_notices import fixture_bundle  # noqa: E402
 
 ROOT = HERE.parents[1]
@@ -161,11 +163,12 @@ class AssembleTests(unittest.TestCase):
         download.start()
         self.addCleanup(download.stop)
 
-    def make_target(self, source, name, spec, label, binary_bytes=b'host', smoke_status='passed',
+    def make_target(self, source, name, spec, label, binary_bytes=None, smoke_status='passed',
                     version='aelix-studio-host 0.2.2', binary_name=None, archive_filename=None):
         directory = source / ('release-' + name)
         directory.mkdir(parents=True)
         binary = binary_name or POLICY['binary'] + ('.exe' if name.startswith('win32-') else '')
+        binary_bytes = binary_bytes or binary_for(name)
         (directory / binary).write_bytes(binary_bytes)
         receipt = {
             'status': 'built', 'commit': COMMIT, 'tree': 'b' * 40, 'dirty': False, 'label': label, 'target': name,
@@ -176,6 +179,7 @@ class AssembleTests(unittest.TestCase):
             'cargoLockSha256': 'c' * 64, 'licenseSha256': 'd' * 64, 'noticeSha256': 'e' * 64,
             'policySha256': 'f' * 64, 'buildRecipeSha256': '0' * 64, 'checkoutFilesVerified': 1440,
             'archive': archive_filename or build.archive_name(label, spec['rustTarget']), 'version': version,
+            'linkedLibraries': linked_libraries.linked(binary_bytes, name),
         }
         text, inventory, result = fixture_bundle(spec['rustTarget'], label=label, commit=COMMIT)
         receipt['thirdPartyNotices'] = result
@@ -210,6 +214,7 @@ class AssembleTests(unittest.TestCase):
                 self.assertEqual(target['binary'], binary)
                 self.assertEqual(provenance.member_names(output / target['archive']), [binary, *provenance.MEMBERS])
                 self.assertEqual(target['thirdPartyNotices']['status'], 'passed')
+                self.assertEqual(target['linkedLibraries'], linked_libraries.linked(binary_for(name), name))
                 notices.verify_output(source / ('release-' + name))
             self.assertEqual(result['upstream']['commitsSinceUpstream'], 3)
             self.assertTrue(result['build']['runUrl'].endswith('/actions/runs/42'))
