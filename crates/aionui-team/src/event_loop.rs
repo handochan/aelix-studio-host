@@ -301,6 +301,11 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
     ctx.session
         .work_coordinator()
         .end_stopped_batch(&batch, "stopped_turn_ended");
+    // The rules of the team came with this message. An agent that has lost it
+    // gets them again with the next one.
+    if input.has_role_prompt && !matches!(&result, Ok(outcome) if outcome.kept_input) {
+        let _ = ctx.scheduler.require_role_prompt(&ctx.slot_id).await;
+    }
     let outcome = match result {
         Ok(outcome) => outcome,
         Err(error) if !started_seen.load(Ordering::SeqCst) && is_retryable_start_skip(&error) => {

@@ -58,6 +58,8 @@ pub(crate) enum ConversationTurnStatus {
 pub(crate) struct ConversationTurnResult {
     pub status: ConversationTurnStatus,
     pub error_message: Option<String>,
+    /// As in [`ConversationAgentTurnOutcome`](crate::service::ConversationAgentTurnOutcome).
+    pub kept_input: bool,
 }
 
 pub(crate) struct ConversationTurnOrchestrator {
@@ -83,6 +85,7 @@ struct TurnAttemptInput {
 }
 
 struct TurnAttemptResult {
+    kept_input: bool,
     outcome: RelayOutcome,
     summary: TurnAttemptSummary,
     agent_type: AgentType,
@@ -106,6 +109,7 @@ impl ConversationTurnOrchestrator {
         ConversationTurnResult {
             status: ConversationTurnStatus::Completed,
             error_message: None,
+            kept_input: false,
         }
     }
 
@@ -198,6 +202,7 @@ impl ConversationTurnOrchestrator {
                 return Err(ConversationTurnResult {
                     status: ConversationTurnStatus::Failed,
                     error_message: Some(failure_message),
+                    kept_input: false,
                 });
             }
         };
@@ -234,6 +239,7 @@ impl ConversationTurnOrchestrator {
             return Err(ConversationTurnResult {
                 status: ConversationTurnStatus::Failed,
                 error_message: Some(failure_message),
+                kept_input: false,
             });
         }
 
@@ -349,6 +355,7 @@ impl ConversationTurnOrchestrator {
                         return Err(ConversationTurnResult {
                             status: ConversationTurnStatus::Failed,
                             error_message: Some(failure_message),
+                            kept_input: false,
                         });
                     }
                 }
@@ -378,6 +385,7 @@ impl ConversationTurnOrchestrator {
                 return Err(ConversationTurnResult {
                     status: ConversationTurnStatus::Failed,
                     error_message: Some(send_error_display_message(&send_error)),
+                    kept_input: false,
                 });
             }
             if !runtime_state.register_sender(&input.conv_id, &dispatch, &agent) {
@@ -484,6 +492,11 @@ impl ConversationTurnOrchestrator {
         }
 
         Ok(TurnAttemptResult {
+            // A continuation follows an answer. A tool call or a question to
+            // the user also means that the answer which asks for it is complete.
+            kept_input: !dispatch.is_stopped()
+                || continuation_count > input.continuation_count
+                || aggregate_summary.saw_tool_or_side_effect,
             outcome: last_outcome.unwrap_or_default(),
             summary: aggregate_summary,
             agent_type: agent.agent_type(),
@@ -512,6 +525,7 @@ impl ConversationTurnOrchestrator {
         let mut replay_started_at = None;
         let mut final_error_message;
         let mut auth_failure = false;
+        let mut kept_input;
 
         info!(conversation_id = %conv_id, turn_id = %turn_id, "conversation turn orchestrator started");
 
@@ -537,11 +551,13 @@ impl ConversationTurnOrchestrator {
             {
                 Ok(result) => result,
                 Err(result) => {
+                    kept_input = result.kept_input;
                     final_error_message = result.error_message;
                     break result.status == ConversationTurnStatus::Failed;
                 }
             };
 
+            kept_input = attempt_result.kept_input;
             // Track the final attempt's auth signal so the post-loop availability
             // write-back can reflect "needs sign-in" (last iteration wins).
             auth_failure = terminal_is_auth_failure(&attempt_result.outcome);
@@ -698,6 +714,7 @@ impl ConversationTurnOrchestrator {
                 ConversationTurnStatus::Completed
             },
             error_message: if final_failed { final_error_message } else { None },
+            kept_input,
         }
     }
 }

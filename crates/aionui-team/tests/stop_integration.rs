@@ -43,6 +43,9 @@ const PATIENCE: Duration = Duration::from_secs(5);
 
 type TurnEnd = Result<AgentTurnStatus, AgentTurnExecutionError>;
 
+/// The first heading of the rules that come with an agent's first message.
+const RULES: &str = "## Team Governance";
+
 /// One turn that the event loop asked for.
 struct Turn {
     id: String,
@@ -50,7 +53,8 @@ struct Turn {
     message_ids: Vec<String>,
     start: Option<oneshot::Sender<()>>,
     started: Option<oneshot::Receiver<()>>,
-    end: oneshot::Sender<TurnEnd>,
+    /// How the turn ends, and whether the agent then still has its message.
+    end: oneshot::Sender<(TurnEnd, bool)>,
 }
 
 impl Turn {
@@ -69,11 +73,16 @@ impl Turn {
     }
 
     fn end(self, end: TurnEnd) {
-        self.end.send(end).unwrap();
+        self.end.send((end, true)).unwrap();
     }
 
     fn complete(self) {
         self.end(Ok(AgentTurnStatus::Completed));
+    }
+
+    /// As Aelix ends a turn that is stopped before its first answer.
+    fn forget(self) {
+        self.end.send((Ok(AgentTurnStatus::Completed), false)).unwrap();
     }
 }
 
@@ -133,12 +142,13 @@ impl AgentTurnExecutionPort for Ports {
             .await;
             started_tx.send(()).ok();
         }
-        let status = end_rx.await.unwrap_or(Ok(AgentTurnStatus::Completed))?;
+        let (end, kept_input) = end_rx.await.unwrap_or((Ok(AgentTurnStatus::Completed), true));
         Ok(AgentTurnOutcome {
             conversation_id: request.conversation_id,
             turn_id,
-            status,
+            status: end?,
             runtime: None,
+            kept_input,
         })
     }
 }
@@ -543,6 +553,49 @@ async fn stop_of_an_ended_turn_spares_the_next_message() {
     stage.cancel().await.accept();
     assert_eq!(stop.await.unwrap().unwrap(), TeamPauseOutcome::Stopped);
     turn.complete();
+    stage.session.stop();
+}
+
+/// An agent that has lost its first message gets the rules of the team again,
+/// once. One that still has the message does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn rules_of_the_team_come_again_only_to_an_agent_that_has_lost_them() {
+    for slot_id in [LEAD, MEMBER] {
+        for is_kept in [false, true] {
+            let mut stage = Stage::new().await;
+            let (_, turn) = stage.work_on(slot_id, "run the command").await;
+            assert_eq!(turn.content.matches(RULES).count(), 1);
+            let stop = stage.stop(slot_id);
+            stage.cancel().await.accept();
+            stop.await.unwrap().unwrap();
+            if is_kept {
+                turn.complete();
+            } else {
+                turn.forget();
+            }
+
+            let next = stage.send(slot_id, "something else").await;
+            let content = stage.expect_turn(slot_id, &[&next]).await;
+            assert_eq!(content.matches(RULES).count(), usize::from(!is_kept), "{slot_id}");
+            let last = stage.send(slot_id, "and that").await;
+            let content = stage.expect_turn(slot_id, &[&last]).await;
+            assert_eq!(content.matches(RULES).count(), 0, "{slot_id}");
+            stage.session.stop();
+        }
+    }
+}
+
+/// A first start that fails has not brought the rules to the agent either.
+#[tokio::test(flavor = "multi_thread")]
+async fn rules_of_the_team_come_again_after_a_start_that_failed() {
+    let mut stage = Stage::new().await;
+    let message = stage.send(MEMBER, "run the command").await;
+    let turn = stage.turn(MEMBER).await;
+    assert!(turn.content.contains(RULES));
+    turn.end(Err(failed("agent did not start")));
+
+    let content = stage.expect_turn(MEMBER, &[&message]).await;
+    assert!(content.contains(RULES));
     stage.session.stop();
 }
 

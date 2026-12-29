@@ -400,6 +400,10 @@ pub struct ConversationAgentTurnOutcome {
     pub status: ConversationAgentTurnStatus,
     pub error_message: Option<String>,
     pub runtime: ConversationRuntimeSummary,
+    /// Whether the agent still has the input of this turn. It has not if it
+    /// never got the input, or if the turn was stopped before the agent had
+    /// answered or used a tool: Aelix then forgets it (aelix-ai ADR-0286).
+    pub kept_input: bool,
 }
 
 // ── Construction & Dependency Injection ──────────────────────────────
@@ -4579,6 +4583,7 @@ impl ConversationService {
                     status: ConversationAgentTurnStatus::Failed,
                     error_message: Some(send_error_display_message(&send_error)),
                     runtime: self.runtime_summary_for(&request.conversation_id).await,
+                    kept_input: false,
                 });
             }
         };
@@ -4614,6 +4619,7 @@ impl ConversationService {
                 ConversationTurnStatus::Failed => ConversationAgentTurnStatus::Failed,
             },
             error_message: result.error_message,
+            kept_input: result.kept_input,
         })
     }
 

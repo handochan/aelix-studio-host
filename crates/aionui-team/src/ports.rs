@@ -230,6 +230,9 @@ pub struct AgentTurnOutcome {
     pub turn_id: String,
     pub status: AgentTurnStatus,
     pub runtime: Option<ConversationRuntimeSummary>,
+    /// Whether the agent still has the message of this turn. It has not if it
+    /// never got it, or if the turn was stopped too early for the agent.
+    pub kept_input: bool,
 }
 
 #[derive(Debug, thiserror::Error)]

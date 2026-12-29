@@ -60,6 +60,8 @@ pub struct WakeInput {
     pub unread: Vec<crate::types::MailboxMessage>,
     /// Role of the wake target.
     pub agent_role: TeammateRole,
+    /// `first_message` begins with the role prompt, the rules of the team.
+    pub has_role_prompt: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -505,6 +507,7 @@ impl TeamSession {
                         first_message,
                         unread: claimed_unread,
                         agent_role: agent.role,
+                        has_role_prompt: needs_role_prompt,
                     },
                 })
             }
@@ -2593,6 +2596,7 @@ mod tests {
                 turn_id: "turn-background".into(),
                 status: crate::ports::AgentTurnStatus::Completed,
                 runtime: None,
+                kept_input: true,
             })
         }
     }
@@ -2645,6 +2649,7 @@ mod tests {
                 turn_id: "turn-test".into(),
                 status: crate::ports::AgentTurnStatus::Completed,
                 runtime: None,
+                kept_input: true,
             })
         }
     }
