@@ -20,6 +20,8 @@ pub(super) struct ActiveBatch {
     pub(super) batch: WorkBatch,
     pub(super) turn_id: Option<String>,
     pub(super) started_at_ms: Option<aionui_common::TimestampMs>,
+    /// Stops of the user that wait for the agent's answer.
+    open_stops: usize,
 }
 
 #[derive(Debug)]
@@ -610,6 +612,7 @@ impl SlotWorkCoordinator {
             batch: batch.clone(),
             turn_id: None,
             started_at_ms: None,
+            open_stops: 0,
         });
         let slot_snapshot = Self::slot_snapshot_locked(&state, slot_id);
         let summaries = Self::run_summaries_locked(&state, team_run_ids);
@@ -1144,16 +1147,29 @@ impl SlotWorkCoordinator {
         CommitResult::Committed
     }
 
-    pub(crate) fn pause_slot(&self, slot_id: &str) -> PauseWorkResult {
+    /// If `turn_id` names a turn that is not active any more, the Stop comes too
+    /// late and changes nothing: what runs or waits by now is something else.
+    pub(crate) fn pause_slot(&self, slot_id: &str, turn_id: Option<&str>) -> PauseWorkResult {
         let mut state = self.lock_state();
         let slot = state
             .slots
             .entry(slot_id.to_owned())
             .or_insert_with(|| SlotState::new(TeamRunTargetRole::Teammate));
+        let active_turn_id = slot.active.as_ref().and_then(|active| active.turn_id.as_deref());
+        if turn_id.is_some() && turn_id != active_turn_id {
+            return PauseWorkResult {
+                cancel_target: None,
+                slot: Self::slot_snapshot_locked(&state, slot_id).expect("named slot exists"),
+                turn_ended: true,
+            };
+        }
         slot.paused = true;
-        let cancel_target = slot.active.as_ref().map(|active| BatchCancelTarget {
-            batch: active.batch.clone(),
-            turn_id: active.turn_id.clone(),
+        let cancel_target = slot.active.as_mut().map(|active| {
+            active.open_stops += 1;
+            BatchCancelTarget {
+                batch: active.batch.clone(),
+                turn_id: active.turn_id.clone(),
+            }
         });
         if let Some(target) = &cancel_target {
             slot.stop_messages(&target.batch);
@@ -1164,30 +1180,40 @@ impl SlotWorkCoordinator {
         PauseWorkResult {
             cancel_target,
             slot: snapshot,
+            turn_ended: false,
         }
     }
 
-    /// The user stops one running batch without pausing its slot.
-    pub(crate) fn stop_batch(&self, batch: &WorkBatch) {
+    /// The user stops one running batch without pausing its slot. Returns
+    /// `false` when the batch has ended already.
+    pub(crate) fn stop_batch(&self, batch: &WorkBatch) -> bool {
         let mut state = self.lock_state();
-        if self.is_current_batch(&state, batch)
-            && let Some(slot) = state.slots.get_mut(&batch.slot_id)
-        {
-            slot.stop_messages(batch);
+        if !self.is_current_batch(&state, batch) {
+            return false;
         }
+        let slot = state.slots.get_mut(&batch.slot_id).expect("current batch slot exists");
+        if let Some(active) = slot.active.as_mut() {
+            active.open_stops += 1;
+        }
+        slot.stop_messages(batch);
+        true
     }
 
-    /// The agent did not take the Stop, so a batch that still runs is ordinary
-    /// work again and another Stop can try. Returns `false` when the batch has
-    /// ended meanwhile: then it was stopped.
+    /// The agent did not take a Stop. Unless another one waits for its answer,
+    /// a batch that still runs is ordinary work again. Returns `false` when the
+    /// batch has ended meanwhile: then it was stopped.
     pub(crate) fn withdraw_stop(&self, batch: &WorkBatch) -> bool {
         let mut state = self.lock_state();
         if !self.is_current_batch(&state, batch) {
             return false;
         }
-        if let Some(slot) = state.slots.get_mut(&batch.slot_id) {
-            for message_id in &batch.mailbox_message_ids {
-                slot.stopped_messages.remove(message_id);
+        let slot = state.slots.get_mut(&batch.slot_id).expect("current batch slot exists");
+        if let Some(active) = slot.active.as_mut() {
+            active.open_stops = active.open_stops.saturating_sub(1);
+            if active.open_stops == 0 {
+                for message_id in &batch.mailbox_message_ids {
+                    slot.stopped_messages.remove(message_id);
+                }
             }
         }
         true

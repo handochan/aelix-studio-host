@@ -312,6 +312,8 @@ pub(crate) struct InterruptBatchResult {
 pub(crate) struct PauseWorkResult {
     pub(crate) cancel_target: Option<BatchCancelTarget>,
     pub(crate) slot: SlotWorkSnapshot,
+    /// The named turn was not active any more, so nothing was paused.
+    pub(crate) turn_ended: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

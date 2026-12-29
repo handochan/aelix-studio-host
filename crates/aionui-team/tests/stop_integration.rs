@@ -371,7 +371,7 @@ impl Stage {
     fn stop(&self, slot_id: &str) -> JoinHandle<Result<TeamPauseOutcome, TeamError>> {
         let session = self.session.clone();
         let slot_id = slot_id.to_owned();
-        tokio::spawn(async move { session.pause_agent(&slot_id, Some("user_stop".into())).await })
+        tokio::spawn(async move { session.pause_agent(&slot_id, None, Some("user_stop".into())).await })
     }
 
     async fn cancel(&mut self) -> Cancel {
@@ -510,14 +510,84 @@ async fn turn_that_ends_during_the_stop_is_not_repeated() {
     }
 }
 
+/// The turn ends by itself, and the next message begins before Stop arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_of_an_ended_turn_spares_the_next_message() {
+    let mut stage = Stage::new().await;
+    let (_, turn) = stage.work_on(MEMBER, "a short task").await;
+    let ended = turn.id.clone();
+    let next = stage.send(MEMBER, "then this").await;
+    turn.complete();
+
+    let mut turn = stage.turn(MEMBER).await;
+    assert_eq!(turn.message_ids, from_ref(&next));
+    let late_stop = stage.session.pause_agent(MEMBER, Some(&ended), None);
+    assert_eq!(late_stop.await.unwrap(), TeamPauseOutcome::TurnEnded);
+    turn.run().await;
+    let late_stop = stage.session.pause_agent(MEMBER, Some(&ended), None);
+    assert_eq!(late_stop.await.unwrap(), TeamPauseOutcome::TurnEnded);
+    assert_eq!(stage.unread(MEMBER).await, from_ref(&next));
+    turn.complete();
+    stage.wait_until_read(MEMBER, &next).await;
+
+    // Nothing runs now. The agent is not paused, so it takes what comes.
+    let late_stop = stage.session.pause_agent(MEMBER, Some(&ended), None);
+    assert_eq!(late_stop.await.unwrap(), TeamPauseOutcome::TurnEnded);
+    let from_lead = stage.leave_in_mailbox(MEMBER, "from the lead").await;
+    stage.session.event_loops().notify(MEMBER);
+    stage.expect_turn(MEMBER, &[&from_lead]).await;
+
+    let (_, turn) = stage.work_on(MEMBER, "run the command").await;
+    let (session, turn_id) = (stage.session.clone(), turn.id.clone());
+    let stop = tokio::spawn(async move { session.pause_agent(MEMBER, Some(&turn_id), None).await });
+    stage.cancel().await.accept();
+    assert_eq!(stop.await.unwrap().unwrap(), TeamPauseOutcome::Stopped);
+    turn.complete();
+    stage.session.stop();
+}
+
+/// One of them is refused. The other one still ends the message for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_stop_does_not_undo_another_one() {
+    for is_first_refused in [true, false] {
+        let mut stage = Stage::new().await;
+        let (stopped, turn) = stage.work_on(LEAD, "run the command").await;
+        let first = stage.stop(LEAD);
+        let first_cancel = stage.cancel().await;
+        let second = stage.stop(LEAD);
+        let second_cancel = stage.cancel().await;
+        let (refused, refused_cancel, accepted, accepted_cancel) = if is_first_refused {
+            (first, first_cancel, second, second_cancel)
+        } else {
+            (second, second_cancel, first, first_cancel)
+        };
+
+        refused_cancel.refuse();
+        assert!(refused.await.unwrap().is_err());
+        turn.end(Ok(AgentTurnStatus::Failed));
+        stage.wait_until_read(LEAD, &stopped).await;
+        accepted_cancel.accept();
+        assert_eq!(accepted.await.unwrap().unwrap(), TeamPauseOutcome::Stopped);
+
+        let next = stage.send(LEAD, "something else").await;
+        stage.expect_turn(LEAD, &[&next]).await;
+        stage.expect_quiet(LEAD).await;
+        stage.session.stop();
+    }
+}
+
 /// Two windows can stop the same agent.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_stops_at_the_same_time_are_one() {
     let mut stage = Stage::new().await;
     let (stopped, turn) = stage.work_on(LEAD, "run the command").await;
     let session = stage.session.clone();
-    let both =
-        tokio::spawn(async move { tokio::join!(session.pause_agent(LEAD, None), session.pause_agent(LEAD, None)) });
+    let both = tokio::spawn(async move {
+        tokio::join!(
+            session.pause_agent(LEAD, None, None),
+            session.pause_agent(LEAD, None, None)
+        )
+    });
     let cancels = [stage.cancel().await, stage.cancel().await];
     cancels.into_iter().for_each(Cancel::accept);
 
@@ -582,7 +652,7 @@ async fn work_without_a_team_run_can_be_stopped() {
     assert_eq!(turn.message_ids, from_ref(&left_over));
     turn.run().await;
     assert_eq!(stage.session.team_run_manager().current_active_run_id(), None);
-    let error = stage.session.pause_slot_work("ended-run", MEMBER, None).await;
+    let error = stage.session.pause_slot_work("ended-run", MEMBER, None, None).await;
     assert_eq!(
         error.unwrap_err().to_string(),
         "Invalid request: team run ended-run is not active"
@@ -594,7 +664,7 @@ async fn work_without_a_team_run_can_be_stopped() {
     stage.expect_turn(MEMBER, &[&next]).await;
     stage.expect_quiet(MEMBER).await;
     assert_eq!(stage.read_events(&left_over), 1);
-    let error = stage.session.pause_agent("nobody", None).await;
+    let error = stage.session.pause_agent("nobody", None, None).await;
     assert_eq!(error.unwrap_err().to_string(), "Agent not found: nobody");
     stage.session.stop();
 }

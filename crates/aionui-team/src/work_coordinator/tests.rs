@@ -296,7 +296,7 @@ fn foreground_message_resumes_paused_slot() {
     let coordinator = coordinator();
     coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
     enqueue(&coordinator, WorkSource::McpSendMessage, "background");
-    coordinator.pause_slot("lead-1");
+    coordinator.pause_slot("lead-1", None);
     enqueue(&coordinator, WorkSource::UserIntervention, "intervention");
 
     let ReconcileDecision::Claim(first) = coordinator.next("lead-1") else {
@@ -826,7 +826,7 @@ fn pause_cancels_running_batch_and_retains_queued_work() {
     enqueue(&coordinator, WorkSource::McpSendMessage, "retained");
     recorder.slot_work.lock().unwrap().clear();
 
-    let paused = coordinator.pause_slot("lead-1");
+    let paused = coordinator.pause_slot("lead-1", None);
     assert_eq!(paused.cancel_target.unwrap().batch, running);
     {
         let snapshots = recorder.slot_work.lock().unwrap();
@@ -882,7 +882,7 @@ fn stopped_messages_never_become_work_again() {
         let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
             panic!("message must be claimable");
         };
-        coordinator.pause_slot("lead-1");
+        coordinator.pause_slot("lead-1", None);
         settle(&coordinator, &batch);
         assert_eq!(coordinator.stopped_unread("lead-1"), vec!["stopped"], "{name}");
 
@@ -928,13 +928,14 @@ fn withdrawn_stop_leaves_the_batch_as_it_was() {
     let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
         panic!("message must be claimable");
     };
-    coordinator.pause_slot("lead-1");
+    coordinator.pause_slot("lead-1", None);
 
     assert!(coordinator.withdraw_stop(&batch));
     assert!(coordinator.stopped_unread("lead-1").is_empty());
     coordinator.end_stopped_batch(&batch, "stopped_turn_ended");
     assert_eq!(coordinator.complete_batch(&batch), CommitResult::Committed);
     assert!(!coordinator.withdraw_stop(&batch), "an ended batch cannot go on");
+    assert!(!coordinator.stop_batch(&batch), "nor can it be stopped any more");
 }
 
 #[test]
@@ -944,7 +945,7 @@ fn pause_queued_only_slot_publishes_paused_snapshot() {
     enqueue(&coordinator, WorkSource::McpSendMessage, "queued");
     recorder.slot_work.lock().unwrap().clear();
 
-    let paused = coordinator.pause_slot("lead-1");
+    let paused = coordinator.pause_slot("lead-1", None);
 
     assert!(paused.cancel_target.is_none());
     let snapshots = recorder.slot_work.lock().unwrap();

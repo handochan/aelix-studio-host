@@ -610,6 +610,13 @@ async fn pause_agent_endpoint_tells_nothing_to_stop_from_an_error() {
         json!({ "success": true, "data": { "outcome": "nothing_to_stop" } })
     );
 
+    let late_stop = json!({ "reason": "user_stop", "turn_id": "turn_ended_already" });
+    let req = json_with_token("POST", &path, late_stop, &token, &csrf);
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    assert_eq!(body["data"], json!({ "outcome": "turn_ended" }));
+
     let req = json_with_token("POST", &path, stop.clone(), "not-a-real-token", &csrf);
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);

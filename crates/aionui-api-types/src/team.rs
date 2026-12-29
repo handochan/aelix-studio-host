@@ -376,10 +376,15 @@ pub struct CancelTeamChildTurnRequest {
 pub struct PauseTeamSlotRequest {
     #[serde(default)]
     pub reason: Option<String>,
+    /// The turn that the user wants to stop. Without it, the Stop means
+    /// whatever the agent does when the request arrives.
+    #[serde(default)]
+    pub turn_id: Option<String>,
 }
 
-/// What the user's Stop found. Either way, nothing that waits for the agent
-/// starts until the user writes to it or somebody interrupts it.
+/// What the user's Stop found. After `Stopped` and `NothingToStop`, nothing
+/// that waits for the agent starts until the user writes to it or somebody
+/// interrupts it.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TeamPauseOutcome {
@@ -387,6 +392,8 @@ pub enum TeamPauseOutcome {
     Stopped,
     /// Nothing was running, which is no error.
     NothingToStop,
+    /// The named turn is not the active one any more. Nothing has changed.
+    TurnEnded,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

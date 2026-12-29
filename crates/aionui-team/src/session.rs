@@ -1255,7 +1255,11 @@ impl TeamSession {
                 "agent {slot_id} is not active in team run {team_run_id}"
             )));
         }
-        self.work_coordinator.stop_batch(&batch);
+        if !self.work_coordinator.stop_batch(&batch) {
+            return Err(TeamError::InvalidRequest(format!(
+                "slot has no active batch: {slot_id}"
+            )));
+        }
         if let Some(turn_id) = snapshot.active_turn_id {
             let agent = self.scheduler.get_agent(slot_id).await?;
             self.cancel_stopped_turn(&batch, &agent.conversation_id, &turn_id)
@@ -1286,6 +1290,7 @@ impl TeamSession {
         &self,
         team_run_id: &str,
         slot_id: &str,
+        turn_id: Option<&str>,
         reason: Option<String>,
     ) -> Result<TeamPauseOutcome, TeamError> {
         if self.team_run_manager.current_active_run_id().as_deref() != Some(team_run_id) {
@@ -1293,14 +1298,23 @@ impl TeamSession {
                 "team run {team_run_id} is not active"
             )));
         }
-        self.pause_agent(slot_id, reason).await
+        self.pause_agent(slot_id, turn_id, reason).await
     }
 
     /// The user's Stop of one agent, whatever team run its work belongs to.
-    /// Work that was recovered from the mailbox belongs to none.
-    pub async fn pause_agent(&self, slot_id: &str, reason: Option<String>) -> Result<TeamPauseOutcome, TeamError> {
+    /// Work that was recovered from the mailbox belongs to none. `turn_id` keeps
+    /// a Stop that comes too late from hitting the next message.
+    pub async fn pause_agent(
+        &self,
+        slot_id: &str,
+        turn_id: Option<&str>,
+        reason: Option<String>,
+    ) -> Result<TeamPauseOutcome, TeamError> {
         let agent = self.scheduler.get_agent(slot_id).await?;
-        let outcome = self.work_coordinator.pause_slot(slot_id);
+        let outcome = self.work_coordinator.pause_slot(slot_id, turn_id);
+        if outcome.turn_ended {
+            return Ok(TeamPauseOutcome::TurnEnded);
+        }
         let Some(target) = outcome.cancel_target else {
             return Ok(TeamPauseOutcome::NothingToStop);
         };
@@ -3657,7 +3671,10 @@ mod tests {
             .await
             .unwrap();
 
-        let outcome = session.pause_agent("lead-1", Some("user_stop".into())).await.unwrap();
+        let outcome = session
+            .pause_agent("lead-1", None, Some("user_stop".into()))
+            .await
+            .unwrap();
         assert_eq!(outcome, TeamPauseOutcome::Stopped);
         assert_eq!(unread_ids(&session, "lead-1").await, vec![queued.id]);
         session.stop();

@@ -1599,7 +1599,7 @@ async fn turn_completion_reconciles_without_another_notify() {
 
     let ack = session.send_message("start team", None).await.unwrap();
     session
-        .pause_slot_work(&ack.run.team_run_id, "lead-1", Some("user stopped".into()))
+        .pause_slot_work(&ack.run.team_run_id, "lead-1", None, Some("user stopped".into()))
         .await
         .unwrap();
     session

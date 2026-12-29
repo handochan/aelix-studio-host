@@ -588,7 +588,7 @@ async fn pause_slot_work(
     let Json(req) = body.map_err(ApiError::from)?;
     let outcome = state
         .service
-        .pause_slot_work(&user.id, &params.id, &params.team_run_id, &params.slot_id, req.reason)
+        .pause_slot_work(&user.id, &params.id, &params.team_run_id, &params.slot_id, req)
         .await?;
     Ok(Json(ApiResponse::ok(TeamPauseSlotResponse { outcome })))
 }
@@ -602,7 +602,7 @@ async fn pause_agent(
     let Json(req) = body.map_err(ApiError::from)?;
     let outcome = state
         .service
-        .pause_agent(&user.id, &params.id, &params.slot_id, req.reason)
+        .pause_agent(&user.id, &params.id, &params.slot_id, req)
         .await?;
     Ok(Json(ApiResponse::ok(TeamPauseSlotResponse { outcome })))
 }
