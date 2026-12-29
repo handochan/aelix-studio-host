@@ -267,7 +267,7 @@ class LGPLNoticeTests(unittest.TestCase):
     def test_real_policy_preserves_approved_lgpl_classification_and_distribution(self):
         policy = notices.load('native-sources.json')
         package = next(p for p in policy['packages'] if p['crate'] == 'libgit2-sys')
-        self.assertEqual(package['version'], '0.18.4+1.9.3')
+        self.assertEqual(package['version'], '0.18.9+1.9.8')
         for name, distribution in [('xdiff', 'static'), ('libgit2 winhttp definitions', 'source-superset')]:
             with self.subTest(name):
                 component = next(c for c in package['components'] if c['component'] == name)
@@ -279,8 +279,8 @@ class LGPLNoticeTests(unittest.TestCase):
     def test_source_asset_binds_reviewed_archive_to_lock_and_rebuild_anchor(self):
         import provenance
         spec = lgpl_notice.source_asset()
-        self.assertEqual(spec['name'], 'libgit2-sys-0.18.4+1.9.3.crate')
-        self.assertEqual(spec['sha256'], '9b26f66f35e1871b22efcf7191564123d2a446ca0538cde63c23adfefa9b15b7')
+        self.assertEqual(spec['name'], 'libgit2-sys-0.18.9+1.9.8.crate')
+        self.assertEqual(spec['sha256'], 'a4315c5691563638d32059b225706b6c84ebff27805b2cdab83887371c4e5db3')
         self.assertEqual(spec['url'], 'https://static.crates.io/crates/libgit2-sys/' + spec['name'])
         context = lgpl_notice.source_context('dryrun-' + 'a' * 12, 'a' * 40)
         self.assertTrue(context['buildUrl'].endswith('#rebuilding-with-modified-lgpl-sources'))
