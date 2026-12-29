@@ -470,6 +470,12 @@ impl TeamSession {
 
         match self.work_coordinator.next(slot_id) {
             ReconcileDecision::Claim(batch) => {
+                // An attach that began since the snapshot above may replace the
+                // agent. It either sees this batch, or this sees the attach.
+                if let MemberRuntimeSnapshot::Attaching { .. } = self.member_runtimes.snapshot(slot_id) {
+                    self.work_coordinator.retry_start(&batch, "runtime_attaching");
+                    return Ok(PrepareBatchResult::Blocked);
+                }
                 let claimed_rows = match self
                     .mailbox
                     .peek_unread_by_ids(&self.team.id, slot_id, &batch.mailbox_message_ids)
@@ -2431,20 +2437,25 @@ async fn attach_member_runtime_inner(
         "team member runtime attach started"
     );
 
-    let attach_result = TeamSession::attach_spawned_agent_process(
-        &service,
-        &agent,
-        session.mcp_stdio_config(&agent.slot_id),
-        &user_id,
-        &task_manager,
-        kill_existing,
-    )
-    .await;
+    // No new turn begins from here on. One that is in work has started its agent
+    // itself, with the tools of this session. Its message would be lost with
+    // that agent, so the agent is left alone.
+    let attach_result = if session.work_coordinator.active_batch_id(&agent.slot_id).is_some() {
+        Ok(None)
+    } else {
+        TeamSession::attach_spawned_agent_process(
+            &service,
+            &agent,
+            session.mcp_stdio_config(&agent.slot_id),
+            &user_id,
+            &task_manager,
+            kill_existing,
+        )
+        .await
+    };
     let mcp_fingerprint = attach_result.as_ref().ok().and_then(|value| value.clone());
     if let Err(error) = attach_result {
-        service
-            .cleanup_stale_member_runtime_task(&session, &agent.conversation_id)
-            .await;
+        service.cleanup_stale_member_runtime_task(&session, &agent).await;
         let failure = sanitize_member_runtime_failure(&error);
         // Log the RAW error before it is sanitized away: the broadcast/public
         // reason is intentionally generic ("Agent runtime failed to start"),
@@ -2541,9 +2552,7 @@ async fn attach_member_runtime_inner(
         match service.register_event_loop(&session, &agent.slot_id) {
             Ok(registered) => registered,
             Err(error) => {
-                service
-                    .cleanup_stale_member_runtime_task(&session, &agent.conversation_id)
-                    .await;
+                service.cleanup_stale_member_runtime_task(&session, &agent).await;
                 let failure = MemberRuntimeFailure {
                     classification: "event_loop_registration_failed",
                     public_reason: "Agent runtime event loop could not be registered".to_owned(),
@@ -2637,9 +2646,7 @@ async fn cleanup_stale_attach(
     generation: &str,
     started_at: Instant,
 ) {
-    service
-        .cleanup_stale_member_runtime_task(session, &agent.conversation_id)
-        .await;
+    service.cleanup_stale_member_runtime_task(session, agent).await;
     info!(
         team_id = session.team_id(),
         slot_id = agent.slot_id,
@@ -3863,6 +3870,36 @@ mod tests {
             "no stale observation leaked into the acknowledgement set"
         );
         drop(claimed);
+        session.stop();
+    }
+
+    /// An attach begins after the loop has looked at the runtime and before it
+    /// has claimed its work. The message waits for the new agent.
+    #[tokio::test]
+    async fn work_that_is_claimed_during_an_attach_waits_for_its_end() {
+        let (session, repo) = start_session_with(empty_task_manager()).await;
+        let session = Arc::new(session);
+        let sent = session.send_message("first", None).await.unwrap();
+        register_test_event_loop(&session, "lead-1");
+
+        let (snapshot_tx, snapshot_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        repo.arm_peek_barrier(snapshot_tx, release_rx);
+        let preparing_session = session.clone();
+        let prepare = tokio::spawn(async move { preparing_session.prepare_next_batch("lead-1").await });
+        snapshot_rx.await.unwrap();
+        let ReserveAttach::Start(lease) = session.member_runtimes.reserve_restart("lead-1") else {
+            panic!("the runtime must be attachable");
+        };
+        release_tx.send(()).unwrap();
+        assert!(matches!(prepare.await.unwrap().unwrap(), PrepareBatchResult::Blocked));
+        assert_eq!(session.work_coordinator.active_batch_id("lead-1"), None);
+
+        assert!(session.member_runtimes.commit_ready(&lease, false));
+        let PrepareBatchResult::Execute { batch, .. } = session.prepare_next_batch("lead-1").await.unwrap() else {
+            panic!("the message must be claimable again");
+        };
+        assert_eq!(batch.mailbox_message_ids, vec![sent.message_id]);
         session.stop();
     }
 

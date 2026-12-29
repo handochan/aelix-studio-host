@@ -18,7 +18,7 @@ use crate::service::{
 };
 use crate::stream_relay::{RelayOutcome, StreamRelay, SupersedingTipTotals, TurnAttemptSummary};
 use crate::turn_continuation_policy::{ContinuationDecision, TurnContinuationPolicy};
-use crate::turn_recovery_policy::{TurnRecoveryDecision, TurnRecoveryPolicy};
+use crate::turn_recovery_policy::{TurnRecoveryDecision, TurnRecoveryPolicy, is_provider_error};
 use aionui_api_types::AgentErrorCode;
 
 fn acp_backend_from_build_options(options: &BuildTaskOptions) -> Option<&str> {
@@ -537,7 +537,7 @@ impl ConversationTurnOrchestrator {
             TurnInput::Kept
         } else if code.is_some_and(is_undelivered) && aggregate_summary.safe_to_auto_replay() {
             TurnInput::Undelivered
-        } else if dispatch.is_stopped() || code == Some(AgentErrorCode::UserAgentDisconnected) {
+        } else if dispatch.is_stopped() || (outcome.terminal.is_error() && !code.is_some_and(keeps_input)) {
             TurnInput::Uncertain
         } else {
             TurnInput::Kept
@@ -934,6 +934,12 @@ fn turn_attempt_error_message(summary: &TurnAttemptSummary) -> Option<String> {
             .unwrap_or(error.message.as_str())
             .to_owned()
     })
+}
+
+/// The agent has got the prompt and goes on after such an error. Any other one
+/// can mean that its process is gone, for example because the Host has ended it.
+fn keeps_input(code: AgentErrorCode) -> bool {
+    code == AgentErrorCode::UserAgentTurnFailedAfterDispatch || is_provider_error(code)
 }
 
 /// The agent certainly never got the prompt. Aelix refused it, as it does until

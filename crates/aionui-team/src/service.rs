@@ -1676,7 +1676,11 @@ impl TeamSessionService {
                 continue;
             }
             let reservation = match snapshot {
-                MemberRuntimeSnapshot::Ready if self.task_manager.get_task(&agent.conversation_id).is_none() => {
+                // A turn that is in work starts a missing agent itself.
+                MemberRuntimeSnapshot::Ready
+                    if self.task_manager.get_task(&agent.conversation_id).is_none()
+                        && session.work_coordinator().active_batch_id(&agent.slot_id).is_none() =>
+                {
                     session.member_runtimes().reserve_repair(&agent.slot_id)
                 }
                 MemberRuntimeSnapshot::Ready => ReserveAttach::AlreadyReady,
@@ -1835,11 +1839,7 @@ impl TeamSessionService {
         Ok(())
     }
 
-    pub(crate) async fn cleanup_stale_member_runtime_task(
-        &self,
-        captured_session: &TeamSession,
-        conversation_id: &str,
-    ) {
+    pub(crate) async fn cleanup_stale_member_runtime_task(&self, captured_session: &TeamSession, agent: &TeamAgent) {
         let lock = self
             .ensure_session_locks
             .entry(captured_session.team_id().to_owned())
@@ -1853,8 +1853,13 @@ impl TeamSessionService {
         {
             return;
         }
+        // The agent of a newer attach can be at work already.
+        let coordinator = captured_session.work_coordinator();
+        if coordinator.active_batch_id(&agent.slot_id).is_some() {
+            return;
+        }
         self.task_manager
-            .kill_and_wait(conversation_id, Some(AgentKillReason::TeamMcpRebuild))
+            .kill_and_wait(&agent.conversation_id, Some(AgentKillReason::TeamMcpRebuild))
             .await;
     }
 
@@ -3873,6 +3878,85 @@ mod tests {
         assert_eq!(statuses, vec!["pending", "ready", "pending", "ready"]);
     }
 
+    /// An agent whose process is just being started by its message looks as if
+    /// it had none. Whatever attaches it meanwhile must not end that turn.
+    #[tokio::test]
+    async fn an_agent_that_works_on_a_message_is_left_alone() {
+        for path in [
+            "the team is opened again",
+            "an attach",
+            "the clean-up of an older attach",
+        ] {
+            for is_working in [true, false] {
+                let task_manager = Arc::new(MutableTaskManager::new());
+                let (svc, _repo, _task_manager, _conv_repo, broadcaster) =
+                    setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(
+                        task_manager.clone(),
+                    );
+                let request = single_agent_team_request("Left Alone");
+                let created = svc.create_team("user-test", request).await.unwrap();
+                let slot_id = &created.assistants[0].slot_id;
+                svc.ensure_session("user-test", &created.id).await.unwrap();
+                let session = Arc::clone(&svc.sessions.get(&created.id).unwrap().session);
+                let agent = session.scheduler().get_agent(slot_id).await.unwrap();
+                let coordinator = session.work_coordinator();
+                if is_working {
+                    let message = EnqueueRequest {
+                        slot_id: slot_id.clone(),
+                        role: TeamRunTargetRole::Lead,
+                        source: WorkSource::UserMessage,
+                        binding: CausalBinding::UserVisible,
+                    };
+                    let lease = coordinator.acquire_enqueue(message).unwrap();
+                    coordinator.commit_enqueue(&lease, Some("message".into())).unwrap();
+                    let ReconcileDecision::Claim(batch) = coordinator.next(slot_id) else {
+                        panic!("the message must be claimable");
+                    };
+                    coordinator.mark_started(&batch, "turn-1");
+                }
+                let batch_id = coordinator.active_batch_id(slot_id);
+                assert_eq!(batch_id.is_some(), is_working);
+                task_manager.reset_kills();
+                let attaches = || broadcaster.events_by_name("team.agentRuntimeStatusChanged").len();
+                let attaches_before = attaches();
+
+                match path {
+                    "the team is opened again" => {
+                        svc.ensure_session("user-test", &created.id).await.unwrap();
+                        assert_eq!(attaches() == attaches_before, is_working);
+                    }
+                    "an attach" => {
+                        let ReserveAttach::Start(lease) = session.member_runtimes().reserve_restart(slot_id) else {
+                            panic!("the runtime must be attachable");
+                        };
+                        let (service, tasks) = (svc.clone(), task_manager.clone());
+                        let user = "user-test".to_owned();
+                        let attach = super::attach_member_runtime(
+                            service,
+                            session.clone(),
+                            user,
+                            agent.clone(),
+                            tasks,
+                            lease,
+                            false,
+                        );
+                        assert!(matches!(attach.await, super::AttachOutcome::Ready));
+                    }
+                    _ => svc.cleanup_stale_member_runtime_task(&session, &agent).await,
+                }
+
+                let expected = if is_working {
+                    vec![]
+                } else {
+                    vec![agent.conversation_id]
+                };
+                assert_eq!(task_manager.kills(), expected, "{path}");
+                assert_eq!(coordinator.active_batch_id(slot_id), batch_id, "{path}");
+                session.stop();
+            }
+        }
+    }
+
     #[tokio::test]
     async fn restart_agent_runtime_rejects_absent_and_failed_members() {
         let task_manager = Arc::new(MutableTaskManager::new());
@@ -4679,7 +4763,8 @@ mod tests {
         let conversation_id = created.assistants[0].conversation_id.clone();
         task_manager.insert_mode_agent(&conversation_id);
 
-        svc.cleanup_stale_member_runtime_task(&old, &conversation_id).await;
+        let agent = old.scheduler().get_agent(&created.assistants[0].slot_id).await.unwrap();
+        svc.cleanup_stale_member_runtime_task(&old, &agent).await;
 
         assert!(task_manager.get_task(&conversation_id).is_some());
     }

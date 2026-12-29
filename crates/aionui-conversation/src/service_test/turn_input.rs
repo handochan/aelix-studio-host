@@ -179,24 +179,30 @@ async fn a_stopped_agent_keeps_its_input_only_after_a_tool_call() {
     }
 }
 
-/// Only what the agent refused or never got may be sent again. A lost
-/// connection says nothing about that: the agent can have died in its work.
+/// Only what the agent refused or never got may be sent again. An error without
+/// a known code says nothing about that: the process of the agent can be gone.
 #[tokio::test]
 async fn a_failed_turn_tells_whether_the_agent_got_its_input() {
     // Without any sign of the agent, and after it has written something.
     for (code, silent, after_text) in [
-        (AgentErrorCode::UserAgentOperationRefused, Undelivered, Kept),
-        (AgentErrorCode::UserAgentSessionLocked, Undelivered, Kept),
-        (AgentErrorCode::UserAgentBusy, Undelivered, Kept),
-        (AgentErrorCode::AionuiStateInconsistent, Undelivered, Kept),
-        (AgentErrorCode::UserAgentDisconnected, Uncertain, Uncertain),
-        (AgentErrorCode::UserAgentTurnFailedAfterDispatch, Kept, Kept),
-        (AgentErrorCode::UserAgentPromptOutcomeUnknown, Kept, Kept),
-        (AgentErrorCode::UserLlmProviderAuthFailed, Kept, Kept),
-        (AgentErrorCode::UnknownUpstreamError, Kept, Kept),
+        (Some(AgentErrorCode::UserAgentOperationRefused), Undelivered, Uncertain),
+        (Some(AgentErrorCode::UserAgentSessionLocked), Undelivered, Uncertain),
+        (Some(AgentErrorCode::UserAgentBusy), Undelivered, Uncertain),
+        (Some(AgentErrorCode::AionuiStateInconsistent), Undelivered, Uncertain),
+        (Some(AgentErrorCode::UserAgentDisconnected), Uncertain, Uncertain),
+        (
+            Some(AgentErrorCode::UserAgentPromptOutcomeUnknown),
+            Uncertain,
+            Uncertain,
+        ),
+        (Some(AgentErrorCode::UnknownUpstreamError), Uncertain, Uncertain),
+        // The Host has ended the process, for example to restart it.
+        (None, Uncertain, Uncertain),
+        (Some(AgentErrorCode::UserAgentTurnFailedAfterDispatch), Kept, Kept),
+        (Some(AgentErrorCode::UserLlmProviderAuthFailed), Kept, Kept),
     ] {
         for (seen, input) in [(vec![], silent), (vec![text()], after_text), (vec![tool()], Kept)] {
-            let mut error = ErrorEventData::legacy("failed", Some(code));
+            let mut error = ErrorEventData::legacy("failed", code);
             error.retryable = Some(false);
             let events = seen.into_iter().chain([AgentStreamEvent::Error(error)]).collect();
             let (outcome, _) = run(events, Stop::Never).await;
