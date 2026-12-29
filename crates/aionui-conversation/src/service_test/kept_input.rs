@@ -171,6 +171,28 @@ async fn a_stopped_agent_keeps_its_input_only_after_a_tool_call() {
     }
 }
 
+/// Aelix keeps the input of a turn that fails later, for example because of a
+/// wrong key. It has none if it refused the prompt.
+#[tokio::test]
+async fn a_refused_prompt_is_no_input() {
+    for (code, kept_input) in [
+        (AgentErrorCode::UserAgentOperationRefused, false),
+        (AgentErrorCode::UserAgentSessionLocked, false),
+        (AgentErrorCode::UserAgentBusy, false),
+        (AgentErrorCode::UserAgentDisconnected, false),
+        (AgentErrorCode::AionuiStateInconsistent, false),
+        (AgentErrorCode::UserAgentTurnFailedAfterDispatch, true),
+        (AgentErrorCode::UserAgentPromptOutcomeUnknown, true),
+        (AgentErrorCode::UserLlmProviderAuthFailed, true),
+    ] {
+        let mut error = ErrorEventData::legacy("failed", Some(code));
+        error.retryable = Some(false);
+        let (outcome, _) = run(vec![AgentStreamEvent::Error(error)], Stop::Never).await;
+        assert_eq!(outcome.status, ConversationAgentTurnStatus::Failed, "{code:?}");
+        assert_eq!(outcome.kept_input, kept_input, "{code:?}");
+    }
+}
+
 #[tokio::test]
 async fn an_agent_that_cannot_start_has_no_input() {
     let service = ConversationService::new(

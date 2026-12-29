@@ -491,13 +491,14 @@ impl ConversationTurnOrchestrator {
             }
         }
 
+        let outcome = last_outcome.unwrap_or_default();
+        // A continuation follows an answer. A tool call or a question to the
+        // user also means that the answer which asks for it is complete.
+        let has_answered = continuation_count > input.continuation_count || aggregate_summary.saw_tool_or_side_effect;
+        let is_lost = dispatch.is_stopped() || outcome.terminal.code().is_some_and(is_undelivered);
         Ok(TurnAttemptResult {
-            // A continuation follows an answer. A tool call or a question to
-            // the user also means that the answer which asks for it is complete.
-            kept_input: !dispatch.is_stopped()
-                || continuation_count > input.continuation_count
-                || aggregate_summary.saw_tool_or_side_effect,
-            outcome: last_outcome.unwrap_or_default(),
+            kept_input: has_answered || !is_lost,
+            outcome,
             summary: aggregate_summary,
             agent_type: agent.agent_type(),
             backend,
@@ -893,6 +894,19 @@ fn turn_attempt_error_message(summary: &TurnAttemptSummary) -> Option<String> {
 /// profile changed, a terminal has the session open, another turn holds it, or it
 /// has no model yet. Marking the agent offline would make every other assistant
 /// that runs it unavailable.
+/// The agent never got the prompt: it refused it, as Aelix does until it has a
+/// model, or the Host could not hand it over.
+fn is_undelivered(code: AgentErrorCode) -> bool {
+    matches!(
+        code,
+        AgentErrorCode::UserAgentOperationRefused
+            | AgentErrorCode::UserAgentSessionLocked
+            | AgentErrorCode::UserAgentBusy
+            | AgentErrorCode::UserAgentDisconnected
+            | AgentErrorCode::AionuiStateInconsistent
+    )
+}
+
 async fn record_agent_failure_unless_refused(
     service: &ConversationService,
     user_id: &str,
