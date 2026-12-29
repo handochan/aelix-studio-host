@@ -149,7 +149,9 @@ notify = "8"
 walkdir = "2"
 ignore = "0.4"
 zip = "9"
-git2 = { version = "0.21.0", default-features = false }
+# The bundled libgit2, never one that pkg-config finds: a system copy (Homebrew on macOS) would have to exist on
+# every user's machine, and the host does not start without it. scripts/release/linked_libraries.py checks this.
+git2 = { version = "0.21.0", default-features = false, features = ["vendored-libgit2"] }
 # Source-control discard sends untracked files to the platform trash instead of
 # unlinking them (mac/win/linux, x64 + arm64).
 trash = "5"

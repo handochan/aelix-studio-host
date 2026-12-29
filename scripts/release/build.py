@@ -35,6 +35,7 @@ NOTICE_FILES = ('LICENSE', 'NOTICE')
 
 sys.path.insert(0, str(HERE))
 import identity  # noqa: E402
+import linked_libraries  # noqa: E402
 import notices  # noqa: E402
 
 
@@ -245,6 +246,8 @@ def main():
                                 report['thirdPartyNotices'], rust_target, label=args.label, commit=commit)
         binary = output / binary_name
         shutil.copy2(target_dir / rust_target / 'release' / binary_name, binary)
+        report['linkedLibraries'] = linked_libraries.check(
+            linked_libraries.linked(binary.read_bytes(), args.target), args.target, spec)
         if container:
             checked = capture(['bash', str(ROOT / 'scripts/check-glibc-baseline.sh'), str(binary), spec['glibcMax']])
             report['glibcCeiling'] = spec['glibcMax']
