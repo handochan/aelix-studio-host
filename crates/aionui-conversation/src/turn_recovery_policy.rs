@@ -87,26 +87,29 @@ fn is_provider_turn_error(error_code: Option<AgentErrorCode>, outcome: &RelayOut
         return true;
     }
 
+    error_code.is_some_and(is_provider_error)
+}
+
+/// The model provider has failed, not the agent.
+pub(crate) fn is_provider_error(code: AgentErrorCode) -> bool {
     matches!(
-        error_code,
-        Some(
-            AgentErrorCode::UserLlmProviderAuthFailed
-                | AgentErrorCode::UserLlmProviderAwsSsoExpired
-                | AgentErrorCode::UserLlmProviderPermissionDenied
-                | AgentErrorCode::UserLlmProviderBillingRequired
-                | AgentErrorCode::UserLlmProviderConfigError
-                | AgentErrorCode::UserLlmProviderModelNotFound
-                | AgentErrorCode::UserLlmProviderUnsupportedModel
-                | AgentErrorCode::UserLlmProviderEndpointNotFound
-                | AgentErrorCode::UserLlmProviderInvalidRequest
-                | AgentErrorCode::UserLlmProviderInvalidToolSchema
-                | AgentErrorCode::UserLlmProviderContextTooLarge
-                | AgentErrorCode::UserLlmProviderRateLimited
-                | AgentErrorCode::UserLlmProviderTimeout
-                | AgentErrorCode::UserLlmProviderNetworkError
-                | AgentErrorCode::UserLlmProviderEmptyResponse
-                | AgentErrorCode::UserLlmProviderGatewayError
-        )
+        code,
+        AgentErrorCode::UserLlmProviderAuthFailed
+            | AgentErrorCode::UserLlmProviderAwsSsoExpired
+            | AgentErrorCode::UserLlmProviderPermissionDenied
+            | AgentErrorCode::UserLlmProviderBillingRequired
+            | AgentErrorCode::UserLlmProviderConfigError
+            | AgentErrorCode::UserLlmProviderModelNotFound
+            | AgentErrorCode::UserLlmProviderUnsupportedModel
+            | AgentErrorCode::UserLlmProviderEndpointNotFound
+            | AgentErrorCode::UserLlmProviderInvalidRequest
+            | AgentErrorCode::UserLlmProviderInvalidToolSchema
+            | AgentErrorCode::UserLlmProviderContextTooLarge
+            | AgentErrorCode::UserLlmProviderRateLimited
+            | AgentErrorCode::UserLlmProviderTimeout
+            | AgentErrorCode::UserLlmProviderNetworkError
+            | AgentErrorCode::UserLlmProviderEmptyResponse
+            | AgentErrorCode::UserLlmProviderGatewayError
     )
 }
 

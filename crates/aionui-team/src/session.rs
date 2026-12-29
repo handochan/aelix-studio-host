@@ -39,7 +39,7 @@ use crate::task_board::TaskBoard;
 use crate::team_run::{TeamRunManager, target_role_for};
 use crate::types::{MailboxMessage, MailboxMessageType, Team, TeamAgent, TeammateRole, TeammateStatus};
 use crate::work_coordinator::{
-    CausalBinding, CommitResult, EnqueueCommit, EnqueueDisposition, EnqueueLease, EnqueueRequest,
+    CausalBinding, CommitResult, EnqueueCommit, EnqueueDisposition, EnqueueLease, EnqueueRequest, MAX_FAILED_TURNS,
     MAX_MESSAGE_DELIVERY_FAILURES, ObserveMessagesResult, ReconcileDecision, RuntimeConstraint, SlotWorkCoordinator,
     WorkBatch,
 };
@@ -143,8 +143,8 @@ pub struct TeamSession {
     /// reconnect, or explicit re-ensure lifecycle.
     recovery_scan_completed: AtomicBool,
     /// The user's Stop and the end of the stopped turn arrive together. Only
-    /// one of them at a time marks the stopped messages read.
-    stopped_read_lock: tokio::sync::Mutex<()>,
+    /// one of them at a time marks the messages read.
+    done_read_lock: tokio::sync::Mutex<()>,
 }
 
 impl TeamSession {
@@ -236,7 +236,7 @@ impl TeamSession {
             "TeamSession started"
         );
 
-        Ok(Self {
+        let session = Self {
             team,
             scheduler,
             mailbox,
@@ -257,8 +257,93 @@ impl TeamSession {
             member_runtimes,
             prompt_dump,
             recovery_scan_completed: AtomicBool::new(false),
-            stopped_read_lock: tokio::sync::Mutex::new(()),
-        })
+            done_read_lock: tokio::sync::Mutex::new(()),
+        };
+        // Before anything runs, so that these are messages of an earlier session.
+        if let Err(error) = session.settle_interrupted_messages().await {
+            warn!(
+                team_id = %session.team.id,
+                error = %error,
+                "messages of an interrupted team session could not be settled"
+            );
+        }
+        Ok(session)
+    }
+
+    /// The last session ended while agents worked, for example because the app
+    /// was killed. They may have run commands for the messages that they had,
+    /// so nobody delivers those again. The lead hears of its teammates' ones.
+    async fn settle_interrupted_messages(&self) -> Result<(), TeamError> {
+        let interrupted = self.mailbox.list_delivered(&self.team.id).await?;
+        if interrupted.is_empty() {
+            return Ok(());
+        }
+        for agent in self.scheduler.list_agents().await {
+            let mine = interrupted
+                .iter()
+                .filter(|message| message.to_agent_id == agent.slot_id);
+            let count = mine.count();
+            if count == 0 || agent.role == TeammateRole::Lead {
+                continue;
+            }
+            let Some(lead_slot_id) = self.scheduler.find_lead_slot_id().await else {
+                break;
+            };
+            let content = format!(
+                "Teammate {} was working on {count} message(s) when the team session was interrupted. They \
+                 will not be sent again, because part of the work may be done already. Check what is done \
+                 before you assign the rest. It can take new work.",
+                agent.slot_id
+            );
+            self.mailbox
+                .write(
+                    &self.team.id,
+                    &lead_slot_id,
+                    &agent.slot_id,
+                    MailboxMessageType::Message,
+                    &content,
+                    Some("Work interrupted"),
+                )
+                .await?;
+        }
+        let ids = interrupted.iter().map(|message| message.id.clone()).collect::<Vec<_>>();
+        self.mailbox.mark_read_batch(&self.team.id, &ids).await?;
+        info!(
+            team_id = %self.team.id,
+            message_count = ids.len(),
+            "messages of an interrupted team session settled"
+        );
+        Ok(())
+    }
+
+    /// Written before the agent gets the messages, so that no end of the app can
+    /// bring them back. This session does not repeat them in any case.
+    pub(crate) async fn mark_delivered(&self, batch: &WorkBatch) {
+        let ids = &batch.mailbox_message_ids;
+        if let Err(error) = self.mailbox.mark_delivered(&self.team.id, ids).await {
+            warn!(
+                team_id = %self.team.id,
+                slot_id = %batch.slot_id,
+                batch_id = %batch.batch_id,
+                error = %error,
+                "team messages could not be marked delivered"
+            );
+        }
+    }
+
+    /// The agent certainly did not get the messages. The next attempt finds them
+    /// unread again.
+    pub(crate) async fn mark_undelivered(&self, batch: &WorkBatch) {
+        let ids = &batch.mailbox_message_ids;
+        if let Err(error) = self.mailbox.mark_undelivered(&self.team.id, ids).await {
+            warn!(
+                team_id = %self.team.id,
+                slot_id = %batch.slot_id,
+                batch_id = %batch.batch_id,
+                error = %error,
+                "undelivered team messages could not be marked unread"
+            );
+        }
     }
 
     /// Inject the composition-layer slash-command recognizer. Called once right
@@ -362,7 +447,7 @@ impl TeamSession {
                 .await?;
         }
 
-        self.mark_stopped_messages_read(slot_id).await;
+        self.mark_done_messages_read(slot_id).await;
 
         // Only intents already queued before this snapshot are eligible for stale
         // cleanup. A concurrently committed intent may not appear in the snapshot,
@@ -385,6 +470,12 @@ impl TeamSession {
 
         match self.work_coordinator.next(slot_id) {
             ReconcileDecision::Claim(batch) => {
+                // An attach that began since the snapshot above may replace the
+                // agent. It either sees this batch, or this sees the attach.
+                if let MemberRuntimeSnapshot::Attaching { .. } = self.member_runtimes.snapshot(slot_id) {
+                    self.work_coordinator.retry_start(&batch, "runtime_attaching");
+                    return Ok(PrepareBatchResult::Blocked);
+                }
                 let claimed_rows = match self
                     .mailbox
                     .peek_unread_by_ids(&self.team.id, slot_id, &batch.mailbox_message_ids)
@@ -1379,29 +1470,29 @@ impl TeamSession {
 
     async fn finish_stop(&self, batch: &WorkBatch, classification: &'static str) {
         self.work_coordinator.end_stopped_batch(batch, classification);
-        self.mark_stopped_messages_read(&batch.slot_id).await;
+        self.mark_done_messages_read(&batch.slot_id).await;
         // The loop may have given the batch up meanwhile and wait for a signal.
         self.event_loops.notify(&batch.slot_id);
     }
 
-    /// The messages of a stopped batch are done, as after an interruption: their
-    /// rows are marked read, so that neither the next work nor a new session
-    /// delivers them again. This session does not deliver them in any case, so
-    /// a failed write only leaves them for the next attempt.
-    async fn mark_stopped_messages_read(&self, slot_id: &str) {
-        let _writer = self.stopped_read_lock.lock().await;
-        let message_ids = self.work_coordinator.stopped_unread(slot_id);
+    /// Marks the messages read that are done: the user has stopped them, or the
+    /// agent has had them. Then no new session delivers them again. This one
+    /// does not in any case, so a failed write only leaves them for the next
+    /// attempt.
+    pub(crate) async fn mark_done_messages_read(&self, slot_id: &str) {
+        let _writer = self.done_read_lock.lock().await;
+        let message_ids = self.work_coordinator.done_unread(slot_id);
         if message_ids.is_empty() {
             return;
         }
         match self.mailbox.mark_read_batch(&self.team.id, &message_ids).await {
-            Ok(()) => self.work_coordinator.confirm_stopped_read(slot_id, &message_ids),
+            Ok(()) => self.work_coordinator.confirm_done_read(slot_id, &message_ids),
             Err(error) => warn!(
                 team_id = %self.team.id,
                 slot_id,
                 message_count = message_ids.len(),
                 error = %error,
-                "stopped team messages could not be marked read; retrying before the slot's next work"
+                "finished team messages could not be marked read; retrying before the slot's next work"
             ),
         }
     }
@@ -2141,14 +2232,58 @@ impl TeamSession {
              teammate is now paused: it will not pick up new work until you interrupt it with \
              team_interrupt_agent or the user intervenes. Check on it before assigning more work."
         );
+        self.tell_leader_about_failure(&lead_slot_id, slot_id, &content, "Delivery retry limit reached")
+            .await
+    }
+
+    /// Tell the lead once that a teammate's turn failed after the teammate had
+    /// its messages. The Host does not send them again, so only the lead or the
+    /// user can go on with the work.
+    pub(crate) async fn notify_leader_turn_failed(
+        &self,
+        slot_id: &str,
+        message_count: usize,
+        is_paused: bool,
+    ) -> Result<(), TeamError> {
+        let Some(lead_slot_id) = self.scheduler.find_lead_slot_id().await else {
+            return Ok(());
+        };
+        if lead_slot_id == slot_id {
+            // The user sees the error in the lead's own chat.
+            return Ok(());
+        }
+        let next = if is_paused {
+            format!(
+                "Its last {MAX_FAILED_TURNS} turns have failed, so it is now paused: it will not pick up new \
+                 work until you interrupt it with team_interrupt_agent or the user intervenes."
+            )
+        } else {
+            "It can take new work.".to_owned()
+        };
+        let content = format!(
+            "Teammate {slot_id} had {message_count} message(s) when its turn failed with an error. They \
+             will not be sent again, because part of the work may be done already. Check what is done \
+             before you assign the rest. {next}"
+        );
+        self.tell_leader_about_failure(&lead_slot_id, slot_id, &content, "Turn failed")
+            .await
+    }
+
+    async fn tell_leader_about_failure(
+        &self,
+        lead_slot_id: &str,
+        slot_id: &str,
+        content: &str,
+        summary: &str,
+    ) -> Result<(), TeamError> {
         self.mailbox
             .write(
                 &self.team.id,
-                &lead_slot_id,
+                lead_slot_id,
                 slot_id,
                 MailboxMessageType::Message,
-                &content,
-                Some("Delivery retry limit reached"),
+                content,
+                Some(summary),
             )
             .await?;
         self.wake_leader_after_recovery_message(slot_id, WorkSource::DeliveryFailureNotification)
@@ -2302,20 +2437,25 @@ async fn attach_member_runtime_inner(
         "team member runtime attach started"
     );
 
-    let attach_result = TeamSession::attach_spawned_agent_process(
-        &service,
-        &agent,
-        session.mcp_stdio_config(&agent.slot_id),
-        &user_id,
-        &task_manager,
-        kill_existing,
-    )
-    .await;
+    // No new turn begins from here on. One that is in work has started its agent
+    // itself, with the tools of this session. Its message would be lost with
+    // that agent, so the agent is left alone.
+    let attach_result = if session.work_coordinator.active_batch_id(&agent.slot_id).is_some() {
+        Ok(None)
+    } else {
+        TeamSession::attach_spawned_agent_process(
+            &service,
+            &agent,
+            session.mcp_stdio_config(&agent.slot_id),
+            &user_id,
+            &task_manager,
+            kill_existing,
+        )
+        .await
+    };
     let mcp_fingerprint = attach_result.as_ref().ok().and_then(|value| value.clone());
     if let Err(error) = attach_result {
-        service
-            .cleanup_stale_member_runtime_task(&session, &agent.conversation_id)
-            .await;
+        service.cleanup_stale_member_runtime_task(&session, &agent).await;
         let failure = sanitize_member_runtime_failure(&error);
         // Log the RAW error before it is sanitized away: the broadcast/public
         // reason is intentionally generic ("Agent runtime failed to start"),
@@ -2412,9 +2552,7 @@ async fn attach_member_runtime_inner(
         match service.register_event_loop(&session, &agent.slot_id) {
             Ok(registered) => registered,
             Err(error) => {
-                service
-                    .cleanup_stale_member_runtime_task(&session, &agent.conversation_id)
-                    .await;
+                service.cleanup_stale_member_runtime_task(&session, &agent).await;
                 let failure = MemberRuntimeFailure {
                     classification: "event_loop_registration_failed",
                     public_reason: "Agent runtime event loop could not be registered".to_owned(),
@@ -2508,9 +2646,7 @@ async fn cleanup_stale_attach(
     generation: &str,
     started_at: Instant,
 ) {
-    service
-        .cleanup_stale_member_runtime_task(session, &agent.conversation_id)
-        .await;
+    service.cleanup_stale_member_runtime_task(session, agent).await;
     info!(
         team_id = session.team_id(),
         slot_id = agent.slot_id,
@@ -2596,7 +2732,7 @@ mod tests {
                 turn_id: "turn-background".into(),
                 status: crate::ports::AgentTurnStatus::Completed,
                 runtime: None,
-                kept_input: true,
+                input: crate::ports::AgentTurnInput::Kept,
             })
         }
     }
@@ -2649,7 +2785,7 @@ mod tests {
                 turn_id: "turn-test".into(),
                 status: crate::ports::AgentTurnStatus::Completed,
                 runtime: None,
-                kept_input: true,
+                input: crate::ports::AgentTurnInput::Kept,
             })
         }
     }
@@ -3734,6 +3870,36 @@ mod tests {
             "no stale observation leaked into the acknowledgement set"
         );
         drop(claimed);
+        session.stop();
+    }
+
+    /// An attach begins after the loop has looked at the runtime and before it
+    /// has claimed its work. The message waits for the new agent.
+    #[tokio::test]
+    async fn work_that_is_claimed_during_an_attach_waits_for_its_end() {
+        let (session, repo) = start_session_with(empty_task_manager()).await;
+        let session = Arc::new(session);
+        let sent = session.send_message("first", None).await.unwrap();
+        register_test_event_loop(&session, "lead-1");
+
+        let (snapshot_tx, snapshot_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        repo.arm_peek_barrier(snapshot_tx, release_rx);
+        let preparing_session = session.clone();
+        let prepare = tokio::spawn(async move { preparing_session.prepare_next_batch("lead-1").await });
+        snapshot_rx.await.unwrap();
+        let ReserveAttach::Start(lease) = session.member_runtimes.reserve_restart("lead-1") else {
+            panic!("the runtime must be attachable");
+        };
+        release_tx.send(()).unwrap();
+        assert!(matches!(prepare.await.unwrap().unwrap(), PrepareBatchResult::Blocked));
+        assert_eq!(session.work_coordinator.active_batch_id("lead-1"), None);
+
+        assert!(session.member_runtimes.commit_ready(&lease, false));
+        let PrepareBatchResult::Execute { batch, .. } = session.prepare_next_batch("lead-1").await.unwrap() else {
+            panic!("the message must be claimable again");
+        };
+        assert_eq!(batch.mailbox_message_ids, vec![sent.message_id]);
         session.stop();
     }
 

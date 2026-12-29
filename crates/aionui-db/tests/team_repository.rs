@@ -553,6 +553,50 @@ async fn scoped_mailbox_delete_and_mark_read_do_not_cross_team_owner() {
     assert_eq!(repo.get_history("user-a", "t1", "a1", None).await.unwrap().len(), 1);
 }
 
+/// While an agent has a message, nobody else gets it. It becomes unread again
+/// only if the agent did not get it after all, and never once it is read.
+#[tokio::test]
+async fn delivered_message_is_neither_unread_nor_done() {
+    let (repo, _db) = repo().await;
+    repo.create_team(&make_team_for_user("t1", "user-a", "Team A"))
+        .await
+        .unwrap();
+    for id in ["m1", "m2", "m3"] {
+        let message = make_mailbox_msg(id, "t1", "a1", "a2", "message");
+        repo.write_message("user-a", &message).await.unwrap();
+    }
+    let ids = |rows: Vec<aionui_db::models::MailboxMessageRow>| rows.into_iter().map(|row| row.id).collect::<Vec<_>>();
+    let delivered = ["m1".to_owned(), "m2".to_owned()];
+    repo.mark_read_batch("user-a", "t1", &delivered[..1]).await.unwrap();
+    repo.mark_delivered("user-b", "t1", &delivered).await.unwrap();
+    assert!(
+        repo.list_delivered("user-a", "t1").await.unwrap().is_empty(),
+        "another user's team"
+    );
+
+    repo.mark_delivered("user-a", "t1", &delivered).await.unwrap();
+    assert_eq!(ids(repo.list_delivered("user-a", "t1").await.unwrap()), ["m2"]);
+    assert_eq!(ids(repo.peek_unread("user-a", "t1", "a1").await.unwrap()), ["m3"]);
+    assert_eq!(
+        ids(repo.read_unread_and_mark("user-a", "t1", "a1").await.unwrap()),
+        ["m3"]
+    );
+    assert!(repo.list_delivered("user-b", "t1").await.unwrap().is_empty());
+    // An older version of the app sees a message that is read.
+    let history = repo.get_history("user-a", "t1", "a1", None).await.unwrap();
+    assert!(history.iter().all(|row| row.read));
+
+    let all = ["m1".to_owned(), "m2".to_owned(), "m3".to_owned()];
+    repo.mark_undelivered("user-b", "t1", &all).await.unwrap();
+    assert!(repo.peek_unread("user-a", "t1", "a1").await.unwrap().is_empty());
+    repo.mark_undelivered("user-a", "t1", &all).await.unwrap();
+    assert_eq!(ids(repo.peek_unread("user-a", "t1", "a1").await.unwrap()), ["m2"]);
+
+    repo.mark_delivered("user-a", "t1", &all).await.unwrap();
+    repo.mark_read_batch("user-a", "t1", &all).await.unwrap();
+    assert!(repo.list_delivered("user-a", "t1").await.unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn mailbox_child_methods_do_not_cross_team_owner() {
     let (repo, _db) = repo().await;

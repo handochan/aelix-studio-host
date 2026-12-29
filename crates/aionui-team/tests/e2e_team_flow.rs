@@ -93,7 +93,7 @@ impl AgentTurnExecutionPort for RecordingTurnPort {
             turn_id,
             status: AgentTurnStatus::Completed,
             runtime: None,
-            kept_input: true,
+            input: aionui_team::ports::AgentTurnInput::Kept,
         })
     }
 }
@@ -159,7 +159,7 @@ impl AgentTurnExecutionPort for ErrorBeforeStartTurnPort {
             turn_id,
             status: AgentTurnStatus::Completed,
             runtime: None,
-            kept_input: true,
+            input: aionui_team::ports::AgentTurnInput::Kept,
         })
     }
 }
@@ -186,18 +186,18 @@ impl AgentTurnExecutionPort for SkippedBusyTurnPort {
 }
 
 #[derive(Default)]
-struct StartedThenFailedTurnPort {
+struct StartedThenRefusedTurnPort {
     requests: Arc<Mutex<Vec<AgentTurnRequest>>>,
 }
 
-impl StartedThenFailedTurnPort {
+impl StartedThenRefusedTurnPort {
     fn requests(&self) -> Arc<Mutex<Vec<AgentTurnRequest>>> {
         self.requests.clone()
     }
 }
 
 #[async_trait]
-impl AgentTurnExecutionPort for StartedThenFailedTurnPort {
+impl AgentTurnExecutionPort for StartedThenRefusedTurnPort {
     async fn run_agent_turn(&self, request: AgentTurnRequest) -> Result<AgentTurnOutcome, AgentTurnExecutionError> {
         let attempt = {
             let mut requests = self.requests.lock().unwrap();
@@ -224,7 +224,11 @@ impl AgentTurnExecutionPort for StartedThenFailedTurnPort {
                 AgentTurnStatus::Completed
             },
             runtime: None,
-            kept_input: true,
+            input: if attempt == 1 {
+                aionui_team::ports::AgentTurnInput::Undelivered
+            } else {
+                aionui_team::ports::AgentTurnInput::Kept
+            },
         })
     }
 }
@@ -287,7 +291,7 @@ impl AgentTurnExecutionPort for HoldFirstRunningTurnPort {
             turn_id,
             status: AgentTurnStatus::Completed,
             runtime: None,
-            kept_input: true,
+            input: aionui_team::ports::AgentTurnInput::Kept,
         })
     }
 }
@@ -326,7 +330,7 @@ impl AgentTurnExecutionPort for BlockingStartTurnPort {
             turn_id: "turn-late-start".into(),
             status: AgentTurnStatus::Completed,
             runtime: None,
-            kept_input: true,
+            input: aionui_team::ports::AgentTurnInput::Kept,
         })
     }
 }
@@ -1865,9 +1869,9 @@ async fn retryable_start_requeues_without_marking_mailbox_read() {
 }
 
 #[tokio::test]
-async fn failed_started_turn_preserves_unread_and_retries_successfully() {
+async fn refused_turn_preserves_unread_and_retries_successfully() {
     let broadcaster = Arc::new(RecordingBroadcaster::new());
-    let turn_port = Arc::new(StartedThenFailedTurnPort::default());
+    let turn_port = Arc::new(StartedThenRefusedTurnPort::default());
     let requests = turn_port.requests();
     let session =
         setup_session_with_runtime_ports(turn_port, Arc::new(NoopCancellationPort), broadcaster.clone()).await;

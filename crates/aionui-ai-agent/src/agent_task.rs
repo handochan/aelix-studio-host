@@ -449,6 +449,20 @@ impl AgentInstance {
         }
     }
 
+    /// The mode that this session has reported or was given. `None` if neither
+    /// is known. [`Self::get_mode`] then shows what the catalog of the agent
+    /// suggests, which can come from another chat.
+    pub async fn own_mode(&self) -> Option<String> {
+        let mode = match self {
+            Self::Acp(m) => m.own_mode().await,
+            Self::Aionrs(m) => m.mode().await.ok().map(|current| current.mode),
+            Self::Session(m) => m.own_mode(),
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Mock(m) => m.mode().await.ok().map(|current| current.mode),
+        };
+        mode.filter(|mode| !mode.is_empty())
+    }
+
     /// Get the current session model info. Only ACP exposes a model
     /// catalog; other variants report `model_info = None` so the UI can
     /// hide the model picker without an error.

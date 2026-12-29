@@ -12,14 +12,14 @@ use aionui_api_types::{TeamChildTurnPayload, TeamRunStatus};
 use crate::events::{TEAM_CHILD_TURN_CANCELLED_EVENT, TEAM_CHILD_TURN_COMPLETED_EVENT, TEAM_CHILD_TURN_STARTED_EVENT};
 use crate::mailbox::Mailbox;
 use crate::ports::{
-    AgentTurnExecutionError, AgentTurnExecutionPort, AgentTurnRequest, AgentTurnSource, AgentTurnStarted,
-    AgentTurnStartedCallback,
+    AgentTurnExecutionError, AgentTurnExecutionPort, AgentTurnInput, AgentTurnRequest, AgentTurnSource,
+    AgentTurnStarted, AgentTurnStartedCallback,
 };
 use crate::scheduler::TeammateManager;
 use crate::session::{PrepareBatchResult, TeamSession, WakeInput};
 use crate::team_run::target_role_for;
 use crate::types::TeammateStatus;
-use crate::work_coordinator::{BatchFailureResult, CommitResult, StartCommitResult, WorkBatch};
+use crate::work_coordinator::{BatchCompletionResult, BatchFailureResult, CommitResult, StartCommitResult, WorkBatch};
 use crate::work_source::WorkSource;
 
 pub struct EventLoopRegistry {
@@ -214,6 +214,7 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
     let callback_batch = batch.clone();
     let callback_started = started_seen.clone();
     let callback_emitter = ctx.session.team_event_emitter();
+    let callback_session = ctx.session.clone();
     let on_started: AgentTurnStartedCallback = Arc::new(move |started: AgentTurnStarted| {
         let coordinator = coordinator.clone();
         let cancellation_port = cancellation_port.clone();
@@ -222,8 +223,11 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
         let batch = callback_batch.clone();
         let callback_started = callback_started.clone();
         let emitter = callback_emitter.clone();
+        let session = callback_session.clone();
         Box::pin(async move {
             callback_started.store(true, Ordering::SeqCst);
+            // A turn that is cancelled right away ends as undelivered.
+            session.mark_delivered(&batch).await;
             match coordinator.mark_started(&batch, &started.turn_id) {
                 StartCommitResult::Accepted => {
                     if let Some(team_run_id) = started.team_run_id {
@@ -296,6 +300,12 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
     };
 
     let result = ctx.turn_port.run_agent_turn(request).await;
+    match &result {
+        Ok(outcome) if outcome.input == AgentTurnInput::Undelivered => ctx.session.mark_undelivered(&batch).await,
+        Ok(_) => ctx.session.work_coordinator().finish_work_put_back(&batch),
+        // The turn has not begun.
+        Err(_) => {}
+    }
     // The turn can end before the user's Stop has settled its batch. It then
     // counts neither as completed nor as a failed delivery to repeat.
     ctx.session
@@ -303,7 +313,7 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
         .end_stopped_batch(&batch, "stopped_turn_ended");
     // The rules of the team came with this message. An agent that has lost it
     // gets them again with the next one.
-    if input.has_role_prompt && !matches!(&result, Ok(outcome) if outcome.kept_input) {
+    if input.has_role_prompt && !matches!(&result, Ok(outcome) if outcome.input == AgentTurnInput::Kept) {
         let _ = ctx.scheduler.require_role_prompt(&ctx.slot_id).await;
     }
     let outcome = match result {
@@ -353,12 +363,23 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
         (None, batch.team_run_ids.clone())
     } else if outcome.status.is_success() {
         let completion = ctx.session.work_coordinator().complete_batch_with_ack(&batch);
-        if completion.commit_result == CommitResult::Committed {
-            mark_message_ids_read(ctx, &batch, &completion.ack_message_ids).await;
-        }
+        ctx.session.mark_done_messages_read(&ctx.slot_id).await;
         (
             (completion.commit_result == CommitResult::Committed).then_some(TeamRunStatus::Completed),
             completion.team_run_ids,
+        )
+    } else if outcome.input != AgentTurnInput::Undelivered {
+        // The agent has had the messages and may have run commands for them.
+        // Another delivery would run those twice, so the turn is over.
+        let failure = ctx.session.work_coordinator().fail_delivered_batch(&batch);
+        ctx.session.mark_done_messages_read(&ctx.slot_id).await;
+        if failure.commit_result == CommitResult::Committed {
+            report_failed_turn(ctx, &batch, &failure).await;
+        }
+        let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Error).await;
+        (
+            (failure.commit_result == CommitResult::Committed).then_some(TeamRunStatus::Failed),
+            failure.team_run_ids,
         )
     } else {
         let failure = ctx.session.work_coordinator().fail_batch(&batch, "turn_failed");
@@ -420,6 +441,29 @@ async fn finalize_scheduler_turn(ctx: &AgentLoopContext) {
     }
 }
 
+async fn report_failed_turn(ctx: &AgentLoopContext, batch: &WorkBatch, failure: &BatchCompletionResult) {
+    warn!(
+        team_id = %ctx.team_id,
+        slot_id = %ctx.slot_id,
+        batch_id = %batch.batch_id,
+        message_count = failure.ack_message_ids.len(),
+        is_paused = failure.is_paused,
+        "team turn failed after the agent had its messages; they are not delivered again"
+    );
+    let told = ctx
+        .session
+        .notify_leader_turn_failed(&ctx.slot_id, failure.ack_message_ids.len(), failure.is_paused);
+    if let Err(error) = told.await {
+        warn!(
+            team_id = %ctx.team_id,
+            slot_id = %ctx.slot_id,
+            batch_id = %batch.batch_id,
+            error = %error,
+            "team lead could not be told about a failed turn"
+        );
+    }
+}
+
 async fn finalize_failed_delivery(ctx: &AgentLoopContext, batch: &WorkBatch, failure: &BatchFailureResult) {
     if failure.exhausted_message_ids.is_empty() {
         return;
@@ -431,7 +475,7 @@ async fn finalize_failed_delivery(ctx: &AgentLoopContext, batch: &WorkBatch, fai
         exhausted_message_count = failure.exhausted_message_ids.len(),
         "team batch delivery retry limit reached; messages abandoned and slot paused"
     );
-    mark_message_ids_read(ctx, batch, &failure.exhausted_message_ids).await;
+    ctx.session.mark_done_messages_read(&ctx.slot_id).await;
     // The slot is now paused and only a user or lead intervention can resume it,
     // so the lead has to hear about it or it will wait on a teammate forever.
     if let Err(error) = ctx
@@ -446,28 +490,6 @@ async fn finalize_failed_delivery(ctx: &AgentLoopContext, batch: &WorkBatch, fai
             error = %error,
             "team delivery exhaustion notice to lead failed"
         );
-    }
-}
-
-async fn mark_message_ids_read(ctx: &AgentLoopContext, batch: &WorkBatch, message_ids: &[String]) {
-    if message_ids.is_empty() {
-        return;
-    }
-    match ctx.mailbox.mark_read_batch(&ctx.team_id, message_ids).await {
-        Ok(()) => debug!(
-            team_id = %ctx.team_id,
-            slot_id = %ctx.slot_id,
-            batch_id = %batch.batch_id,
-            ack_count = message_ids.len(),
-            "team batch mailbox messages marked read"
-        ),
-        Err(error) => warn!(
-            team_id = %ctx.team_id,
-            slot_id = %ctx.slot_id,
-            batch_id = %batch.batch_id,
-            error = %error,
-            "team batch mailbox terminal mark-read failed"
-        ),
     }
 }
 

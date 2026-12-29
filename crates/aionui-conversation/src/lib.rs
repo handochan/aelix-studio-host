@@ -11,6 +11,7 @@ pub use acp_subscriptions::AcpSubscriptionRouter;
 mod agent_health_policy;
 mod background_stream;
 mod bound_stream;
+pub mod chat_starter;
 mod convert;
 pub mod error;
 pub(crate) mod message_cursor;
@@ -51,7 +52,7 @@ pub use runtime_routes::{ConversationRuntimeRouterState, conversation_runtime_ro
 pub use service::is_temp_session_workspace;
 pub use service::{
     ConversationAgentTurnOutcome, ConversationAgentTurnRequest, ConversationAgentTurnStarted,
-    ConversationAgentTurnStartedCallback, ConversationAgentTurnStatus, ConversationService,
+    ConversationAgentTurnStartedCallback, ConversationAgentTurnStatus, ConversationService, TurnInput,
 };
 pub use state::ConversationRouterState;
 

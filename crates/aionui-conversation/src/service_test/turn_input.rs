@@ -1,10 +1,12 @@
-//! Whether the agent still has the input of a turn that has ended. A Team
-//! sends its rules again if they were in an input that the agent has lost.
+//! What became of the input of a turn that has ended. A Team sends its rules
+//! again unless the agent has them for sure, and delivers a message again only
+//! if the agent certainly never got it.
 
 use super::*;
 use crate::service::{
-    ConversationAgentTurnOutcome, ConversationAgentTurnStarted, ConversationAgentTurnStartedCallback,
+    ConversationAgentTurnOutcome, ConversationAgentTurnStarted, ConversationAgentTurnStartedCallback, TurnInput,
 };
+use TurnInput::{Kept, Uncertain, Undelivered};
 
 /// Shows some events after each prompt and ends the turn when it is stopped.
 struct StoppableAgent {
@@ -144,53 +146,81 @@ async fn run(before_stop: Vec<AgentStreamEvent>, stop: Stop) -> (ConversationAge
 async fn a_stopped_agent_keeps_its_input_only_after_a_tool_call() {
     let finish = AgentStreamEvent::Finish(FinishEventData::default());
     let cases = [
-        ("it answers", vec![text(), finish], Stop::Never, true, 1),
-        ("stopped before it gets anything", vec![], Stop::AtTheStart, false, 0),
-        ("stopped while it thinks", vec![], Stop::OnceTheAgentWorks, false, 1),
+        ("it answers", vec![text(), finish], Stop::Never, Kept, 1),
+        (
+            "stopped before it gets anything",
+            vec![],
+            Stop::AtTheStart,
+            Undelivered,
+            0,
+        ),
+        ("stopped while it thinks", vec![], Stop::OnceTheAgentWorks, Uncertain, 1),
         (
             "stopped while it writes",
             vec![text()],
             Stop::OnceTheAgentWorks,
-            false,
+            Uncertain,
             1,
         ),
         (
             "stopped after a tool call",
             vec![text(), tool()],
             Stop::OnceTheAgentWorks,
-            true,
+            Kept,
             1,
         ),
     ];
-    for (name, before_stop, stop, kept_input, prompts) in cases {
+    for (name, before_stop, stop, input, prompts) in cases {
         let turn = run(before_stop, stop);
         let (outcome, got) = tokio::time::timeout(Duration::from_secs(5), turn).await.expect(name);
         assert_eq!(outcome.status, ConversationAgentTurnStatus::Completed, "{name}");
-        assert_eq!(outcome.kept_input, kept_input, "{name}");
+        assert_eq!(outcome.input, input, "{name}");
         assert_eq!(got, prompts, "{name}");
     }
 }
 
-/// Aelix keeps the input of a turn that fails later, for example because of a
-/// wrong key. It has none if it refused the prompt.
+/// Only what the agent refused or never got may be sent again. An error without
+/// a known code says nothing about that: the process of the agent can be gone.
 #[tokio::test]
-async fn a_refused_prompt_is_no_input() {
-    for (code, kept_input) in [
-        (AgentErrorCode::UserAgentOperationRefused, false),
-        (AgentErrorCode::UserAgentSessionLocked, false),
-        (AgentErrorCode::UserAgentBusy, false),
-        (AgentErrorCode::UserAgentDisconnected, false),
-        (AgentErrorCode::AionuiStateInconsistent, false),
-        (AgentErrorCode::UserAgentTurnFailedAfterDispatch, true),
-        (AgentErrorCode::UserAgentPromptOutcomeUnknown, true),
-        (AgentErrorCode::UserLlmProviderAuthFailed, true),
+async fn a_failed_turn_tells_whether_the_agent_got_its_input() {
+    // Without any sign of the agent, and after it has written something.
+    for (code, silent, after_text) in [
+        (Some(AgentErrorCode::UserAgentOperationRefused), Undelivered, Uncertain),
+        (Some(AgentErrorCode::UserAgentSessionLocked), Undelivered, Uncertain),
+        (Some(AgentErrorCode::UserAgentBusy), Undelivered, Uncertain),
+        (Some(AgentErrorCode::AionuiStateInconsistent), Undelivered, Uncertain),
+        (Some(AgentErrorCode::UserAgentDisconnected), Uncertain, Uncertain),
+        (
+            Some(AgentErrorCode::UserAgentPromptOutcomeUnknown),
+            Uncertain,
+            Uncertain,
+        ),
+        (Some(AgentErrorCode::UnknownUpstreamError), Uncertain, Uncertain),
+        // The Host has ended the process, for example to restart it.
+        (None, Uncertain, Uncertain),
+        (Some(AgentErrorCode::UserAgentTurnFailedAfterDispatch), Kept, Kept),
+        (Some(AgentErrorCode::UserLlmProviderAuthFailed), Kept, Kept),
     ] {
-        let mut error = ErrorEventData::legacy("failed", Some(code));
-        error.retryable = Some(false);
-        let (outcome, _) = run(vec![AgentStreamEvent::Error(error)], Stop::Never).await;
-        assert_eq!(outcome.status, ConversationAgentTurnStatus::Failed, "{code:?}");
-        assert_eq!(outcome.kept_input, kept_input, "{code:?}");
+        for (seen, input) in [(vec![], silent), (vec![text()], after_text), (vec![tool()], Kept)] {
+            let mut error = ErrorEventData::legacy("failed", code);
+            error.retryable = Some(false);
+            let events = seen.into_iter().chain([AgentStreamEvent::Error(error)]).collect();
+            let (outcome, _) = run(events, Stop::Never).await;
+            assert_eq!(outcome.status, ConversationAgentTurnStatus::Failed, "{code:?}");
+            assert_eq!(outcome.input, input, "{code:?}");
+        }
     }
+}
+
+/// The Host repeats a prompt once if the connection was lost and nothing was
+/// seen. What the second attempt did not deliver, the first one may have.
+#[test]
+fn an_earlier_attempt_leaves_the_input_uncertain() {
+    assert_eq!(Undelivered.after(Undelivered), Undelivered);
+    assert_eq!(Undelivered.after(Uncertain), Uncertain);
+    assert_eq!(Undelivered.after(Kept), Uncertain);
+    assert_eq!(Kept.after(Uncertain), Kept);
+    assert_eq!(Uncertain.after(Kept), Uncertain);
 }
 
 #[tokio::test]
@@ -218,5 +248,5 @@ async fn an_agent_that_cannot_start_has_no_input() {
     });
     let outcome = outcome.await.unwrap();
     assert_eq!(outcome.status, ConversationAgentTurnStatus::Failed);
-    assert!(!outcome.kept_input);
+    assert_eq!(outcome.input, Undelivered);
 }

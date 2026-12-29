@@ -20,6 +20,7 @@ use aionui_auth::CurrentUser;
 use aionui_common::ApiError;
 
 use crate::ConversationError;
+use crate::chat_starter::ChatStarter;
 use crate::state::ConversationRouterState;
 
 impl From<ConversationError> for ApiError {
@@ -173,7 +174,11 @@ async fn create(
 ) -> Result<(StatusCode, Json<ApiResponse<ConversationResponse>>), ApiError> {
     let Json(req) = body.map_err(ApiError::from)?;
     reject_team_permission_override(&req.extra)?;
-    let conversation = state.service.create(&user.id, req).await.map_err(ApiError::from)?;
+    let conversation = state
+        .service
+        .create_started_by(&user.id, req, ChatStarter::Person)
+        .await
+        .map_err(ApiError::from)?;
     Ok((StatusCode::CREATED, Json(ApiResponse::ok(conversation))))
 }
 

@@ -890,6 +890,13 @@ impl AcpAgentManager {
         })
     }
 
+    pub(crate) async fn own_mode(&self) -> Option<String> {
+        let session = self.session.read().await;
+        session
+            .own_mode()
+            .map(|mode| normalize_requested_mode(&self.params.metadata, mode))
+    }
+
     pub(crate) fn is_claude_backend(&self) -> bool {
         self.params.metadata.backend.as_deref() == Some("claude")
     }

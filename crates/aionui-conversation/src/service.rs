@@ -11,6 +11,7 @@ use aionui_ai_agent::{
     without_injected_rules,
 };
 
+use crate::chat_starter::{AssistantMode, ChatStarter, STARTED_BY_PERSON, is_full_auto, remembers_permission};
 use crate::message_cursor::{decode_message_cursor, encode_message_cursor};
 use crate::runtime_completion::RuntimeCompletionPublisher;
 use crate::runtime_persistence::{RuntimePersistenceCoordinator, RuntimeWriteKind};
@@ -400,10 +401,30 @@ pub struct ConversationAgentTurnOutcome {
     pub status: ConversationAgentTurnStatus,
     pub error_message: Option<String>,
     pub runtime: ConversationRuntimeSummary,
-    /// Whether the agent still has the input of this turn. It has not if it
-    /// never got the input, or if the turn was stopped before the agent had
-    /// answered or used a tool: Aelix then forgets it (aelix-ai ADR-0286).
-    pub kept_input: bool,
+    pub input: TurnInput,
+}
+
+/// What became of the input of a turn that has ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnInput {
+    /// The agent certainly never got it. Only then may it be sent again.
+    Undelivered,
+    /// The agent may have acted on it, but may not have it any more. Aelix
+    /// forgets the input of a turn that is stopped before the first answer or
+    /// tool call (aelix-ai ADR-0286). A lost connection leaves both open.
+    Uncertain,
+    /// The agent has it, also if the turn failed after that.
+    Kept,
+}
+
+impl TurnInput {
+    /// The state after one more attempt with the same input.
+    pub(crate) fn after(self, earlier: Self) -> Self {
+        match (earlier, self) {
+            (Self::Uncertain | Self::Kept, Self::Undelivered) => Self::Uncertain,
+            (_, latest) => latest,
+        }
+    }
 }
 
 // ── Construction & Dependency Injection ──────────────────────────────
@@ -1105,15 +1126,26 @@ impl ConversationService {
             .map_err(|e| ConversationError::internal(format!("assistant definition lookup failed: {e}")))
     }
 
+    /// Create a conversation that no person has started in the window. See
+    /// [`ChatStarter::Other`].
+    pub async fn create(
+        &self,
+        user_id: &str,
+        req: CreateConversationRequest,
+    ) -> Result<ConversationResponse, ConversationError> {
+        self.create_started_by(user_id, req, ChatStarter::Other).await
+    }
+
     /// Create a new conversation.
     ///
     /// Generates a UUID v7, sets status to `pending`, defaults source
     /// to `aionui`, and broadcasts `conversation.listChanged(created)`.
     #[tracing::instrument(skip_all, fields(user_id = %user_id, req_type = ?req.r#type))]
-    pub async fn create(
+    pub async fn create_started_by(
         &self,
         user_id: &str,
         req: CreateConversationRequest,
+        starter: ChatStarter,
     ) -> Result<ConversationResponse, ConversationError> {
         let id = generate_short_id();
         let now = now_ms();
@@ -1125,6 +1157,11 @@ impl ConversationService {
         // value would let anyone fork an arbitrary `parent_session_id` they do
         // not own — strip it unconditionally on the create path.
         strip_request_server_fields(&mut extra);
+        if starter != ChatStarter::Person
+            && let Some(obj) = extra.as_object_mut()
+        {
+            obj.insert(STARTED_BY_PERSON.to_owned(), serde_json::Value::Bool(false));
+        }
 
         let assistant_id = req
             .assistant
@@ -1146,7 +1183,14 @@ impl ConversationService {
         let assistant_snapshot = match assistant_id.as_deref() {
             Some(id) => {
                 let snapshot = self
-                    .resolve_assistant_snapshot(user_id, id, assistant_locale.as_deref(), &assistant_overrides, &extra)
+                    .resolve_assistant_snapshot(
+                        user_id,
+                        id,
+                        assistant_locale.as_deref(),
+                        &assistant_overrides,
+                        &extra,
+                        &starter,
+                    )
                     .await?;
                 if snapshot.is_none() {
                     self.refuse_deleted_profile_assistant(user_id, id).await?;
@@ -1603,7 +1647,7 @@ impl ConversationService {
         }
 
         if let Some(snapshot) = assistant_snapshot.as_ref() {
-            self.persist_assistant_preferences_from_snapshot(user_id, snapshot)
+            self.persist_assistant_preferences_from_snapshot(user_id, snapshot, &starter)
                 .await?;
         }
 
@@ -1735,6 +1779,17 @@ impl ConversationService {
         Ok(resolve_agent_binding_from_rows(&rows, value))
     }
 
+    pub(crate) async fn is_full_auto(
+        &self,
+        user_id: &str,
+        agent_id: &str,
+        mode: &str,
+    ) -> Result<bool, ConversationError> {
+        let agents = self.agent_metadata_repo.list_all_for_user(user_id).await?;
+        let agent = agents.iter().find(|agent| agent.id == agent_id);
+        Ok(is_full_auto(mode, agent))
+    }
+
     pub(crate) async fn resolve_assistant_snapshot(
         &self,
         user_id: &str,
@@ -1742,6 +1797,7 @@ impl ConversationService {
         locale: Option<&str>,
         overrides: &AssistantConversationOverrides,
         extra: &serde_json::Value,
+        starter: &ChatStarter,
     ) -> Result<Option<AssistantSnapshot>, ConversationError> {
         let (Some(definition_repo), Some(state_repo), Some(preference_repo)) = (
             self.assistant_definition_repo(),
@@ -1825,14 +1881,6 @@ impl ConversationService {
                 "auto" => last_used.and_then(|row| row.last_model_id.clone()),
                 _ => None,
             });
-        let permission = overrides
-            .permission
-            .clone()
-            .or_else(|| match definition.default_permission_mode.as_str() {
-                "fixed" => definition.default_permission_value.clone(),
-                "auto" => preference.as_ref().and_then(|row| row.last_permission_value.clone()),
-                _ => None,
-            });
         let thought_level =
             overrides
                 .thought_level
@@ -1872,6 +1920,19 @@ impl ConversationService {
             });
         }
         let agent_type = parse_agent_type_from_metadata(&agent_binding.agent_type)?;
+        let mut mode = AssistantMode {
+            assistant_id,
+            ..Default::default()
+        };
+        match definition.default_permission_mode.as_str() {
+            "fixed" => mode.fixed = definition.default_permission_value.as_deref(),
+            "auto" => mode.remembered = preference.as_ref().and_then(|row| row.last_permission_value.as_deref()),
+            _ => {}
+        }
+        if let Some(fixed) = mode.fixed {
+            mode.is_fixed_full_auto = self.is_full_auto(user_id, &agent_binding.agent_id, fixed).await?;
+        }
+        let permission = overrides.permission.clone().or_else(|| starter.permission(mode));
 
         Ok(Some(AssistantSnapshot {
             assistant_definition_id: definition.id,
@@ -1938,6 +1999,7 @@ impl ConversationService {
         &self,
         user_id: &str,
         snapshot: &AssistantSnapshot,
+        starter: &ChatStarter,
     ) -> Result<(), ConversationError> {
         let Some(preference_repo) = self.assistant_preference_repo() else {
             return Ok(());
@@ -1952,7 +2014,7 @@ impl ConversationService {
         } else {
             existing_preference.as_ref().and_then(|row| row.last_model_id.clone())
         };
-        let last_permission_value = if snapshot.default_modes.permission == "auto" {
+        let last_permission_value = if *starter == ChatStarter::Person && snapshot.default_modes.permission == "auto" {
             snapshot.resolved_defaults.permission.clone()
         } else {
             existing_preference
@@ -2110,13 +2172,19 @@ impl ConversationService {
         &self,
         user_id: &str,
         conversation_id: &str,
-        updates: AssistantRuntimePreferenceUpdate<'_>,
+        mut updates: AssistantRuntimePreferenceUpdate<'_>,
     ) -> Result<(), ConversationError> {
         let (Some(definition_repo), Some(preference_repo)) =
             (self.assistant_definition_repo(), self.assistant_preference_repo())
         else {
             return Ok(());
         };
+        if updates.permission.is_some() {
+            let chat = self.conversation_repo.get(user_id, conversation_id).await?;
+            if !chat.as_ref().is_some_and(remembers_permission) {
+                updates.permission = None;
+            }
+        }
 
         let persisted_snapshot = self
             .conversation_repo
@@ -2819,7 +2887,8 @@ impl ConversationService {
         user_id: &str,
         req: CloneConversationRequest,
     ) -> Result<ConversationResponse, ConversationError> {
-        self.create(user_id, req.conversation).await
+        self.create_started_by(user_id, req.conversation, ChatStarter::Person)
+            .await
     }
 
     /// Fork a conversation at a message (inclusive) into a NEW conversation.
@@ -4583,7 +4652,7 @@ impl ConversationService {
                     status: ConversationAgentTurnStatus::Failed,
                     error_message: Some(send_error_display_message(&send_error)),
                     runtime: self.runtime_summary_for(&request.conversation_id).await,
-                    kept_input: false,
+                    input: TurnInput::Undelivered,
                 });
             }
         };
@@ -4619,7 +4688,7 @@ impl ConversationService {
                 ConversationTurnStatus::Failed => ConversationAgentTurnStatus::Failed,
             },
             error_message: result.error_message,
-            kept_input: result.kept_input,
+            input: result.input,
         })
     }
 
@@ -5826,7 +5895,7 @@ fn strip_request_server_fields(extra: &mut serde_json::Value) {
     let Some(obj) = extra.as_object_mut() else {
         return;
     };
-    for key in ["fork", "aelix_profile"] {
+    for key in ["fork", "aelix_profile", STARTED_BY_PERSON] {
         if obj.remove(key).is_some() {
             warn!(key, "Ignoring a client-supplied server field of conversation.extra");
         }

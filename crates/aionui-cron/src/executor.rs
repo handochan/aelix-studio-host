@@ -334,23 +334,16 @@ impl JobExecutor {
             .map_err(CronError::Database)
     }
 
+    /// The chat keeps the permission mode that a person has selected in it.
     pub async fn bind_cron_job_to_conversation(
         &self,
         conversation_id: &str,
         cron_job_id: &str,
-        session_mode: Option<&str>,
     ) -> Result<(), CronError> {
         let Some(row) = self.get_conversation_row(conversation_id).await? else {
             return Ok(());
         };
 
-        let session_mode = session_mode.map(str::trim).filter(|value| !value.is_empty());
-        // Antigravity included: it too resolves a full-auto mode for scheduled
-        // runs, and dropping it here left the job asking for approval nobody is
-        // there to give — the run then stalls or, worse, proceeds once the CLI
-        // stops waiting for its hook.
-        let persists_runtime_mode =
-            row.r#type == AgentType::Acp.serde_name() || row.r#type == AgentType::Antigravity.serde_name();
         let mut extra: serde_json::Value = serde_json::from_str(&row.extra).unwrap_or_else(|_| serde_json::json!({}));
         if !extra.is_object() {
             extra = serde_json::json!({});
@@ -386,12 +379,6 @@ impl JobExecutor {
                 .update(&row.user_id, conversation_id, &update)
                 .await
                 .map_err(CronError::Database)?;
-        }
-
-        if persists_runtime_mode && let Some(mode) = session_mode {
-            self.conversation_service
-                .save_acp_runtime_mode(&row.user_id, conversation_id, mode)
-                .await?;
         }
 
         Ok(())
@@ -766,7 +753,7 @@ impl JobExecutor {
             content: prompt,
             files: vec![],
             inject_skills: skill_names.clone(),
-            required_runtime_mode: cron_job_runtime_mode(job).map(ToOwned::to_owned),
+            required_runtime_mode: None,
             persist_user_message: true,
             user_message_hidden: true,
             on_started,
@@ -1129,9 +1116,6 @@ async fn build_task_extra(registry: &AgentRegistry, job: &CronJob, skills: &[Str
                 );
             }
         }
-        if let Some(mode) = &config.mode {
-            extra.insert("session_mode".to_owned(), serde_json::Value::String(mode.clone()));
-        }
     }
 
     serde_json::Value::Object(extra)
@@ -1150,14 +1134,6 @@ fn build_prompt(job: &CronJob, saved_skill: Option<&SavedSkillContext>) -> Strin
             }
         }
     }
-}
-
-fn cron_job_runtime_mode(job: &CronJob) -> Option<&str> {
-    job.agent_config
-        .as_ref()
-        .and_then(|config| config.mode.as_deref())
-        .map(str::trim)
-        .filter(|mode| !mode.is_empty())
 }
 
 fn build_assistant_request(job: &CronJob) -> Option<AssistantConversationRequest> {
@@ -1228,9 +1204,6 @@ async fn build_conversation_extra(
         }
         if !assistant_backed && !config.name.is_empty() {
             extra.insert("agent_name".to_owned(), serde_json::Value::String(config.name.clone()));
-        }
-        if let Some(mode) = &config.mode {
-            extra.insert("session_mode".to_owned(), serde_json::Value::String(mode.clone()));
         }
         if let Some(workspace) = &config.workspace
             && !workspace.trim().is_empty()
@@ -1864,6 +1837,22 @@ mod tests {
         assert!(extra.get("preset_enabled_skills").is_none());
     }
 
+    /// The settings of the assistant can fix a permission mode, a task cannot.
+    #[tokio::test]
+    async fn build_conversation_extra_names_no_permission_mode() {
+        let registry = hydrated_registry().await;
+        let mut job = sample_job();
+        job.agent_config.as_mut().unwrap().mode = Some("yolo".into());
+
+        for purpose in [
+            ConversationPurpose::NewConversationExecution,
+            ConversationPurpose::ExistingReplacement,
+        ] {
+            let extra = build_conversation_extra(&registry, &job, None, purpose).await;
+            assert!(extra.get("session_mode").is_none() && extra.get("current_mode_id").is_none());
+        }
+    }
+
     #[tokio::test]
     async fn build_conversation_extra_for_existing_replacement_keeps_cron_auto_inject() {
         let registry = hydrated_registry().await;
@@ -1994,67 +1983,28 @@ mod tests {
         assert_eq!(error, ExecutionResult::Error { message: "oops".into() });
     }
 
+    /// A run uses the mode of its chat, whatever is stored in the task.
     #[tokio::test]
-    async fn execute_inner_applies_session_mode_to_active_conversation_runtime() {
-        let agent = Arc::new(RecordingAgent::new("conv_1", "default", true));
-        let executor = make_executor_with_agent(AgentInstance::Mock(agent.clone()));
-        let mut job = sample_job();
-        job.agent_config.as_mut().unwrap().mode = Some("yolo".into());
+    async fn execute_inner_leaves_the_mode_of_the_chat_as_it_is() {
+        for (current, stored) in [("default", "yolo"), ("yolo", "default"), ("yolo", "yolo")] {
+            let agent = Arc::new(RecordingAgent::new("conv_1", current, true));
+            let executor = make_executor_with_agent(AgentInstance::Mock(agent.clone()));
+            let mut job = sample_job();
+            job.agent_config.as_mut().unwrap().mode = Some(stored.into());
 
-        let result = executor.execute_inner(&job, "conv_1", None).await;
+            let result = executor.execute_inner(&job, "conv_1", None).await;
 
-        assert_eq!(
-            result,
-            ExecutionResult::Success {
-                conversation_id: "conv_1".into()
-            }
-        );
-        wait_for_agent_send(&agent, 1).await;
-        assert_eq!(agent.mode().await, "yolo");
-        assert_eq!(agent.set_mode_calls(), 1);
-        assert_eq!(agent.send_calls(), 1);
-    }
-
-    #[tokio::test]
-    async fn execute_inner_applies_session_mode_when_mode_endpoint_is_uninitialized() {
-        let agent = Arc::new(RecordingAgent::new("conv_1", "default", false));
-        let executor = make_executor_with_agent(AgentInstance::Mock(agent.clone()));
-        let mut job = sample_job();
-        job.agent_config.as_mut().unwrap().mode = Some("yolo".into());
-
-        let result = executor.execute_inner(&job, "conv_1", None).await;
-
-        assert_eq!(
-            result,
-            ExecutionResult::Success {
-                conversation_id: "conv_1".into()
-            }
-        );
-        wait_for_agent_send(&agent, 1).await;
-        assert_eq!(agent.mode().await, "yolo");
-        assert_eq!(agent.set_mode_calls(), 1);
-        assert_eq!(agent.send_calls(), 1);
-    }
-
-    #[tokio::test]
-    async fn execute_inner_reconfirms_session_mode_when_reported_already_matching() {
-        let agent = Arc::new(RecordingAgent::new("conv_1", "yolo", true));
-        let executor = make_executor_with_agent(AgentInstance::Mock(agent.clone()));
-        let mut job = sample_job();
-        job.agent_config.as_mut().unwrap().mode = Some("yolo".into());
-
-        let result = executor.execute_inner(&job, "conv_1", None).await;
-
-        assert_eq!(
-            result,
-            ExecutionResult::Success {
-                conversation_id: "conv_1".into()
-            }
-        );
-        wait_for_agent_send(&agent, 1).await;
-        assert_eq!(agent.mode().await, "yolo");
-        assert_eq!(agent.set_mode_calls(), 1);
-        assert_eq!(agent.send_calls(), 1);
+            assert_eq!(
+                result,
+                ExecutionResult::Success {
+                    conversation_id: "conv_1".into()
+                }
+            );
+            wait_for_agent_send(&agent, 1).await;
+            assert_eq!(agent.mode().await, current);
+            assert_eq!(agent.set_mode_calls(), 0);
+            assert_eq!(agent.send_calls(), 1);
+        }
     }
 
     #[tokio::test]

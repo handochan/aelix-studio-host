@@ -111,7 +111,10 @@ impl Fixture {
     async fn create(&self, body: serde_json::Value) -> Result<ConversationResponse, ConversationError> {
         let mut body = body;
         body["extra"]["workspace"] = json!(ensure_test_workspace_path());
-        self.svc.create(USER, serde_json::from_value(body).unwrap()).await
+        let request = serde_json::from_value(body).unwrap();
+        self.svc
+            .create_started_by(USER, request, crate::chat_starter::ChatStarter::Person)
+            .await
     }
 
     async fn stored_extra(&self, id: &str) -> serde_json::Value {

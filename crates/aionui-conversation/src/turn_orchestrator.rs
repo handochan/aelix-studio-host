@@ -13,11 +13,12 @@ use crate::agent_health_policy::{AgentHealthAction, AgentHealthPolicy};
 use crate::runtime_state::RuntimeLifecycleState;
 use crate::runtime_state::TurnClaim;
 use crate::service::{
-    ConversationService, MAX_SYSTEM_RESPONSE_CONTINUATIONS_PER_TURN, agent_error_top_level_code, persist_session_key,
+    ConversationService, MAX_SYSTEM_RESPONSE_CONTINUATIONS_PER_TURN, TurnInput, agent_error_top_level_code,
+    persist_session_key,
 };
 use crate::stream_relay::{RelayOutcome, StreamRelay, SupersedingTipTotals, TurnAttemptSummary};
 use crate::turn_continuation_policy::{ContinuationDecision, TurnContinuationPolicy};
-use crate::turn_recovery_policy::{TurnRecoveryDecision, TurnRecoveryPolicy};
+use crate::turn_recovery_policy::{TurnRecoveryDecision, TurnRecoveryPolicy, is_provider_error};
 use aionui_api_types::AgentErrorCode;
 
 fn acp_backend_from_build_options(options: &BuildTaskOptions) -> Option<&str> {
@@ -58,8 +59,7 @@ pub(crate) enum ConversationTurnStatus {
 pub(crate) struct ConversationTurnResult {
     pub status: ConversationTurnStatus,
     pub error_message: Option<String>,
-    /// As in [`ConversationAgentTurnOutcome`](crate::service::ConversationAgentTurnOutcome).
-    pub kept_input: bool,
+    pub input: TurnInput,
 }
 
 pub(crate) struct ConversationTurnOrchestrator {
@@ -85,7 +85,7 @@ struct TurnAttemptInput {
 }
 
 struct TurnAttemptResult {
-    kept_input: bool,
+    input: TurnInput,
     outcome: RelayOutcome,
     summary: TurnAttemptSummary,
     agent_type: AgentType,
@@ -103,13 +103,20 @@ impl ConversationTurnOrchestrator {
         });
     }
 
-    fn settle_stopped(&self, user: &str, conversation: &str, turn: &str, message: &str) -> ConversationTurnResult {
+    fn settle_stopped(
+        &self,
+        user: &str,
+        conversation: &str,
+        turn: &str,
+        message: &str,
+        input: TurnInput,
+    ) -> ConversationTurnResult {
         self.service
             .broadcast_turn_settled_without_relay(user, conversation, turn, message);
         ConversationTurnResult {
             status: ConversationTurnStatus::Completed,
             error_message: None,
-            kept_input: false,
+            input,
         }
     }
 
@@ -126,7 +133,13 @@ impl ConversationTurnOrchestrator {
         let runtime_state = self.service.runtime_state();
         let dispatch = runtime_state.turn_dispatch(&input.conv_id, &input.turn_id);
         if dispatch.is_stopped() {
-            return Err(self.settle_stopped(&input.user_id, &input.conv_id, &input.turn_id, &input.msg_id));
+            return Err(self.settle_stopped(
+                &input.user_id,
+                &input.conv_id,
+                &input.turn_id,
+                &input.msg_id,
+                TurnInput::Undelivered,
+            ));
         }
         input.build_options.opening_turn_stop = Some(dispatch.stop_flag());
         let build = self
@@ -136,7 +149,13 @@ impl ConversationTurnOrchestrator {
         // A cancelled opening may fail warmup. Settle the stopped turn before
         // projecting any build failure or dispatching its first prompt.
         if dispatch.is_stopped() {
-            return Err(self.settle_stopped(&input.user_id, &input.conv_id, &input.turn_id, &input.msg_id));
+            return Err(self.settle_stopped(
+                &input.user_id,
+                &input.conv_id,
+                &input.turn_id,
+                &input.msg_id,
+                TurnInput::Undelivered,
+            ));
         }
         let agent = match build {
             Ok(agent) => agent,
@@ -202,7 +221,7 @@ impl ConversationTurnOrchestrator {
                 return Err(ConversationTurnResult {
                     status: ConversationTurnStatus::Failed,
                     error_message: Some(failure_message),
-                    kept_input: false,
+                    input: TurnInput::Undelivered,
                 });
             }
         };
@@ -239,7 +258,7 @@ impl ConversationTurnOrchestrator {
             return Err(ConversationTurnResult {
                 status: ConversationTurnStatus::Failed,
                 error_message: Some(failure_message),
-                kept_input: false,
+                input: TurnInput::Undelivered,
             });
         }
 
@@ -267,6 +286,12 @@ impl ConversationTurnOrchestrator {
         let mut aggregate_summary = TurnAttemptSummary::default();
 
         while let Some((current_send, msg_id)) = pending_send.take() {
+            // A later part follows an answer, so the agent has its input.
+            let input_so_far = if continuation_count > input.continuation_count {
+                TurnInput::Kept
+            } else {
+                TurnInput::Undelivered
+            };
             let lifecycle = runtime_state.lifecycle_for(&input.conv_id);
             let defer_clean_terminal_errors = input.defer_clean_terminal_errors
                 && agent.agent_type() == AgentType::Acp
@@ -330,7 +355,13 @@ impl ConversationTurnOrchestrator {
                         );
                     }
                     Err(_) if dispatch.is_stopped() => {
-                        return Err(self.settle_stopped(&input.user_id, &input.conv_id, &input.turn_id, &msg_id));
+                        return Err(self.settle_stopped(
+                            &input.user_id,
+                            &input.conv_id,
+                            &input.turn_id,
+                            &msg_id,
+                            input_so_far,
+                        ));
                     }
                     Err(err) => {
                         let top_level_code = agent_error_top_level_code(&err);
@@ -355,7 +386,7 @@ impl ConversationTurnOrchestrator {
                         return Err(ConversationTurnResult {
                             status: ConversationTurnStatus::Failed,
                             error_message: Some(failure_message),
-                            kept_input: false,
+                            input: input_so_far,
                         });
                     }
                 }
@@ -367,7 +398,13 @@ impl ConversationTurnOrchestrator {
             {
                 // A Stop can interrupt the check. It settles the turn first.
                 if dispatch.is_stopped() {
-                    return Err(self.settle_stopped(&input.user_id, &input.conv_id, &input.turn_id, &msg_id));
+                    return Err(self.settle_stopped(
+                        &input.user_id,
+                        &input.conv_id,
+                        &input.turn_id,
+                        &msg_id,
+                        input_so_far,
+                    ));
                 }
                 let send_error = AgentSendError::from_agent_error_ref_for_backend(&err, backend.as_deref());
                 let top_level_code = send_error
@@ -385,11 +422,11 @@ impl ConversationTurnOrchestrator {
                 return Err(ConversationTurnResult {
                     status: ConversationTurnStatus::Failed,
                     error_message: Some(send_error_display_message(&send_error)),
-                    kept_input: false,
+                    input: input_so_far,
                 });
             }
             if !runtime_state.register_sender(&input.conv_id, &dispatch, &agent) {
-                return Err(self.settle_stopped(&input.user_id, &input.conv_id, &input.turn_id, &msg_id));
+                return Err(self.settle_stopped(&input.user_id, &input.conv_id, &input.turn_id, &msg_id, input_so_far));
             }
             let send_agent = agent.clone();
             let conv_id_send = input.conv_id.clone();
@@ -408,14 +445,16 @@ impl ConversationTurnOrchestrator {
                     return;
                 }
                 if let Err(e) = result {
-                    record_agent_failure_unless_refused(
-                        &feedback_service,
-                        &feedback_user_id,
-                        feedback_agent_id.as_deref(),
-                        "session_send_failed",
-                        &e,
-                    )
-                    .await;
+                    if !e.code().is_some_and(is_failed_turn) {
+                        record_agent_failure_unless_refused(
+                            &feedback_service,
+                            &feedback_user_id,
+                            feedback_agent_id.as_deref(),
+                            "session_send_failed",
+                            &e,
+                        )
+                        .await;
+                    }
                     let task_status = send_agent.status();
                     let agent_type = send_agent.agent_type();
                     error!(
@@ -449,7 +488,7 @@ impl ConversationTurnOrchestrator {
             let outcome = tokio::select! {
                 biased;
                 Ok(()) = skipped_rx => {
-                    return Err(self.settle_stopped(&input.user_id,&input.conv_id,&input.turn_id,&msg_id));
+                    return Err(self.settle_stopped(&input.user_id,&input.conv_id,&input.turn_id,&msg_id,input_so_far));
                 }
                 result=relay.consume_with_send_error(rx,send_error_rx)=>result
             };
@@ -495,9 +534,18 @@ impl ConversationTurnOrchestrator {
         // A continuation follows an answer. A tool call or a question to the
         // user also means that the answer which asks for it is complete.
         let has_answered = continuation_count > input.continuation_count || aggregate_summary.saw_tool_or_side_effect;
-        let is_lost = dispatch.is_stopped() || outcome.terminal.code().is_some_and(is_undelivered);
+        let code = outcome.terminal.code();
+        let input_state = if has_answered {
+            TurnInput::Kept
+        } else if code.is_some_and(is_undelivered) && aggregate_summary.safe_to_auto_replay() {
+            TurnInput::Undelivered
+        } else if dispatch.is_stopped() || (outcome.terminal.is_error() && !code.is_some_and(keeps_input)) {
+            TurnInput::Uncertain
+        } else {
+            TurnInput::Kept
+        };
         Ok(TurnAttemptResult {
-            kept_input: has_answered || !is_lost,
+            input: input_state,
             outcome,
             summary: aggregate_summary,
             agent_type: agent.agent_type(),
@@ -526,7 +574,7 @@ impl ConversationTurnOrchestrator {
         let mut replay_started_at = None;
         let mut final_error_message;
         let mut auth_failure = false;
-        let mut kept_input;
+        let mut input_state = TurnInput::Undelivered;
 
         info!(conversation_id = %conv_id, turn_id = %turn_id, "conversation turn orchestrator started");
 
@@ -552,13 +600,13 @@ impl ConversationTurnOrchestrator {
             {
                 Ok(result) => result,
                 Err(result) => {
-                    kept_input = result.kept_input;
+                    input_state = result.input.after(input_state);
                     final_error_message = result.error_message;
                     break result.status == ConversationTurnStatus::Failed;
                 }
             };
 
-            kept_input = attempt_result.kept_input;
+            input_state = attempt_result.input.after(input_state);
             // Track the final attempt's auth signal so the post-loop availability
             // write-back can reflect "needs sign-in" (last iteration wins).
             auth_failure = terminal_is_auth_failure(&attempt_result.outcome);
@@ -715,7 +763,7 @@ impl ConversationTurnOrchestrator {
                 ConversationTurnStatus::Completed
             },
             error_message: if final_failed { final_error_message } else { None },
-            kept_input,
+            input: input_state,
         }
     }
 }
@@ -890,23 +938,36 @@ fn turn_attempt_error_message(summary: &TurnAttemptSummary) -> Option<String> {
     })
 }
 
-/// An agent that refuses one session or prompt still works: the session's Aelix
-/// profile changed, a terminal has the session open, another turn holds it, or it
-/// has no model yet. Marking the agent offline would make every other assistant
-/// that runs it unavailable.
-/// The agent never got the prompt: it refused it, as Aelix does until it has a
-/// model, or the Host could not hand it over.
+/// The agent has got the prompt and goes on after such an error. Any other one
+/// can mean that its process is gone, for example because the Host has ended it.
+fn keeps_input(code: AgentErrorCode) -> bool {
+    code == AgentErrorCode::UserAgentTurnFailedAfterDispatch || is_provider_error(code)
+}
+
+/// The model provider or the work itself has failed, but the agent runs. That
+/// says nothing about its availability. An unknown answer counts as well: it is
+/// mostly one of the provider. A process that has ended has a code of its own.
+fn is_failed_turn(code: AgentErrorCode) -> bool {
+    keeps_input(code) || code == AgentErrorCode::UnknownUpstreamError
+}
+
+/// The agent certainly never got the prompt. Aelix refused it, as it does until
+/// it has a model: these three codes come from its adapter only, which reports a
+/// failure after the hand-over in another way. Or the Host did not hand it over.
 fn is_undelivered(code: AgentErrorCode) -> bool {
     matches!(
         code,
         AgentErrorCode::UserAgentOperationRefused
             | AgentErrorCode::UserAgentSessionLocked
             | AgentErrorCode::UserAgentBusy
-            | AgentErrorCode::UserAgentDisconnected
             | AgentErrorCode::AionuiStateInconsistent
     )
 }
 
+/// An agent that refuses one session or prompt still works: the session's Aelix
+/// profile changed, a terminal has the session open, another turn holds it, or it
+/// has no model yet. Marking the agent offline would make every other assistant
+/// that runs it unavailable.
 async fn record_agent_failure_unless_refused(
     service: &ConversationService,
     user_id: &str,
