@@ -11,6 +11,9 @@ use crate::work_source::WorkSource;
 /// previously failing delivery succeed, so carrying the count across it would
 /// abandon messages that would now go through.
 pub(crate) const MAX_MESSAGE_DELIVERY_FAILURES: u8 = 3;
+/// So many turns in a row may fail before their slot is paused. Without a limit,
+/// a lead that assigns failed work again could keep a broken teammate busy forever.
+pub(crate) const MAX_FAILED_TURNS: u8 = 3;
 
 /// What retiring a batch means for the delivery retry counters of the mailbox
 /// messages it claimed. The only behavioural difference between the terminal
@@ -287,6 +290,8 @@ pub(crate) struct BatchCompletionResult {
     pub(crate) commit_result: CommitResult,
     pub(crate) ack_message_ids: Vec<String>,
     pub(crate) team_run_ids: Vec<String>,
+    /// The slot was paused, because several turns in a row have failed.
+    pub(crate) is_paused: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -8,18 +8,18 @@ use aionui_api_types::{
 use aionui_common::AgentType;
 use aionui_conversation::{
     ConversationAgentTurnRequest, ConversationAgentTurnStarted, ConversationAgentTurnStatus, ConversationError,
-    ConversationService,
+    ConversationService, TurnInput,
 };
 use aionui_db::models::{AgentMetadataRow, MessageRow};
 use aionui_db::{
     CreateAcpSessionParams, DbError, IAcpSessionRepository, IAgentMetadataRepository, IConversationRepository,
 };
 use aionui_team::{
-    AgentTurnCancellationPort, AgentTurnExecutionError, AgentTurnExecutionPort, AgentTurnOutcome, AgentTurnRequest,
-    AgentTurnStarted, AgentTurnStatus, NativeSlashCommandPort, SlashCatalogSource, SlashCommandRecognition,
-    TeamConversationBindingLookup, TeamConversationCreateRequest, TeamConversationCreateResult,
-    TeamConversationLookupPort, TeamConversationModelFacts, TeamConversationProvisioningPort, TeamError,
-    TeamMcpSnapshotResolution, TeamProjectionMessageStore,
+    AgentTurnCancellationPort, AgentTurnExecutionError, AgentTurnExecutionPort, AgentTurnInput, AgentTurnOutcome,
+    AgentTurnRequest, AgentTurnStarted, AgentTurnStatus, NativeSlashCommandPort, SlashCatalogSource,
+    SlashCommandRecognition, TeamConversationBindingLookup, TeamConversationCreateRequest,
+    TeamConversationCreateResult, TeamConversationLookupPort, TeamConversationModelFacts,
+    TeamConversationProvisioningPort, TeamError, TeamMcpSnapshotResolution, TeamProjectionMessageStore,
 };
 use async_trait::async_trait;
 use tracing::{debug, info, warn};
@@ -211,7 +211,11 @@ impl AgentTurnExecutionPort for TeamConversationAdapters {
                 ConversationAgentTurnStatus::Failed => AgentTurnStatus::Failed,
             },
             runtime: Some(outcome.runtime),
-            kept_input: outcome.kept_input,
+            input: match outcome.input {
+                TurnInput::Undelivered => AgentTurnInput::Undelivered,
+                TurnInput::Uncertain => AgentTurnInput::Uncertain,
+                TurnInput::Kept => AgentTurnInput::Kept,
+            },
         })
     }
 }

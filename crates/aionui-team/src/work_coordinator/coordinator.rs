@@ -37,10 +37,12 @@ pub(super) struct SlotState {
     pub(super) runtime_constraint: RuntimeConstraint,
     known_unread_message_ids: HashSet<String>,
     delivery_failure_counts: HashMap<String, u8>,
-    /// Messages of batches that the user has stopped. They are done and never
-    /// become work again, whoever settles the batch. The value tells whether
+    /// Messages that never become work again, whoever settles their batch: the
+    /// user has stopped it, or the agent has had them. The value tells whether
     /// the mailbox row still has to be marked read.
-    stopped_messages: HashMap<String, bool>,
+    done_messages: HashMap<String, bool>,
+    /// Turns in a row that failed although the agent had its messages.
+    failed_turns: u8,
     applied_mcp_fingerprint: Option<String>,
     pending_mcp_fingerprint: Option<String>,
     mcp_refresh_in_progress: bool,
@@ -60,7 +62,8 @@ impl SlotState {
             runtime_constraint: RuntimeConstraint::Starting { operation_id: 0 },
             known_unread_message_ids: HashSet::new(),
             delivery_failure_counts: HashMap::new(),
-            stopped_messages: HashMap::new(),
+            done_messages: HashMap::new(),
+            failed_turns: 0,
             applied_mcp_fingerprint: None,
             pending_mcp_fingerprint: None,
             mcp_refresh_in_progress: false,
@@ -108,8 +111,12 @@ impl SlotState {
     /// Only the messages that the batch delivers. A row that the agent merely
     /// read through `team_read_messages` was never given to it as work.
     fn stop_messages(&mut self, batch: &WorkBatch) {
-        for message_id in &batch.mailbox_message_ids {
-            self.stopped_messages.entry(message_id.clone()).or_insert(true);
+        self.finish_messages(&batch.mailbox_message_ids);
+    }
+
+    fn finish_messages(&mut self, message_ids: &[String]) {
+        for message_id in message_ids {
+            self.done_messages.entry(message_id.clone()).or_insert(true);
         }
     }
 }
@@ -373,10 +380,10 @@ impl SlotWorkCoordinator {
             .retain(|message_id, _| unread.contains(message_id));
 
         let candidates = slot.queued_ids().cloned().collect::<Vec<_>>();
-        let stopped = slot.stopped_messages.keys().cloned().collect::<HashSet<_>>();
-        slot.stopped_messages
+        let done = slot.done_messages.keys().cloned().collect::<HashSet<_>>();
+        slot.done_messages
             .retain(|message_id, is_unread| *is_unread || unread.contains(message_id));
-        let mut stopped_run_ids = BTreeSet::new();
+        let mut settled_run_ids = BTreeSet::new();
         let mut retained_intent_ids = Vec::new();
         let mut cleared_stale_intent_ids = Vec::new();
         for intent_id in candidates {
@@ -387,11 +394,12 @@ impl SlotWorkCoordinator {
                 retained_intent_ids.push(intent_id);
                 continue;
             };
-            if stopped.contains(message_id) {
-                // Its batch was put back into the queue while the Stop was on its way.
-                stopped_run_ids.extend(intent.team_run_id.clone());
+            if done.contains(message_id) {
+                // A second entry for the row, or a batch that was put back into
+                // the queue while the Stop was on its way.
+                settled_run_ids.extend(intent.team_run_id.clone());
                 intent.state = WorkIntentState::Cancelled {
-                    classification: "user_stopped",
+                    classification: "message_done",
                 };
                 cleared_stale_intent_ids.push(intent_id);
             } else if unread.contains(message_id) || !stale_candidates.contains(&intent_id) {
@@ -414,7 +422,7 @@ impl SlotWorkCoordinator {
                     && intent.mailbox_message_id.as_deref() == Some(message_id.as_str())
                     && !intent.state.is_terminal()
             });
-            if already_owned || stopped.contains(message_id) {
+            if already_owned || done.contains(message_id) {
                 continue;
             }
             let intent_id = generate_id();
@@ -441,7 +449,7 @@ impl SlotWorkCoordinator {
                 .push_back(intent_id.clone());
             created_recovery_intent_ids.push(intent_id);
         }
-        let summaries = Self::run_summaries_locked(&state, stopped_run_ids);
+        let summaries = Self::run_summaries_locked(&state, settled_run_ids);
         drop(state);
         self.publish_run_summaries(summaries);
         debug!(
@@ -646,9 +654,10 @@ impl SlotWorkCoordinator {
     }
 
     /// Bind mailbox rows observed through `team_read_messages` to the active
-    /// turn. The binding is coordinator-local until the turn succeeds, so a
-    /// failed, cancelled, or interrupted turn leaves every observed row unread
-    /// and available to the existing retry/recovery path.
+    /// turn. The binding is coordinator-local until the turn ends. A cancelled or
+    /// interrupted turn leaves every observed row unread and available to the
+    /// existing recovery path. A turn that ends by itself settles them, also if
+    /// it failed: the agent has read them.
     ///
     /// `expected_batch_id` is the batch that owned the turn when the rows were
     /// read. A mismatch means the turn was replaced (cancelled, interrupted, or
@@ -802,13 +811,28 @@ impl SlotWorkCoordinator {
     }
 
     pub(crate) fn complete_batch_with_ack(&self, batch: &WorkBatch) -> BatchCompletionResult {
+        self.settle_delivered_batch(batch, WorkIntentState::Completed)
+    }
+
+    /// The turn failed, but the agent had its messages and may have run commands
+    /// for them. They are over, because another delivery would run those twice.
+    /// The slot goes on until several turns in a row have failed.
+    pub(crate) fn fail_delivered_batch(&self, batch: &WorkBatch) -> BatchCompletionResult {
+        let classification = "delivered_turn_failed";
+        self.settle_delivered_batch(batch, WorkIntentState::Failed { classification })
+    }
+
+    /// Ends a batch whose messages the agent has had, the ones that it read
+    /// through `team_read_messages` included. None of them becomes work again.
+    fn settle_delivered_batch(&self, batch: &WorkBatch, terminal_state: WorkIntentState) -> BatchCompletionResult {
         let mut state = self.lock_state();
         if !self.is_current_batch(&state, batch) {
-            self.log_stale_batch(batch, "complete_batch_with_ack");
+            self.log_stale_batch(batch, "settle_delivered_batch");
             return BatchCompletionResult {
                 commit_result: CommitResult::StaleOwner,
                 ack_message_ids: Vec::new(),
                 team_run_ids: Vec::new(),
+                is_paused: false,
             };
         }
 
@@ -848,7 +872,7 @@ impl SlotWorkCoordinator {
                 {
                     team_run_ids.push(team_run_id.clone());
                 }
-                intent.state = WorkIntentState::Completed;
+                intent.state = terminal_state.clone();
             }
         }
 
@@ -857,8 +881,16 @@ impl SlotWorkCoordinator {
             slot.remove_queued(intent_id);
         }
         slot.active = None;
+        slot.finish_messages(&ack_message_ids);
         for message_id in &ack_message_ids {
             slot.delivery_failure_counts.remove(message_id);
+        }
+        let is_failed = terminal_state != WorkIntentState::Completed;
+        slot.failed_turns = if is_failed { slot.failed_turns + 1 } else { 0 };
+        let is_paused = slot.failed_turns >= MAX_FAILED_TURNS;
+        if is_paused {
+            slot.paused = true;
+            slot.failed_turns = 0;
         }
         let slot_snapshot = Self::slot_snapshot_locked(&state, &batch.slot_id);
         let summaries = Self::run_summaries_locked(&state, team_run_ids.iter().cloned());
@@ -873,12 +905,15 @@ impl SlotWorkCoordinator {
             operation_id = batch.operation_id,
             ack_count = ack_message_ids.len(),
             observed_count = active_batch.observed_message_ids.len(),
+            is_failed,
+            is_paused,
             "team work batch terminal"
         );
         BatchCompletionResult {
             commit_result: CommitResult::Committed,
             ack_message_ids,
             team_run_ids,
+            is_paused,
         }
     }
 
@@ -1212,7 +1247,7 @@ impl SlotWorkCoordinator {
             active.open_stops = active.open_stops.saturating_sub(1);
             if active.open_stops == 0 {
                 for message_id in &batch.mailbox_message_ids {
-                    slot.stopped_messages.remove(message_id);
+                    slot.done_messages.remove(message_id);
                 }
             }
         }
@@ -1228,7 +1263,7 @@ impl SlotWorkCoordinator {
                 batch
                     .mailbox_message_ids
                     .iter()
-                    .any(|message_id| slot.stopped_messages.contains_key(message_id))
+                    .any(|message_id| slot.done_messages.contains_key(message_id))
             });
         if is_stopped {
             self.terminalize_current(
@@ -1241,11 +1276,11 @@ impl SlotWorkCoordinator {
         }
     }
 
-    /// Stopped messages whose mailbox rows are not marked read yet.
-    pub(crate) fn stopped_unread(&self, slot_id: &str) -> Vec<String> {
+    /// Messages that are done, but whose mailbox rows are not marked read yet.
+    pub(crate) fn done_unread(&self, slot_id: &str) -> Vec<String> {
         let state = self.lock_state();
         state.slots.get(slot_id).map_or_else(Vec::new, |slot| {
-            slot.stopped_messages
+            slot.done_messages
                 .iter()
                 .filter(|(_, is_unread)| **is_unread)
                 .map(|(message_id, _)| message_id.clone())
@@ -1253,11 +1288,11 @@ impl SlotWorkCoordinator {
         })
     }
 
-    pub(crate) fn confirm_stopped_read(&self, slot_id: &str, message_ids: &[String]) {
+    pub(crate) fn confirm_done_read(&self, slot_id: &str, message_ids: &[String]) {
         let mut state = self.lock_state();
         if let Some(slot) = state.slots.get_mut(slot_id) {
             for message_id in message_ids {
-                if let Some(is_unread) = slot.stopped_messages.get_mut(message_id) {
+                if let Some(is_unread) = slot.done_messages.get_mut(message_id) {
                     *is_unread = false;
                 }
             }
@@ -1683,6 +1718,7 @@ impl SlotWorkCoordinator {
                 }
                 if !exhausted_message_ids.is_empty() {
                     slot.paused = true;
+                    slot.finish_messages(&exhausted_message_ids);
                 }
             }
         }

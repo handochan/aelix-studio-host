@@ -400,10 +400,30 @@ pub struct ConversationAgentTurnOutcome {
     pub status: ConversationAgentTurnStatus,
     pub error_message: Option<String>,
     pub runtime: ConversationRuntimeSummary,
-    /// Whether the agent still has the input of this turn. It has not if it
-    /// never got the input, or if the turn was stopped before the agent had
-    /// answered or used a tool: Aelix then forgets it (aelix-ai ADR-0286).
-    pub kept_input: bool,
+    pub input: TurnInput,
+}
+
+/// What became of the input of a turn that has ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnInput {
+    /// The agent certainly never got it. Only then may it be sent again.
+    Undelivered,
+    /// The agent may have acted on it, but may not have it any more. Aelix
+    /// forgets the input of a turn that is stopped before the first answer or
+    /// tool call (aelix-ai ADR-0286). A lost connection leaves both open.
+    Uncertain,
+    /// The agent has it, also if the turn failed after that.
+    Kept,
+}
+
+impl TurnInput {
+    /// The state after one more attempt with the same input.
+    pub(crate) fn after(self, earlier: Self) -> Self {
+        match (earlier, self) {
+            (Self::Uncertain | Self::Kept, Self::Undelivered) => Self::Uncertain,
+            (_, latest) => latest,
+        }
+    }
 }
 
 // ── Construction & Dependency Injection ──────────────────────────────
@@ -4583,7 +4603,7 @@ impl ConversationService {
                     status: ConversationAgentTurnStatus::Failed,
                     error_message: Some(send_error_display_message(&send_error)),
                     runtime: self.runtime_summary_for(&request.conversation_id).await,
-                    kept_input: false,
+                    input: TurnInput::Undelivered,
                 });
             }
         };
@@ -4619,7 +4639,7 @@ impl ConversationService {
                 ConversationTurnStatus::Failed => ConversationAgentTurnStatus::Failed,
             },
             error_message: result.error_message,
-            kept_input: result.kept_input,
+            input: result.input,
         })
     }
 

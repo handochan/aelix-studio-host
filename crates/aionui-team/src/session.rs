@@ -39,7 +39,7 @@ use crate::task_board::TaskBoard;
 use crate::team_run::{TeamRunManager, target_role_for};
 use crate::types::{MailboxMessage, MailboxMessageType, Team, TeamAgent, TeammateRole, TeammateStatus};
 use crate::work_coordinator::{
-    CausalBinding, CommitResult, EnqueueCommit, EnqueueDisposition, EnqueueLease, EnqueueRequest,
+    CausalBinding, CommitResult, EnqueueCommit, EnqueueDisposition, EnqueueLease, EnqueueRequest, MAX_FAILED_TURNS,
     MAX_MESSAGE_DELIVERY_FAILURES, ObserveMessagesResult, ReconcileDecision, RuntimeConstraint, SlotWorkCoordinator,
     WorkBatch,
 };
@@ -143,8 +143,8 @@ pub struct TeamSession {
     /// reconnect, or explicit re-ensure lifecycle.
     recovery_scan_completed: AtomicBool,
     /// The user's Stop and the end of the stopped turn arrive together. Only
-    /// one of them at a time marks the stopped messages read.
-    stopped_read_lock: tokio::sync::Mutex<()>,
+    /// one of them at a time marks the messages read.
+    done_read_lock: tokio::sync::Mutex<()>,
 }
 
 impl TeamSession {
@@ -257,7 +257,7 @@ impl TeamSession {
             member_runtimes,
             prompt_dump,
             recovery_scan_completed: AtomicBool::new(false),
-            stopped_read_lock: tokio::sync::Mutex::new(()),
+            done_read_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -362,7 +362,7 @@ impl TeamSession {
                 .await?;
         }
 
-        self.mark_stopped_messages_read(slot_id).await;
+        self.mark_done_messages_read(slot_id).await;
 
         // Only intents already queued before this snapshot are eligible for stale
         // cleanup. A concurrently committed intent may not appear in the snapshot,
@@ -1379,29 +1379,29 @@ impl TeamSession {
 
     async fn finish_stop(&self, batch: &WorkBatch, classification: &'static str) {
         self.work_coordinator.end_stopped_batch(batch, classification);
-        self.mark_stopped_messages_read(&batch.slot_id).await;
+        self.mark_done_messages_read(&batch.slot_id).await;
         // The loop may have given the batch up meanwhile and wait for a signal.
         self.event_loops.notify(&batch.slot_id);
     }
 
-    /// The messages of a stopped batch are done, as after an interruption: their
-    /// rows are marked read, so that neither the next work nor a new session
-    /// delivers them again. This session does not deliver them in any case, so
-    /// a failed write only leaves them for the next attempt.
-    async fn mark_stopped_messages_read(&self, slot_id: &str) {
-        let _writer = self.stopped_read_lock.lock().await;
-        let message_ids = self.work_coordinator.stopped_unread(slot_id);
+    /// Marks the messages read that are done: the user has stopped them, or the
+    /// agent has had them. Then no new session delivers them again. This one
+    /// does not in any case, so a failed write only leaves them for the next
+    /// attempt.
+    pub(crate) async fn mark_done_messages_read(&self, slot_id: &str) {
+        let _writer = self.done_read_lock.lock().await;
+        let message_ids = self.work_coordinator.done_unread(slot_id);
         if message_ids.is_empty() {
             return;
         }
         match self.mailbox.mark_read_batch(&self.team.id, &message_ids).await {
-            Ok(()) => self.work_coordinator.confirm_stopped_read(slot_id, &message_ids),
+            Ok(()) => self.work_coordinator.confirm_done_read(slot_id, &message_ids),
             Err(error) => warn!(
                 team_id = %self.team.id,
                 slot_id,
                 message_count = message_ids.len(),
                 error = %error,
-                "stopped team messages could not be marked read; retrying before the slot's next work"
+                "finished team messages could not be marked read; retrying before the slot's next work"
             ),
         }
     }
@@ -2141,14 +2141,58 @@ impl TeamSession {
              teammate is now paused: it will not pick up new work until you interrupt it with \
              team_interrupt_agent or the user intervenes. Check on it before assigning more work."
         );
+        self.tell_leader_about_failure(&lead_slot_id, slot_id, &content, "Delivery retry limit reached")
+            .await
+    }
+
+    /// Tell the lead once that a teammate's turn failed after the teammate had
+    /// its messages. The Host does not send them again, so only the lead or the
+    /// user can go on with the work.
+    pub(crate) async fn notify_leader_turn_failed(
+        &self,
+        slot_id: &str,
+        message_count: usize,
+        is_paused: bool,
+    ) -> Result<(), TeamError> {
+        let Some(lead_slot_id) = self.scheduler.find_lead_slot_id().await else {
+            return Ok(());
+        };
+        if lead_slot_id == slot_id {
+            // The user sees the error in the lead's own chat.
+            return Ok(());
+        }
+        let next = if is_paused {
+            format!(
+                "Its last {MAX_FAILED_TURNS} turns have failed, so it is now paused: it will not pick up new \
+                 work until you interrupt it with team_interrupt_agent or the user intervenes."
+            )
+        } else {
+            "It can take new work.".to_owned()
+        };
+        let content = format!(
+            "Teammate {slot_id} had {message_count} message(s) when its turn failed with an error. They \
+             will not be sent again, because part of the work may be done already. Check what is done \
+             before you assign the rest. {next}"
+        );
+        self.tell_leader_about_failure(&lead_slot_id, slot_id, &content, "Turn failed")
+            .await
+    }
+
+    async fn tell_leader_about_failure(
+        &self,
+        lead_slot_id: &str,
+        slot_id: &str,
+        content: &str,
+        summary: &str,
+    ) -> Result<(), TeamError> {
         self.mailbox
             .write(
                 &self.team.id,
-                &lead_slot_id,
+                lead_slot_id,
                 slot_id,
                 MailboxMessageType::Message,
-                &content,
-                Some("Delivery retry limit reached"),
+                content,
+                Some(summary),
             )
             .await?;
         self.wake_leader_after_recovery_message(slot_id, WorkSource::DeliveryFailureNotification)
@@ -2596,7 +2640,7 @@ mod tests {
                 turn_id: "turn-background".into(),
                 status: crate::ports::AgentTurnStatus::Completed,
                 runtime: None,
-                kept_input: true,
+                input: crate::ports::AgentTurnInput::Kept,
             })
         }
     }
@@ -2649,7 +2693,7 @@ mod tests {
                 turn_id: "turn-test".into(),
                 status: crate::ports::AgentTurnStatus::Completed,
                 runtime: None,
-                kept_input: true,
+                input: crate::ports::AgentTurnInput::Kept,
             })
         }
     }

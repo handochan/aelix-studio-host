@@ -290,7 +290,7 @@ impl AgentTurnExecutionPort for NoopTurnPort {
             turn_id: "turn-test".into(),
             status: AgentTurnStatus::Completed,
             runtime: None,
-            kept_input: true,
+            input: aionui_team::ports::AgentTurnInput::Kept,
         })
     }
 }
@@ -319,7 +319,7 @@ impl AgentTurnExecutionPort for RecordingTurnPort {
             turn_id: "turn-recorded".into(),
             status: AgentTurnStatus::Completed,
             runtime: None,
-            kept_input: true,
+            input: aionui_team::ports::AgentTurnInput::Kept,
         })
     }
 }

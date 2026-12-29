@@ -230,9 +230,18 @@ pub struct AgentTurnOutcome {
     pub turn_id: String,
     pub status: AgentTurnStatus,
     pub runtime: Option<ConversationRuntimeSummary>,
-    /// Whether the agent still has the message of this turn. It has not if it
-    /// never got it, or if the turn was stopped too early for the agent.
-    pub kept_input: bool,
+    pub input: AgentTurnInput,
+}
+
+/// What became of the messages of a turn that has ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentTurnInput {
+    /// The agent certainly never got them. Only then are they delivered again.
+    Undelivered,
+    /// The agent may have acted on them, but may not have them any more.
+    Uncertain,
+    /// The agent has them, also if the turn failed after that.
+    Kept,
 }
 
 #[derive(Debug, thiserror::Error)]

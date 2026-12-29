@@ -1712,7 +1712,7 @@ pub(crate) mod workspace_harness {
                 turn_id: "turn-test".into(),
                 status: AgentTurnStatus::Completed,
                 runtime: None,
-                kept_input: true,
+                input: crate::ports::AgentTurnInput::Kept,
             })
         }
     }
