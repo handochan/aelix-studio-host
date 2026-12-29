@@ -244,6 +244,20 @@ fn preload_advertised_catalogs_reports_seeded_catalog_counts() {
 }
 
 #[test]
+fn own_mode_never_comes_from_the_preloaded_catalog() {
+    let modes = [SessionMode::new("ask", "Ask"), SessionMode::new("yolo", "Yolo")];
+    let mut session = AcpSession::new(None, None, HashMap::new());
+    session.preload_advertised_catalogs(Some(SessionModeState::new("yolo", modes.to_vec())), None);
+    assert_eq!(session.modes().unwrap().current_mode_id.0.as_ref(), "yolo");
+    assert_eq!(session.own_mode(), None);
+    session.apply_observed_mode(ModeId::new("ask"));
+    assert_eq!(session.own_mode(), Some("ask"));
+
+    let given = AcpSession::new(Some(ModeId::new("ask")), None, HashMap::new());
+    assert_eq!(given.own_mode(), Some("ask"));
+}
+
+#[test]
 fn config_snapshot_supplements_missing_model_from_non_empty_runtime_catalog() {
     let mut session = AcpSession::new(None, None, HashMap::new());
     session.apply_advertised_models(LegacySessionModelState::new(

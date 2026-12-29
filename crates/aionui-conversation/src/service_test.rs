@@ -63,6 +63,9 @@ mod expected_model;
 #[path = "service_test/runtime_create_test.rs"]
 mod runtime_create_test;
 
+#[path = "service_test/chat_starter_test.rs"]
+mod chat_starter_test;
+
 #[path = "service_test/aelix_profile_test.rs"]
 mod aelix_profile_test;
 
@@ -1661,7 +1664,9 @@ async fn create_assistant_backed_conversation(
     }
 
     let req: CreateConversationRequest = serde_json::from_value(payload).unwrap();
-    svc.create(user_id, req).await.unwrap()
+    svc.create_started_by(user_id, req, crate::chat_starter::ChatStarter::Person)
+        .await
+        .unwrap()
 }
 
 async fn insert_conversation_with_type(repo: &Arc<MockRepo>, user_id: &str, agent_type: AgentType) -> ConversationRow {
@@ -7952,7 +7957,10 @@ async fn create_resolves_assistant_snapshot_and_updates_preferences() {
         },
     }))
     .unwrap();
-    let resp = svc.create("user-1", req).await.unwrap();
+    let resp = svc
+        .create_started_by("user-1", req, crate::chat_starter::ChatStarter::Person)
+        .await
+        .unwrap();
 
     assert_eq!(
         resp.assistant,
@@ -8427,7 +8435,10 @@ async fn create_prefers_assistant_snapshot_over_legacy_runtime_seed_fields() {
         },
     }))
     .unwrap();
-    let resp = svc.create("user-1", req).await.unwrap();
+    let resp = svc
+        .create_started_by("user-1", req, crate::chat_starter::ChatStarter::Person)
+        .await
+        .unwrap();
 
     assert_eq!(resp.extra["current_model_id"], json!("override-model"));
     assert_eq!(resp.extra["session_mode"], json!("workspace-write"));
@@ -8599,7 +8610,10 @@ async fn create_does_not_overwrite_preferences_for_fixed_skills_and_mcps() {
         },
     }))
     .unwrap();
-    let _resp = svc.create("user-1", req).await.unwrap();
+    let _resp = svc
+        .create_started_by("user-1", req, crate::chat_starter::ChatStarter::Person)
+        .await
+        .unwrap();
 
     let updated_pref = preference_repo
         .get_for_user("user-1", "asstdef_preset_fixed")

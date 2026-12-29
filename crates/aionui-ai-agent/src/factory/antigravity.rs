@@ -17,11 +17,9 @@ use crate::session_context::AntigravitySessionBuildContext;
 ///
 /// A SENTINEL, not one of agy's modes: agy has no full-auto mode (all three of
 /// its modes behave identically on permissions — only
-/// `--dangerously-skip-permissions` decides). Callers that mean "unattended"
-/// — a teammate via `session_mode_for_backend`, a scheduled run via
-/// `fallback_full_auto_mode` — arrive here carrying this value, the same way
-/// every other agent expresses full auto. A user can also pick it deliberately
-/// from the mode list.
+/// `--dangerously-skip-permissions` decides). A team, an assistant or a chat
+/// that is set to full auto arrives here carrying this value, the same way
+/// every other agent expresses full auto.
 ///
 /// Deriving this from where the session came from instead (team? cron?) would
 /// need a new branch for every future caller; this needs none.

@@ -65,19 +65,6 @@ pub(crate) fn agent_type_for_backend(
     }
 }
 
-pub(crate) fn session_mode_for_backend(
-    backend: &str,
-    agent_type: AgentType,
-    acp_metadata: Option<&AgentMetadataRow>,
-) -> String {
-    if let Some(row) = acp_metadata
-        && let Some(yolo_id) = row.yolo_id.as_deref().map(str::trim).filter(|value| !value.is_empty())
-    {
-        return yolo_id.to_owned();
-    }
-    agent_type.full_auto_mode_id(Some(backend)).to_owned()
-}
-
 pub(crate) async fn resolve_runtime_backend(
     agent_metadata_repo: &Arc<dyn IAgentMetadataRepository>,
     user_id: &str,
@@ -935,24 +922,6 @@ mod tests {
     }
 
     #[test]
-    fn session_mode_for_backend_uses_codex_metadata_agent_full_access() {
-        let row = agent_metadata_row("codex", Some("agent-full-access"));
-
-        assert_eq!(
-            session_mode_for_backend("codex", AgentType::Acp, Some(&row)),
-            "agent-full-access"
-        );
-    }
-
-    #[test]
-    fn session_mode_for_backend_falls_back_to_codex_agent_full_access() {
-        assert_eq!(
-            session_mode_for_backend("codex", AgentType::Acp, None),
-            "agent-full-access"
-        );
-    }
-
-    #[test]
     fn the_antigravity_row_is_found_even_though_it_is_not_filed_under_acp() {
         // agy's builtin row carries agent_type `antigravity`. Missing it sent
         // every caller down the no-metadata path.
@@ -978,20 +947,6 @@ mod tests {
         let claude = agent_metadata_row("claude", Some("bypassPermissions"));
         assert_eq!(agent_type_for_backend(Some(&claude), "claude").unwrap(), AgentType::Acp);
         assert_eq!(agent_type_for_backend(None, "aionrs").unwrap(), AgentType::Aionrs);
-    }
-
-    #[test]
-    fn a_renamed_sentinel_on_the_antigravity_row_now_reaches_the_teammate() {
-        // The whole point of reading the row: `yolo_id` is data. Before the
-        // widening this returned the hardcoded `yolo` and full auto was lost.
-        let mut row = agent_metadata_row("antigravity", Some("full-access"));
-        row.agent_type = AgentType::Antigravity.serde_name().to_owned();
-
-        let found = find_cli_backend_metadata(&[row], "antigravity").unwrap();
-        assert_eq!(
-            session_mode_for_backend("antigravity", AgentType::Antigravity, Some(&found)),
-            "full-access"
-        );
     }
 
     #[tokio::test]

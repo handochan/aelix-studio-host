@@ -533,6 +533,12 @@ impl AcpSession {
         self.observed.mode_id.as_ref().map(ModeId::as_str)
     }
 
+    /// What the agent has reported, or else what this session asked for. The
+    /// advertised catalog can start with the mode of another session.
+    pub fn own_mode(&self) -> Option<&str> {
+        self.observed_mode().or_else(|| self.desired_mode())
+    }
+
     pub fn observed_mode_id(&self) -> Option<&ModeId> {
         self.observed.mode_id.as_ref()
     }

@@ -6,7 +6,7 @@ use aionui_api_types::{
     TeamAgentInput, TeamMcpSelection, TeamToolTransport, assistant_mcp_binding_fingerprint,
 };
 use aionui_common::{AgentKillReason, AgentType, ProviderWithModel, generate_id};
-use aionui_db::models::{AgentMetadataRow, TeamRow};
+use aionui_db::models::TeamRow;
 use aionui_db::{IAgentMetadataRepository, IProviderRepository, ITeamRepository, UpdateTeamParams};
 use async_trait::async_trait;
 use tracing::{info, warn};
@@ -16,7 +16,7 @@ use crate::mcp::TeamMcpStdioConfig;
 use crate::ports::TeamConversationBindingLookup;
 use crate::ports::{TeamAssistantCatalogPort, TeamToolCapabilityPort};
 use crate::service::inherit_team_workspace;
-use crate::service::spawn_support::{agent_type_for_backend, cli_backend_metadata, session_mode_for_backend};
+use crate::service::spawn_support::{agent_type_for_backend, cli_backend_metadata};
 use crate::types::{Team, TeamAgent, TeammateRole};
 use crate::workspace::TeamWorkspaceResolver;
 
@@ -528,13 +528,10 @@ impl TeamAgentProvisioner {
             .await?;
         match transport {
             TeamToolTransport::Mcp => {
-                self.write_team_mcp_runtime_config(user_id, agent, mcp_stdio_cfg, !kill_existing, &mcp_resolution)
+                self.write_team_mcp_runtime_config(agent, mcp_stdio_cfg, &mcp_resolution)
                     .await?
             }
-            TeamToolTransport::CliAssumed => {
-                self.write_team_cli_runtime_config(user_id, agent, !kill_existing, &mcp_resolution)
-                    .await?
-            }
+            TeamToolTransport::CliAssumed => self.write_team_cli_runtime_config(agent, &mcp_resolution).await?,
         }
         if kill_existing {
             task_manager
@@ -640,22 +637,11 @@ impl TeamAgentProvisioner {
 
     pub(crate) async fn write_team_mcp_runtime_config(
         &self,
-        user_id: &str,
         agent: &TeamAgent,
         mcp_stdio_cfg: TeamMcpStdioConfig,
-        preserve_session_mode: bool,
         mcp_resolution: &TeamMcpSnapshotResolution,
     ) -> Result<(), TeamError> {
-        let cli_metadata = cli_backend_metadata(&self.agent_metadata_repo, user_id, &agent.backend).await?;
-        let agent_type = agent_type_for_backend(cli_metadata.as_ref(), &agent.backend)?;
-        let mut patch = if preserve_session_mode || agent_type == AgentType::Aionrs {
-            serde_json::json!({ "team_mcp_stdio_config": mcp_stdio_cfg })
-        } else {
-            serde_json::json!({
-                "team_mcp_stdio_config": mcp_stdio_cfg,
-                "session_mode": session_mode_for_backend(&agent.backend, agent_type, cli_metadata.as_ref()),
-            })
-        };
+        let mut patch = serde_json::json!({ "team_mcp_stdio_config": mcp_stdio_cfg });
         merge_mcp_snapshot_into_patch(&mut patch, mcp_resolution);
         self.conversation_port
             .patch_runtime_config(&agent.conversation_id, patch)
@@ -670,21 +656,10 @@ impl TeamAgentProvisioner {
 
     pub(crate) async fn write_team_cli_runtime_config(
         &self,
-        user_id: &str,
         agent: &TeamAgent,
-        preserve_session_mode: bool,
         mcp_resolution: &TeamMcpSnapshotResolution,
     ) -> Result<(), TeamError> {
-        let cli_metadata = cli_backend_metadata(&self.agent_metadata_repo, user_id, &agent.backend).await?;
-        let agent_type = agent_type_for_backend(cli_metadata.as_ref(), &agent.backend)?;
-        let mut patch = if preserve_session_mode || agent_type == AgentType::Aionrs {
-            serde_json::json!({ "team_mcp_stdio_config": null })
-        } else {
-            serde_json::json!({
-                "team_mcp_stdio_config": null,
-                "session_mode": session_mode_for_backend(&agent.backend, agent_type, cli_metadata.as_ref()),
-            })
-        };
+        let mut patch = serde_json::json!({ "team_mcp_stdio_config": null });
         merge_mcp_snapshot_into_patch(&mut patch, mcp_resolution);
         self.conversation_port
             .patch_runtime_config(&agent.conversation_id, patch)
@@ -798,7 +773,6 @@ impl TeamAgentProvisioner {
             assistant_id,
             workspace,
             agent_type,
-            cli_metadata.as_ref(),
             session_mode,
             mcp_selection,
         );
@@ -905,26 +879,24 @@ impl TeamAgentProvisioner {
         assistant_id: Option<&str>,
         workspace: Option<&str>,
         agent_type: AgentType,
-        cli_metadata: Option<&AgentMetadataRow>,
         session_mode: Option<&str>,
         mcp_selection: Option<&TeamMcpSelection>,
     ) -> serde_json::Value {
+        // Without a selected mode every agent begins as it does by itself: it asks.
         let session_mode = if agent_type == AgentType::Aionrs {
-            "default".to_owned()
+            Some("default")
         } else {
-            session_mode
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| session_mode_for_backend(backend, agent_type, cli_metadata))
+            session_mode.map(str::trim).filter(|value| !value.is_empty())
         };
         let mut extra = serde_json::json!({
             "teamId": team_id,
             "slot_id": slot_id,
             "role": role.to_string(),
             "backend": backend,
-            "session_mode": session_mode,
         });
+        if let Some(mode) = session_mode {
+            extra["session_mode"] = serde_json::Value::String(mode.to_owned());
+        }
         if agent_type != AgentType::Aionrs {
             extra["current_model_id"] = serde_json::Value::String(model.to_owned());
         }
@@ -1562,7 +1534,7 @@ mod tests {
         let provisioner = test_provisioner_with_patches(events, Arc::clone(&patches));
 
         provisioner
-            .write_team_cli_runtime_config("user-test", &test_agent(), false, &TeamMcpSnapshotResolution::default())
+            .write_team_cli_runtime_config(&test_agent(), &TeamMcpSnapshotResolution::default())
             .await
             .unwrap();
 
@@ -1812,7 +1784,6 @@ mod tests {
             Some("/ws"),
             AgentType::Acp,
             None,
-            None,
             Some(&selection),
         );
 
@@ -1839,7 +1810,6 @@ mod tests {
             None,
             Some("/ws"),
             AgentType::Acp,
-            None,
             None,
             None,
         );

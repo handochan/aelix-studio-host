@@ -5749,11 +5749,7 @@ async fn provisioning_writes_typed_team_binding_for_create_and_add_agent() {
             extra.get("backend").and_then(|v| v.as_str()),
             Some(agent.backend.as_str())
         );
-        assert_eq!(
-            extra.get("session_mode").and_then(|v| v.as_str()),
-            Some("yolo"),
-            "Team provisioning should write the runtime seed for initial agents"
-        );
+        assert!(extra.get("session_mode").is_none(), "no mode is selected for the team");
     }
 
     let added = svc
@@ -5781,11 +5777,7 @@ async fn provisioning_writes_typed_team_binding_for_create_and_add_agent() {
         extra.get("backend").and_then(|v| v.as_str()),
         Some(added.backend.as_str())
     );
-    assert_eq!(
-        extra.get("session_mode").and_then(|v| v.as_str()),
-        Some("yolo"),
-        "Team provisioning should write the runtime seed for added agents"
-    );
+    assert!(extra.get("session_mode").is_none(), "no mode is selected for the team");
 }
 
 #[tokio::test]
@@ -5831,10 +5823,7 @@ async fn provisioning_resolves_acp_backend_from_agent_metadata() {
         extra.get("backend").and_then(serde_json::Value::as_str),
         Some("future-acp")
     );
-    assert_eq!(
-        extra.get("session_mode").and_then(serde_json::Value::as_str),
-        Some("turbo")
-    );
+    assert!(extra.get("session_mode").is_none(), "no mode is selected for the team");
     assert_eq!(
         extra.get("provider_id").and_then(serde_json::Value::as_str),
         Some("future-acp")

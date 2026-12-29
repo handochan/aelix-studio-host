@@ -17,6 +17,7 @@ use aionui_db::models::ConversationRow;
 use serde_json::{Map, Value};
 use tracing::{info, warn};
 
+use crate::chat_starter::{CallerChat, ChatStarter};
 use crate::convert::string_to_enum;
 use crate::error::ConversationError;
 use crate::service::ConversationService;
@@ -259,8 +260,9 @@ impl ConversationService {
             extra: Value::Object(extra),
         };
 
+        let starter = ChatStarter::Agent(self.caller_chat(user_id, &caller).await?);
         let created = self
-            .create(user_id, request)
+            .create_started_by(user_id, request, starter)
             .await
             .map_err(|error| map_create_error(error, &workspace))?;
 
@@ -295,6 +297,36 @@ impl ConversationService {
                 name: assistant.name,
                 backend: assistant.backend,
             }),
+        })
+    }
+
+    /// The mode comes from the running agent. It asks for the new chat in its
+    /// own turn, and a person can have changed the mode a moment ago.
+    async fn caller_chat(
+        &self,
+        user_id: &str,
+        caller: &ConversationRow,
+    ) -> Result<CallerChat, ConversationCreateError> {
+        let snapshot = self
+            .conversation_repo()
+            .get_assistant_snapshot(user_id, &caller.id)
+            .await
+            .map_err(ConversationCreateError::transport)?;
+        let mode = match self.task_manager().get_task(&caller.id) {
+            Some(agent) => agent.own_mode().await,
+            None => None,
+        };
+        let is_full_auto = match (&snapshot, &mode) {
+            (Some(snapshot), Some(mode)) => self
+                .is_full_auto(user_id, &snapshot.agent_id, mode)
+                .await
+                .map_err(ConversationCreateError::transport)?,
+            _ => false,
+        };
+        Ok(CallerChat {
+            assistant_id: snapshot.map(|snapshot| snapshot.assistant_id),
+            mode,
+            is_full_auto,
         })
     }
 
@@ -415,6 +447,7 @@ impl ConversationService {
                 None,
                 &crate::service::AssistantConversationOverrides::default(),
                 &Value::Null,
+                &ChatStarter::Other,
             )
             .await
             .map_err(ConversationCreateError::transport)?

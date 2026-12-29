@@ -338,12 +338,10 @@ impl ChannelMessageService {
 
     /// Build the `extra` JSON for channel conversations.
     ///
-    /// Sets `session_mode` to `"yolo"` so the agent auto-approves tool calls —
-    /// channel users have no interactive UI for confirmations.
+    /// It names no permission mode. The settings of the assistant can fix one;
+    /// without that the agent asks, and the user answers in the window.
     pub fn build_channel_extra(backend: Option<&str>) -> serde_json::Value {
-        let mut extra = serde_json::json!({
-            "session_mode": "yolo",
-        });
+        let mut extra = serde_json::json!({});
         if let Some(b) = backend {
             extra["backend"] = serde_json::Value::String(b.to_owned());
         }
@@ -641,17 +639,14 @@ mod tests {
     // ── build_channel_extra ───────────────────────────────────────────
 
     #[test]
-    fn yolo_extra_contains_session_mode() {
-        let extra = ChannelMessageService::build_channel_extra(None);
-        assert_eq!(extra["session_mode"], "yolo");
-        assert!(extra.get("backend").is_none());
+    fn channel_extra_names_no_permission_mode() {
+        assert_eq!(ChannelMessageService::build_channel_extra(None), serde_json::json!({}));
     }
 
     #[test]
-    fn yolo_extra_with_backend() {
+    fn channel_extra_names_the_backend() {
         let extra = ChannelMessageService::build_channel_extra(Some("claude"));
-        assert_eq!(extra["session_mode"], "yolo");
-        assert_eq!(extra["backend"], "claude");
+        assert_eq!(extra, serde_json::json!({ "backend": "claude" }));
     }
 
     // ── model placement by agent_type (regression: non-aionrs must not

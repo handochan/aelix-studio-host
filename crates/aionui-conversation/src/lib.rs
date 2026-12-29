@@ -11,6 +11,7 @@ pub use acp_subscriptions::AcpSubscriptionRouter;
 mod agent_health_policy;
 mod background_stream;
 mod bound_stream;
+pub mod chat_starter;
 mod convert;
 pub mod error;
 pub(crate) mod message_cursor;

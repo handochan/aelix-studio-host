@@ -134,11 +134,7 @@ impl CronService {
             .await?;
         if let Err(err) = self
             .executor
-            .bind_cron_job_to_conversation(
-                conversation_id,
-                &job.id,
-                job.agent_config.as_ref().and_then(|config| config.mode.as_deref()),
-            )
+            .bind_cron_job_to_conversation(conversation_id, &job.id)
             .await
         {
             if let Err(cleanup_err) = self.remove_job(user_id, &job.id).await {
@@ -219,11 +215,7 @@ impl CronService {
             .await?;
 
         self.executor
-            .bind_cron_job_to_conversation(
-                conversation_id,
-                &job.id,
-                job.agent_config.as_ref().and_then(|config| config.mode.as_deref()),
-            )
+            .bind_cron_job_to_conversation(conversation_id, &job.id)
             .await?;
 
         Ok(job)
@@ -1082,11 +1074,7 @@ impl CronService {
 
         if let Err(err) = self
             .executor
-            .bind_cron_job_to_conversation(
-                &job.conversation_id,
-                &job.id,
-                job.agent_config.as_ref().and_then(|config| config.mode.as_deref()),
-            )
+            .bind_cron_job_to_conversation(&job.conversation_id, &job.id)
             .await
         {
             warn!(
@@ -1117,11 +1105,7 @@ impl CronService {
         };
         self.repo.update_for_user(&job.user_id, &job.id, &params).await?;
         self.executor
-            .bind_cron_job_to_conversation(
-                conversation_id,
-                &job.id,
-                job.agent_config.as_ref().and_then(|config| config.mode.as_deref()),
-            )
+            .bind_cron_job_to_conversation(conversation_id, &job.id)
             .await?;
         job.conversation_id = conversation_id.to_owned();
 
@@ -1317,7 +1301,7 @@ impl CronService {
         if needs_conversation_bind
             && let Err(e) = self
                 .executor
-                .bind_cron_job_to_conversation(conversation_id, job_id, None)
+                .bind_cron_job_to_conversation(conversation_id, job_id)
                 .await
         {
             warn!(

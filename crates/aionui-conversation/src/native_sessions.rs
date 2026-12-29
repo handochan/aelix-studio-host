@@ -17,6 +17,7 @@ use aionui_db::ConversationRowUpdate;
 use serde_json::json;
 use tracing::warn;
 
+use crate::chat_starter::ChatStarter;
 use crate::error::ConversationError;
 use crate::service::ConversationService;
 
@@ -106,7 +107,7 @@ impl ConversationService {
         let request = self
             .native_session_request(user_id, catalog.agent_id(), &session)
             .await?;
-        let created = self.create(user_id, request).await?;
+        let created = self.create_started_by(user_id, request, ChatStarter::Person).await?;
         if let Err(error) = self.bind_native_session(user_id, &created.id, &session).await {
             if let Err(cleanup) = self.delete(user_id, &created.id).await {
                 warn!(conversation_id = %created.id, error = %cleanup, "Could not remove an unbound native session conversation");

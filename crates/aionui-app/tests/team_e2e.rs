@@ -280,7 +280,7 @@ async fn tc3b_create_team_writes_legacy_extra_shape() {
     assert!(extra["slot_id"].as_str().is_some_and(|s| !s.is_empty()));
     assert_eq!(extra["role"], "lead");
     assert_eq!(extra["backend"], "claude");
-    assert_eq!(extra["session_mode"], "bypassPermissions");
+    assert!(extra.get("session_mode").is_none(), "no mode is selected for the team");
     assert_eq!(extra["current_model_id"], "claude");
 }
 

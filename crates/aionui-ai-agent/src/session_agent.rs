@@ -927,6 +927,14 @@ impl SessionAgentTask {
         })
     }
 
+    /// Like [`Self::mode`], but without the preload: that is the mode of the chat
+    /// of this agent which was opened last.
+    pub(crate) fn own_mode(&self) -> Option<String> {
+        self.runtime
+            .mode_override()
+            .or_else(|| self.backend.capabilities().current_mode)
+    }
+
     /// Current model + catalog. The optimistic override (last set_config_option
     /// "model") wins over the capabilities snapshot (claude gives set_model no
     /// confirmation wire, so caps.current_model never reflects the switch).
@@ -10110,8 +10118,9 @@ mod pump_tests {
         let mode_opt = opts.iter().find(|o| o.id == "mode").expect("mode select from preload");
         assert_eq!(mode_opt.current_value.as_deref(), Some("plan"));
 
-        // mode() serves the preloaded current mode.
+        // mode() serves the preloaded current mode, which is not this chat's own.
         assert_eq!(task.mode().await.unwrap().mode, "plan");
+        assert_eq!(task.own_mode(), None);
     }
 
     // The live catalog OVERWRITES the preload the instant it is present: even though a
