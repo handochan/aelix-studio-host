@@ -237,3 +237,42 @@ async fn message_whose_turn_has_not_begun_goes_on_in_the_next_session() {
     assert!(stage.unread(LEAD).await.is_empty());
     stage.session.stop();
 }
+
+/// The lead gets two rows at once: its member has failed, which belongs to the
+/// run, and it is idle, which belongs to none. The user cancels the run. The
+/// second row goes back into the queue, but only for a lead that never got it.
+#[tokio::test(flavor = "multi_thread")]
+async fn work_that_was_put_back_is_not_delivered_twice() {
+    for was_delivered in [true, false] {
+        let mut stage = Stage::new().await;
+        let (_, busy) = stage.work_on(LEAD, "wait for your member").await;
+        let (_, turn) = stage.work_on(MEMBER, "run the command").await;
+        turn.fail(AgentTurnInput::Kept);
+        while stage.unread(LEAD).await.len() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        busy.complete();
+        let mut turn = stage.turn(LEAD).await;
+        turn.run().await;
+        let [failed, idle] = <[String; 2]>::try_from(turn.message_ids.clone()).unwrap();
+
+        let session = stage.session.clone();
+        let run_id = session.team_run_manager().current_active_run_id().unwrap();
+        let cancelled = tokio::spawn(async move { session.cancel_run(&run_id, None, None).await });
+        stage.cancel().await.accept();
+        cancelled.await.unwrap().unwrap();
+        assert_eq!(stage.read_state(&failed).await, 1);
+        assert_eq!(stage.read_state(&idle).await, 2);
+
+        if was_delivered {
+            turn.complete();
+            stage.wait_until_read(&idle).await;
+        } else {
+            turn.fail(AgentTurnInput::Undelivered);
+            stage.expect_turn(LEAD, &[&idle]).await;
+        }
+        stage.expect_quiet(LEAD).await;
+        assert_eq!((stage.read_events(&failed), stage.read_events(&idle)), (1, 1));
+        stage.session.stop();
+    }
+}

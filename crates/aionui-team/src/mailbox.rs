@@ -166,8 +166,6 @@ impl Mailbox {
         Ok(())
     }
 
-    /// Runtime-only cancel helper: mark currently unread mailbox rows as read
-    /// for the provided agents so a cancelled run does not consume them later.
     /// Records that an agent gets these messages now. The window hears of them
     /// at the end of the turn, through [`Self::mark_read_batch`].
     pub async fn mark_delivered(&self, team_id: &str, ids: &[String]) -> Result<(), TeamError> {
@@ -185,6 +183,8 @@ impl Mailbox {
         Ok(rows.iter().filter_map(MailboxMessage::from_row).collect())
     }
 
+    /// Runtime-only cancel helper: mark currently unread mailbox rows as read
+    /// for the provided agents so a cancelled run does not consume them later.
     pub async fn mark_all_unread_for_agents_read(
         &self,
         team_id: &str,

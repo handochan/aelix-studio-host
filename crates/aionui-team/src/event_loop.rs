@@ -226,11 +226,9 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
         let session = callback_session.clone();
         Box::pin(async move {
             callback_started.store(true, Ordering::SeqCst);
-            let start = coordinator.mark_started(&batch, &started.turn_id);
-            if start != StartCommitResult::CancelImmediately {
-                session.mark_delivered(&batch).await;
-            }
-            match start {
+            // A turn that is cancelled right away ends as undelivered.
+            session.mark_delivered(&batch).await;
+            match coordinator.mark_started(&batch, &started.turn_id) {
                 StartCommitResult::Accepted => {
                     if let Some(team_run_id) = started.team_run_id {
                         emitter.broadcast_child_turn(
@@ -302,8 +300,11 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
     };
 
     let result = ctx.turn_port.run_agent_turn(request).await;
-    if matches!(&result, Ok(outcome) if outcome.input == AgentTurnInput::Undelivered) {
-        ctx.session.mark_undelivered(&batch).await;
+    match &result {
+        Ok(outcome) if outcome.input == AgentTurnInput::Undelivered => ctx.session.mark_undelivered(&batch).await,
+        Ok(_) => ctx.session.work_coordinator().finish_work_put_back(&batch),
+        // The turn has not begun.
+        Err(_) => {}
     }
     // The turn can end before the user's Stop has settled its batch. It then
     // counts neither as completed nor as a failed delivery to repeat.

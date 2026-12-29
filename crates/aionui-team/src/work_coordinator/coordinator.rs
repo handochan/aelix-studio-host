@@ -822,16 +822,32 @@ impl SlotWorkCoordinator {
         self.settle_delivered_batch(batch, WorkIntentState::Failed { classification })
     }
 
+    /// Work can be back in the queue before its turn has ended, for example
+    /// because the runtime failed or another run was cancelled. The agent has
+    /// had these messages all the same, so they are over with the turn.
+    pub(crate) fn finish_work_put_back(&self, batch: &WorkBatch) {
+        let mut state = self.lock_state();
+        if self.is_current_batch(&state, batch) {
+            return;
+        }
+        let put_back = batch
+            .intent_ids
+            .iter()
+            .filter_map(|intent_id| state.intents.get(intent_id))
+            .filter(|intent| !intent.state.is_terminal())
+            .filter_map(|intent| intent.mailbox_message_id.clone())
+            .collect::<Vec<_>>();
+        if let Some(slot) = state.slots.get_mut(&batch.slot_id) {
+            slot.finish_messages(&put_back);
+        }
+    }
+
     /// Ends a batch whose messages the agent has had, the ones that it read
     /// through `team_read_messages` included. None of them becomes work again.
     fn settle_delivered_batch(&self, batch: &WorkBatch, terminal_state: WorkIntentState) -> BatchCompletionResult {
         let mut state = self.lock_state();
         if !self.is_current_batch(&state, batch) {
             self.log_stale_batch(batch, "settle_delivered_batch");
-            // Its work may be back in the queue, but the agent has had it.
-            if let Some(slot) = state.slots.get_mut(&batch.slot_id) {
-                slot.finish_messages(&batch.mailbox_message_ids);
-            }
             return BatchCompletionResult {
                 commit_result: CommitResult::StaleOwner,
                 ack_message_ids: Vec::new(),

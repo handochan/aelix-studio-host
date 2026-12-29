@@ -103,13 +103,20 @@ impl ConversationTurnOrchestrator {
         });
     }
 
-    fn settle_stopped(&self, user: &str, conversation: &str, turn: &str, message: &str) -> ConversationTurnResult {
+    fn settle_stopped(
+        &self,
+        user: &str,
+        conversation: &str,
+        turn: &str,
+        message: &str,
+        input: TurnInput,
+    ) -> ConversationTurnResult {
         self.service
             .broadcast_turn_settled_without_relay(user, conversation, turn, message);
         ConversationTurnResult {
             status: ConversationTurnStatus::Completed,
             error_message: None,
-            input: TurnInput::Undelivered,
+            input,
         }
     }
 
@@ -126,7 +133,13 @@ impl ConversationTurnOrchestrator {
         let runtime_state = self.service.runtime_state();
         let dispatch = runtime_state.turn_dispatch(&input.conv_id, &input.turn_id);
         if dispatch.is_stopped() {
-            return Err(self.settle_stopped(&input.user_id, &input.conv_id, &input.turn_id, &input.msg_id));
+            return Err(self.settle_stopped(
+                &input.user_id,
+                &input.conv_id,
+                &input.turn_id,
+                &input.msg_id,
+                TurnInput::Undelivered,
+            ));
         }
         input.build_options.opening_turn_stop = Some(dispatch.stop_flag());
         let build = self
@@ -136,7 +149,13 @@ impl ConversationTurnOrchestrator {
         // A cancelled opening may fail warmup. Settle the stopped turn before
         // projecting any build failure or dispatching its first prompt.
         if dispatch.is_stopped() {
-            return Err(self.settle_stopped(&input.user_id, &input.conv_id, &input.turn_id, &input.msg_id));
+            return Err(self.settle_stopped(
+                &input.user_id,
+                &input.conv_id,
+                &input.turn_id,
+                &input.msg_id,
+                TurnInput::Undelivered,
+            ));
         }
         let agent = match build {
             Ok(agent) => agent,
@@ -267,6 +286,12 @@ impl ConversationTurnOrchestrator {
         let mut aggregate_summary = TurnAttemptSummary::default();
 
         while let Some((current_send, msg_id)) = pending_send.take() {
+            // A later part follows an answer, so the agent has its input.
+            let input_so_far = if continuation_count > input.continuation_count {
+                TurnInput::Kept
+            } else {
+                TurnInput::Undelivered
+            };
             let lifecycle = runtime_state.lifecycle_for(&input.conv_id);
             let defer_clean_terminal_errors = input.defer_clean_terminal_errors
                 && agent.agent_type() == AgentType::Acp
@@ -330,7 +355,13 @@ impl ConversationTurnOrchestrator {
                         );
                     }
                     Err(_) if dispatch.is_stopped() => {
-                        return Err(self.settle_stopped(&input.user_id, &input.conv_id, &input.turn_id, &msg_id));
+                        return Err(self.settle_stopped(
+                            &input.user_id,
+                            &input.conv_id,
+                            &input.turn_id,
+                            &msg_id,
+                            input_so_far,
+                        ));
                     }
                     Err(err) => {
                         let top_level_code = agent_error_top_level_code(&err);
@@ -355,7 +386,7 @@ impl ConversationTurnOrchestrator {
                         return Err(ConversationTurnResult {
                             status: ConversationTurnStatus::Failed,
                             error_message: Some(failure_message),
-                            input: TurnInput::Undelivered,
+                            input: input_so_far,
                         });
                     }
                 }
@@ -367,7 +398,13 @@ impl ConversationTurnOrchestrator {
             {
                 // A Stop can interrupt the check. It settles the turn first.
                 if dispatch.is_stopped() {
-                    return Err(self.settle_stopped(&input.user_id, &input.conv_id, &input.turn_id, &msg_id));
+                    return Err(self.settle_stopped(
+                        &input.user_id,
+                        &input.conv_id,
+                        &input.turn_id,
+                        &msg_id,
+                        input_so_far,
+                    ));
                 }
                 let send_error = AgentSendError::from_agent_error_ref_for_backend(&err, backend.as_deref());
                 let top_level_code = send_error
@@ -385,11 +422,11 @@ impl ConversationTurnOrchestrator {
                 return Err(ConversationTurnResult {
                     status: ConversationTurnStatus::Failed,
                     error_message: Some(send_error_display_message(&send_error)),
-                    input: TurnInput::Undelivered,
+                    input: input_so_far,
                 });
             }
             if !runtime_state.register_sender(&input.conv_id, &dispatch, &agent) {
-                return Err(self.settle_stopped(&input.user_id, &input.conv_id, &input.turn_id, &msg_id));
+                return Err(self.settle_stopped(&input.user_id, &input.conv_id, &input.turn_id, &msg_id, input_so_far));
             }
             let send_agent = agent.clone();
             let conv_id_send = input.conv_id.clone();
@@ -449,7 +486,7 @@ impl ConversationTurnOrchestrator {
             let outcome = tokio::select! {
                 biased;
                 Ok(()) = skipped_rx => {
-                    return Err(self.settle_stopped(&input.user_id,&input.conv_id,&input.turn_id,&msg_id));
+                    return Err(self.settle_stopped(&input.user_id,&input.conv_id,&input.turn_id,&msg_id,input_so_far));
                 }
                 result=relay.consume_with_send_error(rx,send_error_rx)=>result
             };

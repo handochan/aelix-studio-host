@@ -622,29 +622,59 @@ fn messages_of_an_ended_turn_never_become_work_again() {
     }
 }
 
-/// The runtime failed while the agent worked, so the work is back in the queue.
-/// The agent has had the messages all the same.
+/// The runtime fails, or another run is cancelled, while the agent works. Its
+/// other work is then back in the queue. It is over with the turn if the agent
+/// has had the message, and goes on if it has not.
 #[test]
-fn work_that_was_put_back_during_its_turn_is_over_when_the_turn_ends() {
-    let coordinator = coordinator();
-    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
-    coordinator.reconcile_mailbox("lead-1", &["m1".into()], TeamRunTargetRole::Lead);
-    let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
-        panic!("message must be claimable");
-    };
-    coordinator.mark_started(&batch, "turn-1");
-    let failed = RuntimeConstraint::Failed {
-        operation_id: 1,
-        classification: "runtime_failed",
-    };
-    coordinator.set_runtime_constraint("lead-1", failed);
-    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+fn work_that_was_put_back_goes_on_only_if_the_agent_has_not_had_it() {
+    for (run_is_cancelled, was_delivered) in [(true, true), (true, false), (false, true), (false, false)] {
+        let coordinator = coordinator();
+        coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+        enqueue(&coordinator, WorkSource::McpSendMessage, "without a run");
+        if run_is_cancelled {
+            let of_the_run = EnqueueRequest {
+                slot_id: "lead-1".into(),
+                role: TeamRunTargetRole::Lead,
+                source: WorkSource::McpSendMessage,
+                binding: CausalBinding::UserVisible,
+            };
+            let lease = coordinator.acquire_enqueue(of_the_run).unwrap();
+            coordinator.commit_enqueue(&lease, Some("of the run".into())).unwrap();
+        }
+        let unread = ["without a run".to_owned()];
+        let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
+            panic!("messages must be claimable");
+        };
+        assert_eq!(batch.mailbox_message_ids.len(), if run_is_cancelled { 2 } else { 1 });
+        coordinator.mark_started(&batch, "turn-1");
+        if run_is_cancelled {
+            coordinator.cancel_run(&batch.team_run_ids[0]);
+        } else {
+            let failed = RuntimeConstraint::Failed {
+                operation_id: 1,
+                classification: "runtime_failed",
+            };
+            coordinator.set_runtime_constraint("lead-1", failed);
+            coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+        }
+        if was_delivered {
+            coordinator.finish_work_put_back(&batch);
+        }
+        let ended = coordinator.complete_batch_with_ack(&batch);
+        assert_eq!(ended.commit_result, CommitResult::StaleOwner);
 
-    let ended = coordinator.complete_batch_with_ack(&batch);
-    assert_eq!(ended.commit_result, CommitResult::StaleOwner);
-    coordinator.reconcile_mailbox("lead-1", &["m1".into()], TeamRunTargetRole::Lead);
-    assert_eq!(coordinator.next("lead-1"), ReconcileDecision::Quiescent);
-    assert_eq!(coordinator.done_unread("lead-1"), vec!["m1"]);
+        coordinator.reconcile_mailbox("lead-1", &unread, TeamRunTargetRole::Lead);
+        let next = coordinator.next("lead-1");
+        if was_delivered {
+            assert_eq!(next, ReconcileDecision::Quiescent);
+            assert_eq!(coordinator.done_unread("lead-1"), unread);
+        } else {
+            let ReconcileDecision::Claim(next) = next else {
+                panic!("the message must go on");
+            };
+            assert_eq!(next.mailbox_message_ids, unread);
+        }
+    }
 }
 
 #[test]
