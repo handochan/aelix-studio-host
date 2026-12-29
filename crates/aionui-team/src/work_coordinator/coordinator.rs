@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use aionui_api_types::TeamRunTargetRole;
 use aionui_common::{generate_id, now_ms};
@@ -35,6 +35,10 @@ pub(super) struct SlotState {
     pub(super) runtime_constraint: RuntimeConstraint,
     known_unread_message_ids: HashSet<String>,
     delivery_failure_counts: HashMap<String, u8>,
+    /// Messages of batches that the user has stopped. They are done and never
+    /// become work again, whoever settles the batch. The value tells whether
+    /// the mailbox row still has to be marked read.
+    stopped_messages: HashMap<String, bool>,
     applied_mcp_fingerprint: Option<String>,
     pending_mcp_fingerprint: Option<String>,
     mcp_refresh_in_progress: bool,
@@ -54,6 +58,7 @@ impl SlotState {
             runtime_constraint: RuntimeConstraint::Starting { operation_id: 0 },
             known_unread_message_ids: HashSet::new(),
             delivery_failure_counts: HashMap::new(),
+            stopped_messages: HashMap::new(),
             applied_mcp_fingerprint: None,
             pending_mcp_fingerprint: None,
             mcp_refresh_in_progress: false,
@@ -95,6 +100,14 @@ impl SlotState {
             &mut self.background,
         ] {
             queue.retain(|candidate| candidate != intent_id);
+        }
+    }
+
+    /// Only the messages that the batch delivers. A row that the agent merely
+    /// read through `team_read_messages` was never given to it as work.
+    fn stop_messages(&mut self, batch: &WorkBatch) {
+        for message_id in &batch.mailbox_message_ids {
+            self.stopped_messages.entry(message_id.clone()).or_insert(true);
         }
     }
 }
@@ -358,6 +371,10 @@ impl SlotWorkCoordinator {
             .retain(|message_id, _| unread.contains(message_id));
 
         let candidates = slot.queued_ids().cloned().collect::<Vec<_>>();
+        let stopped = slot.stopped_messages.keys().cloned().collect::<HashSet<_>>();
+        slot.stopped_messages
+            .retain(|message_id, is_unread| *is_unread || unread.contains(message_id));
+        let mut stopped_run_ids = BTreeSet::new();
         let mut retained_intent_ids = Vec::new();
         let mut cleared_stale_intent_ids = Vec::new();
         for intent_id in candidates {
@@ -368,7 +385,14 @@ impl SlotWorkCoordinator {
                 retained_intent_ids.push(intent_id);
                 continue;
             };
-            if unread.contains(message_id) || !stale_candidates.contains(&intent_id) {
+            if stopped.contains(message_id) {
+                // Its batch was put back into the queue while the Stop was on its way.
+                stopped_run_ids.extend(intent.team_run_id.clone());
+                intent.state = WorkIntentState::Cancelled {
+                    classification: "user_stopped",
+                };
+                cleared_stale_intent_ids.push(intent_id);
+            } else if unread.contains(message_id) || !stale_candidates.contains(&intent_id) {
                 retained_intent_ids.push(intent_id);
             } else {
                 intent.state = WorkIntentState::Completed;
@@ -388,7 +412,7 @@ impl SlotWorkCoordinator {
                     && intent.mailbox_message_id.as_deref() == Some(message_id.as_str())
                     && !intent.state.is_terminal()
             });
-            if already_owned {
+            if already_owned || stopped.contains(message_id) {
                 continue;
             }
             let intent_id = generate_id();
@@ -415,6 +439,9 @@ impl SlotWorkCoordinator {
                 .push_back(intent_id.clone());
             created_recovery_intent_ids.push(intent_id);
         }
+        let summaries = Self::run_summaries_locked(&state, stopped_run_ids);
+        drop(state);
+        self.publish_run_summaries(summaries);
         debug!(
             team_id = %self.team_id,
             session_generation = %self.session_generation,
@@ -1128,12 +1155,86 @@ impl SlotWorkCoordinator {
             batch: active.batch.clone(),
             turn_id: active.turn_id.clone(),
         });
+        if let Some(target) = &cancel_target {
+            slot.stop_messages(&target.batch);
+        }
         let snapshot = Self::slot_snapshot_locked(&state, slot_id).expect("paused slot exists");
         drop(state);
         self.publish_slot_work_snapshot(Some(snapshot.clone()));
         PauseWorkResult {
             cancel_target,
             slot: snapshot,
+        }
+    }
+
+    /// The user stops one running batch without pausing its slot.
+    pub(crate) fn stop_batch(&self, batch: &WorkBatch) {
+        let mut state = self.lock_state();
+        if self.is_current_batch(&state, batch)
+            && let Some(slot) = state.slots.get_mut(&batch.slot_id)
+        {
+            slot.stop_messages(batch);
+        }
+    }
+
+    /// The agent did not take the Stop, so a batch that still runs is ordinary
+    /// work again and another Stop can try. Returns `false` when the batch has
+    /// ended meanwhile: then it was stopped.
+    pub(crate) fn withdraw_stop(&self, batch: &WorkBatch) -> bool {
+        let mut state = self.lock_state();
+        if !self.is_current_batch(&state, batch) {
+            return false;
+        }
+        if let Some(slot) = state.slots.get_mut(&batch.slot_id) {
+            for message_id in &batch.mailbox_message_ids {
+                slot.stopped_messages.remove(message_id);
+            }
+        }
+        true
+    }
+
+    /// Settles a batch that the user has stopped. The Stop and the end of the
+    /// turn both come here, in either order. The second one changes nothing.
+    pub(crate) fn end_stopped_batch(&self, batch: &WorkBatch, classification: &'static str) {
+        let state = self.lock_state();
+        let is_stopped = self.is_current_batch(&state, batch)
+            && state.slots.get(&batch.slot_id).is_some_and(|slot| {
+                batch
+                    .mailbox_message_ids
+                    .iter()
+                    .any(|message_id| slot.stopped_messages.contains_key(message_id))
+            });
+        if is_stopped {
+            self.terminalize_current(
+                state,
+                batch,
+                WorkIntentState::Cancelled { classification },
+                classification,
+                DeliveryOutcome::NotFailed,
+            );
+        }
+    }
+
+    /// Stopped messages whose mailbox rows are not marked read yet.
+    pub(crate) fn stopped_unread(&self, slot_id: &str) -> Vec<String> {
+        let state = self.lock_state();
+        state.slots.get(slot_id).map_or_else(Vec::new, |slot| {
+            slot.stopped_messages
+                .iter()
+                .filter(|(_, is_unread)| **is_unread)
+                .map(|(message_id, _)| message_id.clone())
+                .collect()
+        })
+    }
+
+    pub(crate) fn confirm_stopped_read(&self, slot_id: &str, message_ids: &[String]) {
+        let mut state = self.lock_state();
+        if let Some(slot) = state.slots.get_mut(slot_id) {
+            for message_id in message_ids {
+                if let Some(is_unread) = slot.stopped_messages.get_mut(message_id) {
+                    *is_unread = false;
+                }
+            }
         }
     }
 
@@ -1508,7 +1609,7 @@ impl SlotWorkCoordinator {
         classification: &'static str,
         delivery: DeliveryOutcome,
     ) -> BatchFailureResult {
-        let mut state = self.lock_state();
+        let state = self.lock_state();
         if !self.is_current_batch(&state, batch) {
             self.log_stale_batch(batch, "terminalize_batch");
             return BatchFailureResult {
@@ -1516,6 +1617,17 @@ impl SlotWorkCoordinator {
                 exhausted_message_ids: Vec::new(),
             };
         }
+        self.terminalize_current(state, batch, terminal_state, classification, delivery)
+    }
+
+    fn terminalize_current(
+        &self,
+        mut state: MutexGuard<'_, CoordinatorState>,
+        batch: &WorkBatch,
+        terminal_state: WorkIntentState,
+        classification: &'static str,
+        delivery: DeliveryOutcome,
+    ) -> BatchFailureResult {
         for intent_id in &batch.intent_ids {
             if let Some(intent) = state.intents.get_mut(intent_id) {
                 intent.state = terminal_state.clone();

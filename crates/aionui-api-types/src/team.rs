@@ -378,6 +378,22 @@ pub struct PauseTeamSlotRequest {
     pub reason: Option<String>,
 }
 
+/// What the user's Stop found. Either way, nothing that waits for the agent
+/// starts until the user writes to it or somebody interrupts it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamPauseOutcome {
+    /// The agent was working. That work is over and is not delivered again.
+    Stopped,
+    /// Nothing was running, which is no error.
+    NothingToStop,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TeamPauseSlotResponse {
+    pub outcome: TeamPauseOutcome,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TeamRunAckResponse {
     pub enqueue_status: TeamMessageEnqueueStatus,

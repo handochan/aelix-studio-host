@@ -848,6 +848,59 @@ fn pause_cancels_running_batch_and_retains_queued_work() {
     assert_eq!(coordinator.slot_snapshot("lead-1").unwrap().queued_background_count, 1);
 }
 
+/// Whoever settles the stopped batch: its messages are no work any more, even
+/// while their rows are still unread.
+#[test]
+fn stopped_messages_never_become_work_again() {
+    type Settle = fn(&SlotWorkCoordinator, &WorkBatch);
+    let settlements: [(&str, Settle); 4] = [
+        ("the Stop", |coordinator, batch| {
+            coordinator.end_stopped_batch(batch, "slot_paused");
+        }),
+        ("a late start", |coordinator, batch| {
+            coordinator.cancel_batch(batch, "late_start_cancelled");
+        }),
+        ("a failed turn", |coordinator, batch| {
+            coordinator.fail_batch(batch, "turn_failed");
+        }),
+        ("a start to repeat", |coordinator, batch| {
+            coordinator.retry_start(batch, "already_running");
+        }),
+    ];
+    for (name, settle) in settlements {
+        let (coordinator, recorder) = coordinator_with_recorder();
+        coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+        let lease = coordinator
+            .acquire_enqueue(EnqueueRequest {
+                slot_id: "lead-1".into(),
+                role: TeamRunTargetRole::Lead,
+                source: WorkSource::UserMessage,
+                binding: CausalBinding::UserVisible,
+            })
+            .unwrap();
+        coordinator.commit_enqueue(&lease, Some("stopped".into())).unwrap();
+        let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
+            panic!("message must be claimable");
+        };
+        coordinator.pause_slot("lead-1");
+        settle(&coordinator, &batch);
+        assert_eq!(coordinator.stopped_unread("lead-1"), vec!["stopped"], "{name}");
+
+        enqueue(&coordinator, WorkSource::UserMessage, "next");
+        coordinator.reconcile_mailbox("lead-1", &["stopped".into(), "next".into()], TeamRunTargetRole::Lead);
+        let ReconcileDecision::Claim(next) = coordinator.next("lead-1") else {
+            panic!("{name}: the next message must be claimable");
+        };
+        assert_eq!(next.mailbox_message_ids, vec!["next"], "{name}");
+        assert_eq!(coordinator.complete_batch(&next), CommitResult::Committed);
+        coordinator.reconcile_mailbox("lead-1", &["stopped".into()], TeamRunTargetRole::Lead);
+        assert_eq!(coordinator.next("lead-1"), ReconcileDecision::Quiescent, "{name}");
+        let summary = recorder.summaries.lock().unwrap().last().unwrap().clone();
+        assert_eq!(summary.team_run_id, "run-1");
+        assert_eq!(summary.queued_intent_count, 0, "{name}: the run can end");
+    }
+}
+
 /// The slot's loop can see a notice in the mailbox before its enqueue commits.
 /// Counting that row twice would let the batch fail its reread forever.
 #[test]
@@ -864,6 +917,24 @@ fn message_with_two_intents_is_claimed_once() {
     assert_eq!(batch.mailbox_message_ids, vec!["notice"]);
     assert_eq!(coordinator.complete_batch(&batch), CommitResult::Committed);
     assert_eq!(coordinator.next("lead-1"), ReconcileDecision::Quiescent);
+}
+
+/// The agent refused the Stop, so its batch is ordinary work again.
+#[test]
+fn withdrawn_stop_leaves_the_batch_as_it_was() {
+    let coordinator = coordinator();
+    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+    enqueue(&coordinator, WorkSource::UserMessage, "m1");
+    let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
+        panic!("message must be claimable");
+    };
+    coordinator.pause_slot("lead-1");
+
+    assert!(coordinator.withdraw_stop(&batch));
+    assert!(coordinator.stopped_unread("lead-1").is_empty());
+    coordinator.end_stopped_batch(&batch, "stopped_turn_ended");
+    assert_eq!(coordinator.complete_batch(&batch), CommitResult::Committed);
+    assert!(!coordinator.withdraw_stop(&batch), "an ended batch cannot go on");
 }
 
 #[test]

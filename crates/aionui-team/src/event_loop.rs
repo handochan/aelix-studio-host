@@ -295,7 +295,13 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
         on_started: Some(on_started),
     };
 
-    let outcome = match ctx.turn_port.run_agent_turn(request).await {
+    let result = ctx.turn_port.run_agent_turn(request).await;
+    // The turn can end before the user's Stop has settled its batch. It then
+    // counts neither as completed nor as a failed delivery to repeat.
+    ctx.session
+        .work_coordinator()
+        .end_stopped_batch(&batch, "stopped_turn_ended");
+    let outcome = match result {
         Ok(outcome) => outcome,
         Err(error) if !started_seen.load(Ordering::SeqCst) && is_retryable_start_skip(&error) => {
             ctx.session.work_coordinator().retry_start(&batch, "already_running");

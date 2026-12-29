@@ -526,6 +526,13 @@ async fn team_api_rejects_cross_user_access() {
         ),
         json_with_token(
             "POST",
+            &format!("/api/teams/{team_id}/agents/{slot_id}/pause"),
+            json!({}),
+            &other_token,
+            &other_csrf,
+        ),
+        json_with_token(
+            "POST",
             &format!("/api/teams/{team_id}/agents/{slot_id}/context/reset"),
             json!({}),
             &other_token,
@@ -580,6 +587,49 @@ async fn pause_team_slot_endpoint_requires_owned_team_and_active_run() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let body = body_json(resp).await;
     assert!(body["success"].as_bool().is_some_and(|success| !success));
+}
+
+/// The window's Stop without a team run. Stopping real work is covered by
+/// `stop_integration.rs` of the team crate.
+#[tokio::test]
+async fn pause_agent_endpoint_tells_nothing_to_stop_from_an_error() {
+    let (mut app, services) = build_app_with_mock_agents().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
+    let data = create_team(&mut app, &services, &token, &csrf).await;
+    let team_id = data["id"].as_str().unwrap();
+    let slot_id = data["assistants"][1]["slot_id"].as_str().unwrap();
+    let path = format!("/api/teams/{team_id}/agents/{slot_id}/pause");
+    let stop = json!({ "reason": "user_stop" });
+
+    let req = json_with_token("POST", &path, stop.clone(), &token, &csrf);
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    assert_eq!(
+        body,
+        json!({ "success": true, "data": { "outcome": "nothing_to_stop" } })
+    );
+
+    let req = json_with_token("POST", &path, stop.clone(), "not-a-real-token", &csrf);
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    let mut req = json_with_token("POST", &path, stop.clone(), &token, &csrf);
+    req.headers_mut().remove("x-csrf-token");
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    for (path, error) in [
+        (format!("/api/teams/{team_id}/agents/ghost-9/pause"), "ghost-9"),
+        (format!("/api/teams/not-a-team/agents/{slot_id}/pause"), "not-a-team"),
+    ] {
+        let req = json_with_token("POST", &path, stop.clone(), &token, &csrf);
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let body = body_json(resp).await;
+        assert_eq!(body["code"], "NOT_FOUND");
+        assert_eq!(body["error"], error);
+    }
 }
 
 /// I5: the interrupt endpoint had no coverage at all. Bad paths only — the happy

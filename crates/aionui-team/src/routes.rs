@@ -14,8 +14,8 @@ use aionui_api_types::{
     GetConfigOptionsResponse, InterruptTeamAgentRequest, PauseTeamSlotRequest, RenameAgentRequest, RenameTeamRequest,
     SendAgentMessageRequest, SendTeamMessageRequest, SetConfigOptionRequest, SetConfigOptionResponse, SetModeRequest,
     SetModelRequest, TeamActivityPageResponse, TeamAgentResponse, TeamContextResetAvailability,
-    TeamContextResetResponse, TeamInterruptAgentResponse, TeamListResponse, TeamMailboxMessageResponse, TeamResponse,
-    TeamRunAckResponse, TeamRunStateResponse, TeamTaskResponse,
+    TeamContextResetResponse, TeamInterruptAgentResponse, TeamListResponse, TeamMailboxMessageResponse,
+    TeamPauseSlotResponse, TeamResponse, TeamRunAckResponse, TeamRunStateResponse, TeamTaskResponse,
 };
 use aionui_auth::CurrentUser;
 use aionui_common::ApiError;
@@ -203,6 +203,7 @@ pub fn team_routes(state: TeamRouterState) -> Router {
             "/api/teams/{id}/agents/{slot_id}/runtime/restart",
             post(restart_agent_runtime),
         )
+        .route("/api/teams/{id}/agents/{slot_id}/pause", post(pause_agent))
         .route(
             "/api/teams/{id}/agents/{slot_id}/context/reset",
             post(reset_agent_context),
@@ -583,13 +584,27 @@ async fn pause_slot_work(
     Extension(user): Extension<CurrentUser>,
     Path(params): Path<RunAgentPathParams>,
     body: Result<Json<PauseTeamSlotRequest>, JsonRejection>,
-) -> Result<Json<ApiResponse<()>>, ApiError> {
+) -> Result<Json<ApiResponse<TeamPauseSlotResponse>>, ApiError> {
     let Json(req) = body.map_err(ApiError::from)?;
-    state
+    let outcome = state
         .service
         .pause_slot_work(&user.id, &params.id, &params.team_run_id, &params.slot_id, req.reason)
         .await?;
-    Ok(Json(ApiResponse::success()))
+    Ok(Json(ApiResponse::ok(TeamPauseSlotResponse { outcome })))
+}
+
+async fn pause_agent(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(params): Path<AgentPathParams>,
+    body: Result<Json<PauseTeamSlotRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<TeamPauseSlotResponse>>, ApiError> {
+    let Json(req) = body.map_err(ApiError::from)?;
+    let outcome = state
+        .service
+        .pause_agent(&user.id, &params.id, &params.slot_id, req.reason)
+        .await?;
+    Ok(Json(ApiResponse::ok(TeamPauseSlotResponse { outcome })))
 }
 
 async fn set_session_mode(
