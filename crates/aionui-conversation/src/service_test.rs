@@ -6593,27 +6593,47 @@ async fn send_message_records_agent_availability_feedback_on_send_failure() {
     let failures = feedback.failures.lock().unwrap().clone();
     assert_eq!(
         failures,
-        vec![
-            RecordedAvailabilityFailure {
-                user_id: "user_1".into(),
-                agent_id: "agent-feedback-1".into(),
-                code: "session_send_failed".into(),
-                message: "provider returned 401 invalid api key".into(),
-            },
-            RecordedAvailabilityFailure {
-                user_id: "user_1".into(),
-                agent_id: "agent-feedback-1".into(),
-                code: "auth_required".into(),
-                message: "provider returned 401 invalid api key".into(),
-            },
-        ]
+        vec![RecordedAvailabilityFailure {
+            user_id: "user_1".into(),
+            agent_id: "agent-feedback-1".into(),
+            code: "auth_required".into(),
+            message: "provider returned 401 invalid api key".into(),
+        }]
     );
 }
 
-/// An agent that refuses one session still works for others. Offline, it would
-/// take every other assistant that runs it down too.
+/// Sends one message to an agent that answers with this error, or fails to
+/// start with it.
+async fn feedback_after(error: AgentError, while_sending: bool) -> Arc<RecordingAvailabilityFeedback> {
+    let (svc, _broadcaster, _repo, _default_task_mgr) = make_service();
+    let feedback = Arc::new(RecordingAvailabilityFeedback::default());
+    svc.with_agent_availability_feedback(feedback.clone());
+    let mut create_req = make_create_req();
+    create_req.extra["agent_id"] = json!("agent-feedback");
+    let conv = svc.create("user_1", create_req).await.unwrap();
+
+    let tasks: Arc<dyn IWorkerTaskManager> = if while_sending {
+        let tasks = MockTaskManager::new();
+        let agent = ScriptedAgent::new(&conv.id, vec![vec![]])
+            .with_status(None)
+            .with_send_error(AgentSendError::from_agent_error(error));
+        tasks.insert_agent(&conv.id, AgentInstance::Mock(Arc::new(agent)));
+        Arc::new(tasks)
+    } else {
+        Arc::new(AgentErrorFailingBuildTaskManager::new(error))
+    };
+    svc.send_message("user_1", &conv.id, make_send_req(), &tasks)
+        .await
+        .unwrap();
+    wait_for_turn_released(&svc, &conv.id).await;
+    feedback
+}
+
+/// An agent that refuses one session still works for others, and so does one
+/// whose turn has failed, for example because of the model provider. Offline, it
+/// would take every other assistant that runs it down too.
 #[tokio::test]
-async fn only_a_failure_and_never_a_refused_session_marks_the_agent_unavailable() {
+async fn only_a_failure_of_the_agent_itself_marks_it_unavailable() {
     let refused = || AcpError::ApplicationError {
         code: -32004,
         message: "ACP request failed".into(),
@@ -6642,6 +6662,12 @@ async fn only_a_failure_and_never_a_refused_session_marks_the_agent_unavailable(
         message: "ACP request failed".into(),
         data: None,
     };
+    // The agent passes on what a provider has answered.
+    let internal = |answer: &str| AcpError::AgentInternal {
+        message: answer.into(),
+        code: -32603,
+        data: None,
+    };
     for (error, while_sending, expected) in [
         (refused(), false, None),
         (refused(), true, None),
@@ -6652,34 +6678,30 @@ async fn only_a_failure_and_never_a_refused_session_marks_the_agent_unavailable(
         (busy(), false, None),
         (busy(), true, None),
         (failed(), false, Some("session_build_failed")),
-        (failed(), true, Some("session_send_failed")),
+        (failed(), true, None),
+        (internal("429 Too Many Requests"), true, None),
+        (internal("something new"), false, Some("session_build_failed")),
     ] {
-        let (svc, _broadcaster, _repo, _default_task_mgr) = make_service();
-        let feedback = Arc::new(RecordingAvailabilityFeedback::default());
-        svc.with_agent_availability_feedback(feedback.clone());
-        let mut create_req = make_create_req();
-        create_req.extra["agent_id"] = json!("agent-feedback");
-        let conv = svc.create("user_1", create_req).await.unwrap();
-
-        let error = AgentError::Acp(error);
-        let tasks: Arc<dyn IWorkerTaskManager> = if while_sending {
-            let tasks = MockTaskManager::new();
-            let agent = ScriptedAgent::new(&conv.id, vec![vec![]])
-                .with_status(None)
-                .with_send_error(AgentSendError::from_agent_error(error));
-            tasks.insert_agent(&conv.id, AgentInstance::Mock(Arc::new(agent)));
-            Arc::new(tasks)
-        } else {
-            Arc::new(AgentErrorFailingBuildTaskManager::new(error))
-        };
-        svc.send_message("user_1", &conv.id, make_send_req(), &tasks)
-            .await
-            .unwrap();
-        wait_for_turn_released(&svc, &conv.id).await;
+        let sent = format!("{error:?}, while sending: {while_sending}");
+        let feedback = feedback_after(AgentError::Acp(error), while_sending).await;
 
         let failures = feedback.failures.lock().unwrap();
-        assert_eq!(failures.first().map(|failure| failure.code.as_str()), expected);
-        assert!(feedback.successes.lock().unwrap().is_empty());
+        let recorded = failures.first().map(|failure| failure.code.as_str());
+        assert_eq!(recorded, expected, "{sent}");
+        assert!(feedback.successes.lock().unwrap().is_empty(), "{sent}");
+    }
+
+    // The Host repeats these prompts once, and then the agent works. Only a lost
+    // process was a failure of the agent.
+    for (error, expected) in [
+        (AcpError::NotConnected, vec!["session_send_failed"]),
+        (internal("something new"), vec![]),
+    ] {
+        let feedback = feedback_after(AgentError::Acp(error), true).await;
+        let failures = feedback.failures.lock().unwrap();
+        let recorded = failures.iter().map(|failure| failure.code.as_str()).collect::<Vec<_>>();
+        assert_eq!(recorded, expected);
+        assert_eq!(feedback.successes.lock().unwrap().len(), 1);
     }
 }
 

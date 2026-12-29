@@ -445,14 +445,16 @@ impl ConversationTurnOrchestrator {
                     return;
                 }
                 if let Err(e) = result {
-                    record_agent_failure_unless_refused(
-                        &feedback_service,
-                        &feedback_user_id,
-                        feedback_agent_id.as_deref(),
-                        "session_send_failed",
-                        &e,
-                    )
-                    .await;
+                    if !e.code().is_some_and(is_failed_turn) {
+                        record_agent_failure_unless_refused(
+                            &feedback_service,
+                            &feedback_user_id,
+                            feedback_agent_id.as_deref(),
+                            "session_send_failed",
+                            &e,
+                        )
+                        .await;
+                    }
                     let task_status = send_agent.status();
                     let agent_type = send_agent.agent_type();
                     error!(
@@ -940,6 +942,13 @@ fn turn_attempt_error_message(summary: &TurnAttemptSummary) -> Option<String> {
 /// can mean that its process is gone, for example because the Host has ended it.
 fn keeps_input(code: AgentErrorCode) -> bool {
     code == AgentErrorCode::UserAgentTurnFailedAfterDispatch || is_provider_error(code)
+}
+
+/// The model provider or the work itself has failed, but the agent runs. That
+/// says nothing about its availability. An unknown answer counts as well: it is
+/// mostly one of the provider. A process that has ended has a code of its own.
+fn is_failed_turn(code: AgentErrorCode) -> bool {
+    keeps_input(code) || code == AgentErrorCode::UnknownUpstreamError
 }
 
 /// The agent certainly never got the prompt. Aelix refused it, as it does until
