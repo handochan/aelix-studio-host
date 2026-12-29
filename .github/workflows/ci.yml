@@ -155,6 +155,13 @@ jobs:
           cargo clippy --locked --target x86_64-pc-windows-msvc -p aionui-project --all-targets -- -D warnings
           cargo test --locked --target x86_64-pc-windows-msvc -p aionui-project --lib canonical::canonical_test::legacy_file_uri_
           cargo test --locked --target x86_64-pc-windows-msvc -p aionui-project --test service reopening_reuses_legacy_file_uri_folder_and_project -- --exact
+      # Discard and unstage change the files of the user, and names behave
+      # differently here: no case, other separators, no symbolic links.
+      - name: Discard and unstage by exact name on Windows
+        run: |
+          cargo test --locked --target x86_64-pc-windows-msvc -p aionui-project --lib exact_paths
+          cargo test --locked --target x86_64-pc-windows-msvc -p aionui-project --lib scm::git_provider
+          cargo test --locked --target x86_64-pc-windows-msvc -p aionui-file --test snapshot git_repo_
       # Includes real child-process leases/hard exits, unlock/relock races,
       # guard Drop/container removal and preservation of unmarked user data.
       - name: Staging ownership and lifecycle
