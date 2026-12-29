@@ -40,6 +40,12 @@ pub struct AcpSessionParams {
 }
 
 impl AcpSessionParams {
+    /// The factory sets this mode for every member of a Team and for no other
+    /// conversation.
+    pub(crate) fn belongs_to_team(&self) -> bool {
+        self.team_permission_mode.is_some()
+    }
+
     /// Build a `NewSessionRequest` using the pre-computed MCP servers.
     pub fn new_session_request(&self) -> NewSessionRequest {
         let req = NewSessionRequest::new(&self.workspace.path);
