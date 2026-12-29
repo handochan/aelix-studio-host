@@ -228,11 +228,11 @@ release tag and identify the exact source commit instead. Check out that ref in
 a separate local checkout before making changes.
 
 The same release (or dry-run artifact) also supplies the unmodified
-`libgit2-sys-0.18.4+1.9.3.crate`, which contains `libgit2/deps/xdiff`. Its direct
+`libgit2-sys-0.18.9+1.9.8.crate`, which contains `libgit2/deps/xdiff`. Its direct
 crates.io URL is
-https://static.crates.io/crates/libgit2-sys/libgit2-sys-0.18.4+1.9.3.crate
+https://static.crates.io/crates/libgit2-sys/libgit2-sys-0.18.9+1.9.8.crate
 and its Cargo.lock SHA-256 is
-`9b26f66f35e1871b22efcf7191564123d2a446ca0538cde63c23adfefa9b15b7`.
+`a4315c5691563638d32059b225706b6c84ebff27805b2cdab83887371c4e5db3`.
 The asset is checked when downloaded, during final assembly and immediately
 before attachment. A missing, altered or differently advertised source asset
 fails the release. This follows the
@@ -424,6 +424,15 @@ python3 -I -B -m unittest discover -s scripts/deny -p 'test_*.py' -v
   fixed version, `git2` 0.22.0, moves to libgit2 2.0.0; that update and the
   removal of both entries follow after the first Beta
   ([#94](https://github.com/handochan/aelix-studio-host/issues/94)).
+- **libgit2 update (2026-12-29):** `libgit2-sys` 0.18.9+1.9.8 resolves
+  RUSTSEC-2026-0731, a one-byte read before the buffer in `git_submodule_lookup`
+  for a name made only of `/`, without an exception. This holds for the bundled
+  copy: a build that links a system libgit2 needs 1.9.8 or later. The package also
+  contains the security fixes of libgit2 1.9.5 and 1.9.7. Its bundled
+  regular-expression library changes from PCRE 8.45 to PCRE2 10.47 under
+  BSD-3-Clause. No other crate version or Cargo manifest changes. The native-source
+  pins are refreshed from the checksum-verified crate, and the Apache NOTICE audit
+  was repeated at its published upstream revision.
 
 ### Third-party release notices
 
@@ -451,7 +460,7 @@ The separate native-source allow list is
 Every entry pins the package version, original `.crate` SHA-256, unpacked package
 file inventory, native file inventory, build recipe, component/source hashes,
 license conditions and verbatim notice-file hashes. Components include libgit2
-1.9.3 with its complete `COPYING`/LINKING EXCEPTION, llhttp, xdiff, PCRE, libgit2's
+1.9.8 with its complete `COPYING`/LINKING EXCEPTION, llhttp, xdiff, PCRE2, libgit2's
 alternative zlib/winhttp sources, SQLite 3.54.1's disclaimer and blessing,
 AWS-LC and its Fiat/s2n-bignum/Jitter Entropy code, ring, zlib/zlib-ng,
 Zstandard 1.5.7 and the BZip2 Rust implementation/header. Snapshot-only
@@ -500,6 +509,11 @@ Their existing Apache/ISC/Zlib source notices remain applicable; the newly expli
 LGPL approval and source guidance are recorded on xdiff/winhttp. No crate version
 or dependency license selection changed.
 
+The table describes that expansion. From 2026-12-29 on,
+`inventoryReview.packageUpdates` lists the native files that a package update adds or
+removes: `libgit2-sys` 0.18.9+1.9.8 has 582 instead of 569, because PCRE2 replaces
+PCRE and libgit2 adds one header.
+
 `cargo build --message-format=json-render-diagnostics` supplies the actual
 `build-script-executed` link evidence for each release binary. Native records
 distinguish explicit `static=` links, system/dynamic link declarations and no
@@ -507,7 +521,7 @@ native link output. A system library does not bypass source/notice checks: the
 same pinned packaged-source superset is retained, and the actual link result is
 recorded. This avoids forcing vendoring or changing dependency features. The
 audited build recipes are `libgit2-sys/build.rs` (system probe then vendored C,
-including llhttp/xdiff/PCRE), `libsqlite3-sys/build.rs` (bundled or system),
+including llhttp/xdiff/PCRE2), `libsqlite3-sys/build.rs` (bundled or system),
 `libz-sys/build.rs`, `zstd-sys/build.rs`, `ring/build.rs` and `aws-lc-sys/builder/`.
 Their hashes are part of the allow list. Native composite-license scanning is
 kept separate from Rust wrapper SPDX selection; checksum-verified wrapper

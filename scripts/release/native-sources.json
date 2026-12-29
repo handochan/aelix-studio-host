@@ -183,6 +183,91 @@
       }
     ],
     "decision": "https://github.com/handochan/aelix-studio-host/issues/20#issuecomment-6771825765",
+    "packageUpdates": [
+      {
+        "added": [
+          "libgit2/deps/pcre2/config.h.in",
+          "libgit2/deps/pcre2/pcre2.h",
+          "libgit2/deps/pcre2/pcre2_auto_possess.c",
+          "libgit2/deps/pcre2/pcre2_chartables.c",
+          "libgit2/deps/pcre2/pcre2_chkdint.c",
+          "libgit2/deps/pcre2/pcre2_compile.c",
+          "libgit2/deps/pcre2/pcre2_compile.h",
+          "libgit2/deps/pcre2/pcre2_compile_cgroup.c",
+          "libgit2/deps/pcre2/pcre2_compile_class.c",
+          "libgit2/deps/pcre2/pcre2_config.c",
+          "libgit2/deps/pcre2/pcre2_context.c",
+          "libgit2/deps/pcre2/pcre2_convert.c",
+          "libgit2/deps/pcre2/pcre2_dfa_match.c",
+          "libgit2/deps/pcre2/pcre2_error.c",
+          "libgit2/deps/pcre2/pcre2_extuni.c",
+          "libgit2/deps/pcre2/pcre2_find_bracket.c",
+          "libgit2/deps/pcre2/pcre2_fuzzsupport.c",
+          "libgit2/deps/pcre2/pcre2_internal.h",
+          "libgit2/deps/pcre2/pcre2_intmodedep.h",
+          "libgit2/deps/pcre2/pcre2_maketables.c",
+          "libgit2/deps/pcre2/pcre2_match.c",
+          "libgit2/deps/pcre2/pcre2_match_data.c",
+          "libgit2/deps/pcre2/pcre2_match_next.c",
+          "libgit2/deps/pcre2/pcre2_newline.c",
+          "libgit2/deps/pcre2/pcre2_ord2utf.c",
+          "libgit2/deps/pcre2/pcre2_pattern_info.c",
+          "libgit2/deps/pcre2/pcre2_printint_inc.h",
+          "libgit2/deps/pcre2/pcre2_script_run.c",
+          "libgit2/deps/pcre2/pcre2_serialize.c",
+          "libgit2/deps/pcre2/pcre2_string_utils.c",
+          "libgit2/deps/pcre2/pcre2_study.c",
+          "libgit2/deps/pcre2/pcre2_substitute.c",
+          "libgit2/deps/pcre2/pcre2_substring.c",
+          "libgit2/deps/pcre2/pcre2_tables.c",
+          "libgit2/deps/pcre2/pcre2_ucd.c",
+          "libgit2/deps/pcre2/pcre2_ucp.h",
+          "libgit2/deps/pcre2/pcre2_ucptables_inc.h",
+          "libgit2/deps/pcre2/pcre2_util.h",
+          "libgit2/deps/pcre2/pcre2_valid_utf.c",
+          "libgit2/deps/pcre2/pcre2_xclass.c",
+          "libgit2/src/util/hashmap_str_icase.h"
+        ],
+        "crate": "libgit2-sys",
+        "newCount": 582,
+        "newSha256": "eaf7953416dcaf8911acdf0e9ce6bcd30468692ba96ca7c58dd558f9778b6bee",
+        "oldCount": 569,
+        "oldSha256": "872584ce0196658eccf66eb5aab532ee217a3b3bdc12dfe8cbc4f77044234d51",
+        "previousVersion": "0.18.4+1.9.3",
+        "removed": [
+          "libgit2/deps/pcre/config.h.in",
+          "libgit2/deps/pcre/pcre.h",
+          "libgit2/deps/pcre/pcre_byte_order.c",
+          "libgit2/deps/pcre/pcre_chartables.c",
+          "libgit2/deps/pcre/pcre_compile.c",
+          "libgit2/deps/pcre/pcre_config.c",
+          "libgit2/deps/pcre/pcre_dfa_exec.c",
+          "libgit2/deps/pcre/pcre_exec.c",
+          "libgit2/deps/pcre/pcre_fullinfo.c",
+          "libgit2/deps/pcre/pcre_get.c",
+          "libgit2/deps/pcre/pcre_globals.c",
+          "libgit2/deps/pcre/pcre_internal.h",
+          "libgit2/deps/pcre/pcre_jit_compile.c",
+          "libgit2/deps/pcre/pcre_maketables.c",
+          "libgit2/deps/pcre/pcre_newline.c",
+          "libgit2/deps/pcre/pcre_ord2utf8.c",
+          "libgit2/deps/pcre/pcre_printint.c",
+          "libgit2/deps/pcre/pcre_refcount.c",
+          "libgit2/deps/pcre/pcre_string_utils.c",
+          "libgit2/deps/pcre/pcre_study.c",
+          "libgit2/deps/pcre/pcre_tables.c",
+          "libgit2/deps/pcre/pcre_ucd.c",
+          "libgit2/deps/pcre/pcre_valid_utf8.c",
+          "libgit2/deps/pcre/pcre_version.c",
+          "libgit2/deps/pcre/pcre_xclass.c",
+          "libgit2/deps/pcre/pcreposix.c",
+          "libgit2/deps/pcre/pcreposix.h",
+          "libgit2/deps/pcre/ucp.h"
+        ],
+        "result": "PCRE2 10.47 (BSD-3-Clause) replaces PCRE 8.45. libgit2, xdiff and the zlib copy are updated; their license terms are unchanged. llhttp and the winhttp definitions are byte-identical.",
+        "version": "0.18.9+1.9.8"
+      }
+    ],
     "result": "Only inventory coverage changed. Package/archive bytes, original notice hashes and existing license selections are unchanged; xdiff and winhttp now have explicit owner-approved LGPL treatment."
   },
   "packages": [
@@ -358,7 +443,7 @@
       "version": "0.2.6"
     },
     {
-      "buildScriptsSha256": "e17461421adfe25a9ca088da542dade1a7a705cff1d866250c00969db86b0ad0",
+      "buildScriptsSha256": "ee9fd6f1d43f8404824da759819c3e249520ad30e984fca5f9ac2e32b0c35ae4",
       "components": [
         {
           "component": "libgit2",
@@ -366,7 +451,7 @@
           "notices": [
             {
               "path": "libgit2/COPYING",
-              "sha256": "e3712465634e97cfd850822a4eb5ac7d2f8a10f753189366d5a2060046f28288"
+              "sha256": "e0938121c0554985fe17196ac38fc590d149268e9c46e0c0e7a2eae1354fae71"
             },
             {
               "path": "libgit2/AUTHORS",
@@ -376,11 +461,11 @@
           "sourcePrefixes": [
             ""
           ],
-          "sourceSha256": "872584ce0196658eccf66eb5aab532ee217a3b3bdc12dfe8cbc4f77044234d51",
-          "version": "1.9.3",
+          "sourceSha256": "eaf7953416dcaf8911acdf0e9ce6bcd30468692ba96ca7c58dd558f9778b6bee",
+          "version": "1.9.8",
           "versionEvidence": {
             "path": "libgit2/include/git2/version.h",
-            "sha256": "b52f9ec0cd39ab4e11329d3f33ee041eb86d5a02e8b8a3e4833fdf494bddd367"
+            "sha256": "f531415b3fddd5f9ecb74845ab4b4d08fc2cbacab8a465bb09d2f000e517fdd5"
           }
         },
         {
@@ -422,32 +507,32 @@
             },
             {
               "path": "libgit2/COPYING",
-              "sha256": "e3712465634e97cfd850822a4eb5ac7d2f8a10f753189366d5a2060046f28288"
+              "sha256": "e0938121c0554985fe17196ac38fc590d149268e9c46e0c0e7a2eae1354fae71"
             }
           ],
           "sourcePrefixes": [
             "libgit2/deps/xdiff/"
           ],
-          "sourceSha256": "f998e8c348fdb2885785dc297e940b317e47c934f3a0e87da784dd43f8e22333",
-          "version": "packaged snapshot in libgit2-sys 0.18.4+1.9.3"
+          "sourceSha256": "beeaeb8b8065554434a878e8ef0017b508a625c369e63335492d4e8e244d6462",
+          "version": "packaged snapshot in libgit2-sys 0.18.9+1.9.8"
         },
         {
-          "component": "PCRE",
-          "licenseConditions": "BSD conditions in the verbatim PCRE LICENCE",
+          "component": "PCRE2",
+          "licenseConditions": "BSD-3-Clause; the PCRE2 exception is offered and not relied on; full text shipped. Copyright holders named in the text: University of Cambridge, Philip Hazel, Zoltan Herczeg; other contributions belong to their contributors or their employers. The text also names a separately licensed JIT compiler; no JIT source file is in the package.",
           "notices": [
             {
-              "path": "libgit2/deps/pcre/LICENCE",
-              "sha256": "51b3dea44f63338b84b9c97b3d793826a8397309068cf9379a423216ab8ea5b2"
+              "path": "libgit2/deps/pcre2/LICENCE.md",
+              "sha256": "197d8a73ffee0d6b09adba2f9c677b5f5aede24edf89258a68e48248d010d811"
             }
           ],
           "sourcePrefixes": [
-            "libgit2/deps/pcre/"
+            "libgit2/deps/pcre2/"
           ],
-          "sourceSha256": "e62aae2b48a7adffff4b8e33c3d749d9bff4994f869cd94c7e9c039950577b18",
-          "version": "8.45",
+          "sourceSha256": "7502cfa6abcf9d62c63aca4395c9ae8c9cbd1715f792788cc85686500e2bcbde",
+          "version": "10.47",
           "versionEvidence": {
-            "path": "libgit2/deps/pcre/pcre.h",
-            "sha256": "a0cf7c5c7659779e198e31d856fc3d2cbeb73b0caed8d8a95a1b15ce1af28880"
+            "path": "libgit2/deps/pcre2/pcre2.h",
+            "sha256": "058462dc030e845ee627e19ac36347f561f5cc44d89eaf1c0010f2b363ab68d5"
           }
         },
         {
@@ -456,17 +541,17 @@
           "notices": [
             {
               "path": "libgit2/deps/zlib/LICENSE",
-              "sha256": "845efc77857d485d91fb3e0b884aaa929368c717ae8186b66fe1ed2495753243"
+              "sha256": "e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2"
             }
           ],
           "sourcePrefixes": [
             "libgit2/deps/zlib/"
           ],
-          "sourceSha256": "d747874e53232f0c4c591b515bbb59faefb9b19a17290254fb82326875a37467",
-          "version": "1.3.1",
+          "sourceSha256": "81131b02da2b2ad2861b85ee0fca221de428ab06fc28f88b2513988cf2485809",
+          "version": "1.4",
           "versionEvidence": {
             "path": "libgit2/deps/zlib/zlib.h",
-            "sha256": "8a5579af72ea4f427ff00a4150f0ccb3fc5c1e4379f726e101133b1ab9fc600c"
+            "sha256": "2c404dcaa08709c2a129aea18f3dad4fb5acc5cb52ef12b6223bf8e78c195801"
           }
         },
         {
@@ -490,16 +575,16 @@
             "libgit2/deps/winhttp/"
           ],
           "sourceSha256": "ee0b61fc1ac00fa5ec77413b0444e58924f92e2ad0de5bca3f6f21f05de2903b",
-          "version": "packaged snapshot in libgit2-sys 0.18.4+1.9.3"
+          "version": "packaged snapshot in libgit2-sys 0.18.9+1.9.8"
         }
       ],
       "crate": "libgit2-sys",
       "links": "git2",
-      "nativeFileCount": 569,
-      "nativeFilesSha256": "872584ce0196658eccf66eb5aab532ee217a3b3bdc12dfe8cbc4f77044234d51",
-      "packagedFilesSha256": "a4ec79aeaadc92ee167b3bff653b84eb0a337b3495f2ff26c98b892695d81f5d",
-      "sourceArchiveSha256": "9b26f66f35e1871b22efcf7191564123d2a446ca0538cde63c23adfefa9b15b7",
-      "version": "0.18.4+1.9.3",
+      "nativeFileCount": 582,
+      "nativeFilesSha256": "eaf7953416dcaf8911acdf0e9ce6bcd30468692ba96ca7c58dd558f9778b6bee",
+      "packagedFilesSha256": "6bdea7c7967173016bb68a5af332133895d081ce9986612967253b7af7e75d29",
+      "sourceArchiveSha256": "a4315c5691563638d32059b225706b6c84ebff27805b2cdab83887371c4e5db3",
+      "version": "0.18.9+1.9.8",
       "wrapperClarification": {
         "file": {
           "path": "LICENSE-APACHE",
