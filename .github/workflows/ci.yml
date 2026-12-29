@@ -161,7 +161,7 @@ jobs:
         run: |
           cargo test --locked --target x86_64-pc-windows-msvc -p aionui-project --lib exact_paths
           cargo test --locked --target x86_64-pc-windows-msvc -p aionui-project --lib scm::git_provider
-          cargo test --locked --target x86_64-pc-windows-msvc -p aionui-file --test snapshot
+          cargo test --locked --target x86_64-pc-windows-msvc -p aionui-file --test snapshot git_repo_
       # Includes real child-process leases/hard exits, unlock/relock races,
       # guard Drop/container removal and preservation of unmarked user data.
       - name: Staging ownership and lifecycle
