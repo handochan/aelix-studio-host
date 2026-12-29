@@ -211,6 +211,7 @@ impl AgentTurnExecutionPort for TeamConversationAdapters {
                 ConversationAgentTurnStatus::Failed => AgentTurnStatus::Failed,
             },
             runtime: Some(outcome.runtime),
+            kept_input: outcome.kept_input,
         })
     }
 }

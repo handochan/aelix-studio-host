@@ -295,11 +295,24 @@ async fn build_session(
     trace_name: &str,
     load_surface: &str,
 ) -> (AcpAgentManager, tokio::sync::mpsc::Receiver<AcpSessionEvent>) {
+    build_session_of(None, directory, registry, sync, agent_name, trace_name, load_surface).await
+}
+
+/// `team_permission_mode` makes it the session of a Team member.
+async fn build_session_of(
+    team_permission_mode: Option<&'static str>,
+    directory: &Path,
+    registry: &AgentRegistry,
+    sync: &AcpSessionSyncService,
+    agent_name: &str,
+    trace_name: &str,
+    load_surface: &str,
+) -> (AcpAgentManager, tokio::sync::mpsc::Receiver<AcpSessionEvent>) {
     let mut metadata = registry.find_builtin_by_backend("gemini").await.unwrap();
     metadata.backend = None;
     metadata.handshake = Default::default();
     metadata.behavior_policy.session_load_via_meta_field = load_surface.ends_with("meta");
-    let params = assemble_acp_params(
+    let mut params = assemble_acp_params(
         CONVERSATION.into(),
         USER.into(),
         WorkspaceInfo {
@@ -351,6 +364,7 @@ async fn build_session(
         false,
     )
     .await;
+    params.team_permission_mode = team_permission_mode;
     let skills = Arc::new(aionui_extension::resolve_skill_paths(directory, directory));
     let (manager, domain_rx, _notifications) = AcpAgentManager::build(
         Arc::new(params),
@@ -1658,6 +1672,67 @@ async fn a_long_session_is_loaded_from_its_newest_part_to_its_front() {
     assert!(manager.load_older_history("three").await.unwrap());
     assert_eq!(shown().await, ["First", "Second", "Third", "Fourth", "call", "Newest"]);
     assert_eq!(older().await, None);
+    AgentInstance::Acp(Arc::new(manager)).kill_and_wait(None).await;
+}
+
+/// The agent of a Team member has the instructions that the Team wraps around
+/// each message. Only the Host has what the user wrote, so no replay and no
+/// older page changes it, whatever the agent offers.
+#[tokio::test]
+async fn a_team_member_keeps_the_messages_of_the_host() {
+    use aionui_db::{IConversationRepository, SqliteConversationRepository, models::MessageRow};
+
+    let (temp, registry, sync, db) = setup_with_db().await;
+    sync.repo()
+        .update_session_id_for_user(USER, CONVERSATION, SESSION)
+        .await
+        .unwrap();
+    let repo = Arc::new(SqliteConversationRepository::new(db.pool().clone()));
+    let written = MessageRow {
+        id: "written".into(),
+        conversation_id: CONVERSATION.into(),
+        msg_id: None,
+        r#type: "text".into(),
+        content: r#"{"content":"What the user wrote"}"#.into(),
+        position: Some("right".into()),
+        status: Some("finish".into()),
+        hidden: false,
+        created_at: 20,
+        backend_turn_id: None,
+    };
+    repo.insert_message(USER, &written).await.unwrap();
+    let open = async |team: Option<&'static str>, surface: &str| {
+        let peer = (temp.path(), &registry, &sync, "aelix-acp", "team.txt");
+        let (manager, domain_rx) = build_session_of(team, peer.0, peer.1, peer.2, peer.3, peer.4, surface).await;
+        sync.attach(USER.into(), CONVERSATION.into(), domain_rx).await;
+        let manager = manager.with_conversation_repository(Some(repo.clone()));
+        manager.warmup_session().await.unwrap();
+        manager
+    };
+    let rows = async || -> Vec<String> {
+        sqlx::query_scalar("SELECT id FROM messages ORDER BY created_at, id")
+            .fetch_all(db.pool())
+            .await
+            .unwrap()
+    };
+
+    for surface in ["transcript-complete", "transcript-pages"] {
+        let manager = open(Some("default"), surface).await;
+        assert_eq!(rows().await, ["written"], "{surface}");
+        assert_eq!(repo.older_acp_history(USER, CONVERSATION).await.unwrap(), None);
+        AgentInstance::Acp(Arc::new(manager)).kill_and_wait(None).await;
+    }
+
+    // An earlier release has replayed the newest part of this chat.
+    let manager = open(None, "transcript-pages").await;
+    AgentInstance::Acp(Arc::new(manager)).kill_and_wait(None).await;
+    let replayed = rows().await;
+    let older = repo.older_acp_history(USER, CONVERSATION).await.unwrap();
+    assert_eq!(older.as_deref(), Some("five"));
+    let manager = open(Some("default"), "transcript-pages").await;
+    assert!(manager.load_older_history("five").await.unwrap());
+    assert_eq!(rows().await, replayed);
+    assert_eq!(repo.older_acp_history(USER, CONVERSATION).await.unwrap(), None);
     AgentInstance::Acp(Arc::new(manager)).kill_and_wait(None).await;
 }
 

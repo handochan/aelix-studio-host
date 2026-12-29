@@ -10,12 +10,13 @@ use aionui_ai_agent::{ActiveLeaseRegistry, AgentError, AgentInstance, IWorkerTas
 use aionui_api_types::ChatFileRef;
 use aionui_api_types::{
     AddAgentRequest, AssistantMcpBindingChanged, CreateTeamRequest, GetConfigOptionsResponse,
-    InterruptTeamAgentRequest, SetConfigOptionRequest, SetConfigOptionResponse, TeamActivityCursor,
-    TeamActivityPageResponse, TeamAgentResponse, TeamAgentRuntimeStatus, TeamContextResetAvailability,
-    TeamContextResetResponse, TeamContextResetRuntimeStatus, TeamContextResetStatus, TeamInterruptAgentResponse,
-    TeamMailboxMessageResponse, TeamResponse, TeamRunAckResponse, TeamRunStateResponse, TeamSessionBinding,
-    TeamSessionPhase, TeamSessionStatus, TeamSessionStatusPayload, TeamTaskResponse, TeamToolCall,
-    TeamToolContextResponse, TeamToolErrorCode, TeamToolErrorPayload, TeamToolTransport, WebSocketMessage,
+    InterruptTeamAgentRequest, PauseTeamSlotRequest, SetConfigOptionRequest, SetConfigOptionResponse,
+    TeamActivityCursor, TeamActivityPageResponse, TeamAgentResponse, TeamAgentRuntimeStatus,
+    TeamContextResetAvailability, TeamContextResetResponse, TeamContextResetRuntimeStatus, TeamContextResetStatus,
+    TeamInterruptAgentResponse, TeamMailboxMessageResponse, TeamPauseOutcome, TeamResponse, TeamRunAckResponse,
+    TeamRunStateResponse, TeamSessionBinding, TeamSessionPhase, TeamSessionStatus, TeamSessionStatusPayload,
+    TeamTaskResponse, TeamToolCall, TeamToolContextResponse, TeamToolErrorCode, TeamToolErrorPayload,
+    TeamToolTransport, WebSocketMessage,
 };
 use aionui_common::{AgentKillReason, ConversationStatus, TimestampMs, generate_id, now_ms};
 use aionui_db::models::TeamRow;
@@ -3120,8 +3121,8 @@ impl TeamSessionService {
         team_id: &str,
         team_run_id: &str,
         slot_id: &str,
-        reason: Option<String>,
-    ) -> Result<(), TeamError> {
+        request: PauseTeamSlotRequest,
+    ) -> Result<TeamPauseOutcome, TeamError> {
         self.load_owned_team(user_id, team_id).await?;
         self.ensure_session_inner(team_id, Some(user_id)).await?;
         let session = {
@@ -3131,7 +3132,34 @@ impl TeamSessionService {
                 .ok_or_else(|| TeamError::SessionNotFound(team_id.into()))?;
             Arc::clone(&entry.session)
         };
-        session.pause_slot_work(team_run_id, slot_id, reason).await
+        session
+            .pause_slot_work(team_run_id, slot_id, request.turn_id.as_deref(), request.reason)
+            .await
+    }
+
+    /// Stops one agent, whatever team run its work belongs to. Without a
+    /// session nothing runs, and starting one would begin recovered work.
+    pub async fn pause_agent(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        slot_id: &str,
+        request: PauseTeamSlotRequest,
+    ) -> Result<TeamPauseOutcome, TeamError> {
+        let team = self.load_owned_team(user_id, team_id).await?;
+        if !team.agents.iter().any(|agent| agent.slot_id == slot_id) {
+            return Err(TeamError::AgentNotFound(slot_id.to_owned()));
+        }
+        let session = self.sessions.get(team_id).map(|entry| Arc::clone(&entry.session));
+        match session {
+            Some(session) => {
+                session
+                    .pause_agent(slot_id, request.turn_id.as_deref(), request.reason)
+                    .await
+            }
+            None if request.turn_id.is_some() => Ok(TeamPauseOutcome::TurnEnded),
+            None => Ok(TeamPauseOutcome::NothingToStop),
+        }
     }
 
     // Keep permission RPCs and their durable writes ordered with other

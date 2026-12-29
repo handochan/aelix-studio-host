@@ -10134,3 +10134,6 @@ mod stop_dispatch;
 
 #[path = "service_test/stop_midturn.rs"]
 mod stop_midturn;
+
+#[path = "service_test/kept_input.rs"]
+mod kept_input;

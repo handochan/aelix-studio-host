@@ -578,6 +578,11 @@ impl AcpAgentManager {
         session_id: &str,
         snapshot: crate::protocol::acp_transcript::Snapshot,
     ) -> Result<(), AgentError> {
+        // A Team wraps what it sends to a member in instructions. The agent has
+        // those, and only the Host has what the user wrote and saw.
+        if self.params.belongs_to_team() {
+            return Ok(());
+        }
         let Some(repo) = &self.conversation_repo else {
             return Ok(());
         };
@@ -670,6 +675,21 @@ impl AcpAgentManager {
         let (Some(repo), Some(session_id)) = (&self.conversation_repo, self.session_id().await) else {
             return Err(AgentError::conflict("The agent has not loaded this session"));
         };
+        let store_error = |_: DbError| {
+            tracing::error!(conversation_id, "Failed to store older ACP messages");
+            AgentError::internal("Could not store session history")
+        };
+        if self.params.belongs_to_team() {
+            // An earlier release can have replayed this chat. An empty first
+            // page ends the search for messages in front of that.
+            let front = aionui_db::AcpTranscriptPage {
+                before: entry_id.to_owned(),
+                rows: Vec::new(),
+                first_entry: None,
+            };
+            let stored = repo.prepend_acp_transcript(&self.params.user_id, conversation_id, front);
+            return stored.await.map_err(store_error);
+        }
         let page = self.protocol.transcript_page(&session_id, entry_id).await?;
         let page = page
             .into_frames(&SessionId::new(session_id))
@@ -691,10 +711,6 @@ impl AcpAgentManager {
             );
             AgentError::bad_gateway("The agent returned an unreadable page of older messages")
         })?;
-        let store_error = |_: DbError| {
-            tracing::error!(conversation_id, "Failed to store older ACP messages");
-            AgentError::internal("Could not store session history")
-        };
         self.hide_injected_rules(repo.as_ref(), &mut page.rows)
             .await
             .map_err(store_error)?;

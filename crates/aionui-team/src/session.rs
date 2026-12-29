@@ -6,8 +6,8 @@ use std::time::Instant;
 use aionui_ai_agent::IWorkerTaskManager;
 use aionui_api_types::{
     TeamAgentRuntimeStatus, TeamChildTurnPayload, TeamContextResetNotice, TeamContextResetRuntimeStatus,
-    TeamInterruptAgentResponse, TeamInterruptOutcome, TeamMessageEnqueueStatus, TeamQueuedPolicy, TeamRunAckResponse,
-    TeamRunStatus, TeamRunTargetRole, TeamSlotWorkPayload, TeamToolTransport,
+    TeamInterruptAgentResponse, TeamInterruptOutcome, TeamMessageEnqueueStatus, TeamPauseOutcome, TeamQueuedPolicy,
+    TeamRunAckResponse, TeamRunStatus, TeamRunTargetRole, TeamSlotWorkPayload, TeamToolTransport,
 };
 use aionui_common::{AgentKillReason, generate_id};
 use aionui_db::ITeamRepository;
@@ -60,6 +60,8 @@ pub struct WakeInput {
     pub unread: Vec<crate::types::MailboxMessage>,
     /// Role of the wake target.
     pub agent_role: TeammateRole,
+    /// `first_message` begins with the role prompt, the rules of the team.
+    pub has_role_prompt: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +142,9 @@ pub struct TeamSession {
     /// Reset only by constructing a fresh `TeamSession` during a new restore,
     /// reconnect, or explicit re-ensure lifecycle.
     recovery_scan_completed: AtomicBool,
+    /// The user's Stop and the end of the stopped turn arrive together. Only
+    /// one of them at a time marks the stopped messages read.
+    stopped_read_lock: tokio::sync::Mutex<()>,
 }
 
 impl TeamSession {
@@ -252,6 +257,7 @@ impl TeamSession {
             member_runtimes,
             prompt_dump,
             recovery_scan_completed: AtomicBool::new(false),
+            stopped_read_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -355,6 +361,8 @@ impl TeamSession {
                 .mark_read_batch(&self.team.id, &update.terminal_message_ids)
                 .await?;
         }
+
+        self.mark_stopped_messages_read(slot_id).await;
 
         // Only intents already queued before this snapshot are eligible for stale
         // cleanup. A concurrently committed intent may not appear in the snapshot,
@@ -499,6 +507,7 @@ impl TeamSession {
                         first_message,
                         unread: claimed_unread,
                         agent_role: agent.role,
+                        has_role_prompt: needs_role_prompt,
                     },
                 })
             }
@@ -1249,12 +1258,15 @@ impl TeamSession {
                 "agent {slot_id} is not active in team run {team_run_id}"
             )));
         }
+        if !self.work_coordinator.stop_batch(&batch) {
+            return Err(TeamError::InvalidRequest(format!(
+                "slot has no active batch: {slot_id}"
+            )));
+        }
         if let Some(turn_id) = snapshot.active_turn_id {
             let agent = self.scheduler.get_agent(slot_id).await?;
-            self.cancellation_port
-                .cancel_agent_turn(&self.user_id, &agent.conversation_id, &turn_id)
-                .await
-                .map_err(|error| TeamError::InvalidRequest(error.to_string()))?;
+            self.cancel_stopped_turn(&batch, &agent.conversation_id, &turn_id)
+                .await?;
             self.team_event_emitter().broadcast_child_turn(
                 TEAM_CHILD_TURN_CANCELLED_EVENT,
                 TeamChildTurnPayload {
@@ -1270,7 +1282,7 @@ impl TeamSession {
                 },
             );
         }
-        self.work_coordinator.cancel_batch(&batch, "child_cancelled");
+        self.finish_stop(&batch, "child_cancelled").await;
         if snapshot.role == TeamRunTargetRole::Teammate {
             self.notify_leader_child_interrupted(slot_id, reason).await?;
         }
@@ -1281,42 +1293,117 @@ impl TeamSession {
         &self,
         team_run_id: &str,
         slot_id: &str,
+        turn_id: Option<&str>,
         reason: Option<String>,
-    ) -> Result<(), TeamError> {
+    ) -> Result<TeamPauseOutcome, TeamError> {
         if self.team_run_manager.current_active_run_id().as_deref() != Some(team_run_id) {
             return Err(TeamError::InvalidRequest(format!(
                 "team run {team_run_id} is not active"
             )));
         }
-        let outcome = self.work_coordinator.pause_slot(slot_id);
-        if let Some(target) = outcome.cancel_target {
-            if let Some(turn_id) = target.turn_id {
-                let agent = self.scheduler.get_agent(slot_id).await?;
-                self.cancellation_port
-                    .cancel_agent_turn(&self.user_id, &agent.conversation_id, &turn_id)
-                    .await
-                    .map_err(|error| TeamError::InvalidRequest(error.to_string()))?;
+        self.pause_agent(slot_id, turn_id, reason).await
+    }
+
+    /// The user's Stop of one agent, whatever team run its work belongs to.
+    /// Work that was recovered from the mailbox belongs to none. `turn_id` keeps
+    /// a Stop that comes too late from hitting the next message.
+    pub async fn pause_agent(
+        &self,
+        slot_id: &str,
+        turn_id: Option<&str>,
+        reason: Option<String>,
+    ) -> Result<TeamPauseOutcome, TeamError> {
+        let agent = self.scheduler.get_agent(slot_id).await?;
+        let outcome = self.work_coordinator.pause_slot(slot_id, turn_id);
+        if outcome.turn_ended {
+            return Ok(TeamPauseOutcome::TurnEnded);
+        }
+        let Some(target) = outcome.cancel_target else {
+            return Ok(TeamPauseOutcome::NothingToStop);
+        };
+        if let Some(turn_id) = target.turn_id {
+            self.cancel_stopped_turn(&target.batch, &agent.conversation_id, &turn_id)
+                .await?;
+            for team_run_id in &target.batch.team_run_ids {
                 self.team_event_emitter().broadcast_child_turn(
                     TEAM_CHILD_TURN_CANCELLED_EVENT,
                     TeamChildTurnPayload {
                         team_id: self.team.id.clone(),
-                        team_run_id: team_run_id.to_owned(),
+                        team_run_id: team_run_id.clone(),
                         slot_id: slot_id.to_owned(),
                         role: outcome.slot.role.clone(),
-                        conversation_id: agent.conversation_id,
-                        turn_id,
+                        conversation_id: agent.conversation_id.clone(),
+                        turn_id: turn_id.clone(),
                         status: TeamRunStatus::Cancelled,
                         reason: None,
                         replacement_message_id: None,
                     },
                 );
             }
-            self.work_coordinator.cancel_batch(&target.batch, "slot_paused");
-            if outcome.slot.role == TeamRunTargetRole::Teammate {
-                self.notify_leader_child_interrupted(slot_id, reason).await?;
-            }
         }
-        Ok(())
+        self.finish_stop(&target.batch, "slot_paused").await;
+        // The agent is stopped already, so a lost notice is no failed Stop.
+        if outcome.slot.role == TeamRunTargetRole::Teammate
+            && let Err(error) = self.notify_leader_child_interrupted(slot_id, reason).await
+        {
+            warn!(
+                team_id = %self.team.id,
+                slot_id,
+                error = %error,
+                "team lead could not be told that the user stopped this agent"
+            );
+        }
+        Ok(TeamPauseOutcome::Stopped)
+    }
+
+    /// Passes the user's Stop of `batch` on to the agent. If the agent does not
+    /// take it, the batch goes on as before and the caller gets the error.
+    async fn cancel_stopped_turn(
+        &self,
+        batch: &WorkBatch,
+        conversation_id: &str,
+        turn_id: &str,
+    ) -> Result<(), TeamError> {
+        let cancelled = self
+            .cancellation_port
+            .cancel_agent_turn(&self.user_id, conversation_id, turn_id)
+            .await;
+        match cancelled {
+            Err(error) if self.work_coordinator.withdraw_stop(batch) => {
+                Err(TeamError::InvalidRequest(error.to_string()))
+            }
+            // A turn that has ended by itself meanwhile needs no cancellation.
+            Ok(()) | Err(_) => Ok(()),
+        }
+    }
+
+    async fn finish_stop(&self, batch: &WorkBatch, classification: &'static str) {
+        self.work_coordinator.end_stopped_batch(batch, classification);
+        self.mark_stopped_messages_read(&batch.slot_id).await;
+        // The loop may have given the batch up meanwhile and wait for a signal.
+        self.event_loops.notify(&batch.slot_id);
+    }
+
+    /// The messages of a stopped batch are done, as after an interruption: their
+    /// rows are marked read, so that neither the next work nor a new session
+    /// delivers them again. This session does not deliver them in any case, so
+    /// a failed write only leaves them for the next attempt.
+    async fn mark_stopped_messages_read(&self, slot_id: &str) {
+        let _writer = self.stopped_read_lock.lock().await;
+        let message_ids = self.work_coordinator.stopped_unread(slot_id);
+        if message_ids.is_empty() {
+            return;
+        }
+        match self.mailbox.mark_read_batch(&self.team.id, &message_ids).await {
+            Ok(()) => self.work_coordinator.confirm_stopped_read(slot_id, &message_ids),
+            Err(error) => warn!(
+                team_id = %self.team.id,
+                slot_id,
+                message_count = message_ids.len(),
+                error = %error,
+                "stopped team messages could not be marked read; retrying before the slot's next work"
+            ),
+        }
     }
 
     async fn notify_leader_child_interrupted(&self, slot_id: &str, reason: Option<String>) -> Result<(), TeamError> {
@@ -2509,6 +2596,7 @@ mod tests {
                 turn_id: "turn-background".into(),
                 status: crate::ports::AgentTurnStatus::Completed,
                 runtime: None,
+                kept_input: true,
             })
         }
     }
@@ -2561,6 +2649,7 @@ mod tests {
                 turn_id: "turn-test".into(),
                 status: crate::ports::AgentTurnStatus::Completed,
                 runtime: None,
+                kept_input: true,
             })
         }
     }
@@ -3562,6 +3651,37 @@ mod tests {
             panic!("both rows must remain claimable after the failed turn");
         };
         assert_eq!(retry.mailbox_message_ids, vec![claimed.id, queued.id]);
+        session.stop();
+    }
+
+    /// The user's Stop ends what the agent was given. A row that it only read
+    /// through `team_read_messages` was not given to it and stays in the queue.
+    #[tokio::test]
+    async fn observed_messages_stay_unread_when_the_user_stops_the_turn() {
+        let (session, _repo) = start_session_with(empty_task_manager()).await;
+        let session = Arc::new(session);
+        session
+            .mailbox
+            .write("t1", "lead-1", "worker-1", MailboxMessageType::Message, "claimed", None)
+            .await
+            .unwrap();
+        let batch = claim_active_batch(&session, "lead-1").await;
+        let queued = session
+            .mailbox
+            .write("t1", "lead-1", "worker-1", MailboxMessageType::Message, "queued", None)
+            .await
+            .unwrap();
+        session
+            .observe_agent_messages("lead-1", &batch.batch_id, std::slice::from_ref(&queued.id))
+            .await
+            .unwrap();
+
+        let outcome = session
+            .pause_agent("lead-1", None, Some("user_stop".into()))
+            .await
+            .unwrap();
+        assert_eq!(outcome, TeamPauseOutcome::Stopped);
+        assert_eq!(unread_ids(&session, "lead-1").await, vec![queued.id]);
         session.stop();
     }
 

@@ -93,6 +93,7 @@ impl AgentTurnExecutionPort for RecordingTurnPort {
             turn_id,
             status: AgentTurnStatus::Completed,
             runtime: None,
+            kept_input: true,
         })
     }
 }
@@ -158,6 +159,7 @@ impl AgentTurnExecutionPort for ErrorBeforeStartTurnPort {
             turn_id,
             status: AgentTurnStatus::Completed,
             runtime: None,
+            kept_input: true,
         })
     }
 }
@@ -222,6 +224,7 @@ impl AgentTurnExecutionPort for StartedThenFailedTurnPort {
                 AgentTurnStatus::Completed
             },
             runtime: None,
+            kept_input: true,
         })
     }
 }
@@ -284,6 +287,7 @@ impl AgentTurnExecutionPort for HoldFirstRunningTurnPort {
             turn_id,
             status: AgentTurnStatus::Completed,
             runtime: None,
+            kept_input: true,
         })
     }
 }
@@ -322,6 +326,7 @@ impl AgentTurnExecutionPort for BlockingStartTurnPort {
             turn_id: "turn-late-start".into(),
             status: AgentTurnStatus::Completed,
             runtime: None,
+            kept_input: true,
         })
     }
 }
@@ -1599,7 +1604,7 @@ async fn turn_completion_reconciles_without_another_notify() {
 
     let ack = session.send_message("start team", None).await.unwrap();
     session
-        .pause_slot_work(&ack.run.team_run_id, "lead-1", Some("user stopped".into()))
+        .pause_slot_work(&ack.run.team_run_id, "lead-1", None, Some("user stopped".into()))
         .await
         .unwrap();
     session
