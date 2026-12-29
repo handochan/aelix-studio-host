@@ -8,9 +8,10 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use aionui_common::FileChangeOperation;
+use aionui_project::exact_paths::{reset_exactly, restore_staged_exactly, unstage_exactly};
 
 use crate::error::FileError;
-use git2::{IndexAddOption, Repository, Signature, Status, StatusOptions};
+use git2::{IndexAddOption, ObjectType, Repository, Signature, Status, StatusOptions};
 
 use crate::types::{CompareResult, FileChangeInfo, SnapshotInfo, SnapshotMode};
 
@@ -362,8 +363,7 @@ pub(super) fn unstage_single_file(repo: &Repository, rel_path: &str) -> Result<(
     let commit = head
         .peel_to_commit()
         .map_err(|e| FileError::Internal(format!("Failed to peel HEAD: {}", e)))?;
-    // reset_default expects a commit-ish object, not a tree
-    repo.reset_default(Some(commit.as_object()), [rel_path])
+    unstage_exactly(repo, commit.as_object(), [rel_path])
         .map_err(|e| FileError::Internal(format!("Failed to unstage file {}: {}", rel_path, e)))?;
     Ok(())
 }
@@ -403,8 +403,11 @@ pub(super) fn discard_single_file(
             Ok(())
         }
         FileChangeOperation::Modify | FileChangeOperation::Delete => {
-            // Restore file from HEAD using checkout
-            checkout_path_from_head(repo, rel_path)
+            // A new file has no version in HEAD yet and goes back to what is staged.
+            let restored = reset_path_to_head(repo, rel_path)?
+                || restore_staged_exactly(repo, rel_path)
+                    .map_err(|e| FileError::Internal(format!("Failed to restore staged {}: {}", rel_path, e)))?;
+            if restored { Ok(()) } else { Err(no_version(rel_path)) }
         }
     }
 }
@@ -420,21 +423,34 @@ pub(super) fn reset_single_file(
     rel_path: &str,
     operation: FileChangeOperation,
 ) -> Result<(), FileError> {
+    if !matches!(operation, FileChangeOperation::Create) {
+        // One step for both. Unstaging first would drop the staged version of a file
+        // that HEAD does not have, with nothing to go back to.
+        return if reset_path_to_head(repo, rel_path)? {
+            Ok(())
+        } else {
+            Err(no_version(rel_path))
+        };
+    }
+
     // Step 1: unstage (ignore errors for files not in index)
     let _ = unstage_single_file(repo, rel_path);
 
-    // Step 2: restore working tree
+    // Step 2: delete it
     discard_single_file(repo, workspace, rel_path, operation)
 }
 
-/// Checkout a single file from HEAD, restoring it in the working tree.
-fn checkout_path_from_head(repo: &Repository, rel_path: &str) -> Result<(), FileError> {
-    let mut cb = git2::build::CheckoutBuilder::new();
-    cb.force().path(rel_path);
+/// Put a single file back to its version in HEAD, in the working tree and in the
+/// index. Returns `false`, and changes nothing, if HEAD does not have it.
+fn reset_path_to_head(repo: &Repository, rel_path: &str) -> Result<bool, FileError> {
+    repo.head()
+        .and_then(|head| head.peel(ObjectType::Commit))
+        .and_then(|commit| reset_exactly(repo, &commit, rel_path))
+        .map_err(|e| FileError::Internal(format!("Failed to checkout {} from HEAD: {}", rel_path, e)))
+}
 
-    repo.checkout_head(Some(&mut cb))
-        .map_err(|e| FileError::Internal(format!("Failed to checkout {} from HEAD: {}", rel_path, e)))?;
-    Ok(())
+fn no_version(rel_path: &str) -> FileError {
+    FileError::NotFound(format!("{rel_path} has no version to go back to"))
 }
 
 /// List all branch names in the repository.

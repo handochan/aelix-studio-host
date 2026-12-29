@@ -2665,3 +2665,515 @@ fn repo_id_folds_relative_path_for_child_repositories() {
         "the same child always yields the same repo id"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Names that libgit2 can read as patterns
+// ---------------------------------------------------------------------------
+
+/// A file, and another one that the first name also selected when it was read as a
+/// pattern (or, for the last ones, whose name it was mistaken for). An action on
+/// the first must do its work there and leave the second alone.
+fn look_alikes() -> Vec<(&'static str, &'static str)> {
+    let mut names = vec![
+        ("[id].tsx", "i.tsx"),
+        ("app/[slug]/page.tsx", "app/s/page.tsx"),
+        ("report[1].txt", "report1.txt"),
+        ("#notes.md", "#notes.md.bak"),
+        ("!keep.txt", "keep.txt"),
+    ];
+    // Windows does not allow these names.
+    if cfg!(unix) {
+        names.extend([
+            ("*", "x/y.txt"),
+            ("a*.txt", "abc.txt"),
+            ("a?.txt", "ab.txt"),
+            ("back\\slash.txt", "backslash.txt"),
+            ("end ", "end"),
+            ("line\nbreak.txt", "line"),
+        ]);
+    }
+    names
+}
+
+fn named(rel: &str) -> FileRef {
+    FileRef {
+        pe_id: "pe1".to_owned(),
+        relative_path: rel.to_owned(),
+    }
+}
+
+fn read(dir: &Path, rel: &str) -> String {
+    std::fs::read_to_string(dir.join(rel)).expect("read back")
+}
+
+/// A repository in which `files` are committed and then edited.
+fn edited_repo(files: &[&str]) -> (TempDir, Repository) {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = init_repo(tmp.path());
+    for file in files {
+        write(tmp.path(), file, "committed\n");
+    }
+    commit_all(&repo, "base");
+    for file in files {
+        write(tmp.path(), file, "edited, do not lose\n");
+    }
+    (tmp, repo)
+}
+
+/// Discarding `[id].tsx` also threw away the edits in `i.tsx`: the name was used as
+/// a pattern. Those edits are in no commit and no trash, so they were gone.
+#[tokio::test]
+async fn discard_restores_only_the_named_file() {
+    for (file, look_alike) in look_alikes() {
+        let (tmp, _repo) = edited_repo(&[file, look_alike, "other/unrelated.txt"]);
+        let (provider, repo_ref) = discovered(tmp.path()).await;
+
+        let outcome = provider.revert(&repo_ref, &[named(file)]).await.expect("discard ok");
+
+        assert!(outcome.is_complete(), "{file:?}: {outcome:?}");
+        assert_eq!(read(tmp.path(), file), "committed\n", "{file:?} is discarded");
+        for kept in [look_alike, "other/unrelated.txt"] {
+            assert_eq!(
+                read(tmp.path(), kept),
+                "edited, do not lose\n",
+                "discarding {file:?} must not touch {kept:?}"
+            );
+        }
+    }
+}
+
+/// A rename is undone by restoring the old name from the last commit, which is a
+/// second way to the same loss.
+#[tokio::test]
+async fn discarding_a_rename_restores_only_the_named_source() {
+    for (file, look_alike) in look_alikes() {
+        let (tmp, _repo) = edited_repo(&[look_alike, "other/unrelated.txt"]);
+        let repo = Repository::open(tmp.path()).expect("open");
+        write(tmp.path(), file, "a body of its own, so that the move is recognised\n");
+        let mut index = repo.index().expect("index");
+        index.add_path(Path::new(file)).expect("add");
+        index.write().expect("write index");
+        let tree = repo.find_tree(index.write_tree().expect("tree")).expect("find tree");
+        let sig = repo.signature().expect("signature");
+        let parent = repo.head().expect("head").peel_to_commit().expect("commit");
+        repo.commit(Some("HEAD"), &sig, &sig, "add", &tree, &[&parent])
+            .expect("commit");
+        std::fs::rename(tmp.path().join(file), tmp.path().join("moved.out")).expect("move");
+
+        let trash = Arc::new(RecordingTrash::default());
+        let (provider, repo_ref) = discovered_with_trash(tmp.path(), trash).await;
+        let outcome = provider
+            .revert(&repo_ref, &[named("moved.out")])
+            .await
+            .expect("discard ok");
+
+        assert!(outcome.is_complete(), "{file:?}: {outcome:?}");
+        assert!(
+            read(tmp.path(), file).starts_with("a body of its own"),
+            "{file:?} is back"
+        );
+        assert!(!tmp.path().join("moved.out").exists());
+        assert_eq!(
+            read(tmp.path(), look_alike),
+            "edited, do not lose\n",
+            "undoing the move of {file:?} must not touch {look_alike:?}"
+        );
+    }
+}
+
+/// Which of `files` have a staged change.
+fn staged_of<'f>(dir: &Path, files: &[&'f str]) -> Vec<&'f str> {
+    let repo = Repository::open(dir).expect("open");
+    let staged = Status::INDEX_MODIFIED | Status::INDEX_NEW | Status::INDEX_DELETED;
+    let is_staged = |file: &&str| repo.status_file(Path::new(file)).expect("status").intersects(staged);
+    files.iter().copied().filter(|file| is_staged(file)).collect()
+}
+
+/// Stage, diff and unstage of one file, in the order a user does them.
+#[tokio::test]
+async fn staging_and_unstaging_use_only_the_named_file() {
+    for (file, look_alike) in look_alikes() {
+        let files = [file, look_alike, "other/unrelated.txt"];
+        let (tmp, _repo) = edited_repo(&files);
+        write(tmp.path(), look_alike, "text of the look-alike\n");
+        let (provider, repo_ref) = discovered(tmp.path()).await;
+        let staging = provider.staging().expect("git declares staging");
+
+        staging.stage(&repo_ref, &[named(file)]).await.expect("stage ok");
+        assert_eq!(staged_of(tmp.path(), &files), [file], "stage {file:?}");
+
+        let diff = provider
+            .diff(&repo_ref, &named(file), ContentRef::Committed, ContentRef::Staged)
+            .await
+            .expect("diff ok");
+        let patch = diff.patch.expect("text diff");
+        assert!(patch.contains("+edited, do not lose"), "diff of {file:?}: {patch}");
+        assert!(!patch.contains("look-alike"), "diff of {file:?}: {patch}");
+
+        let all: Vec<FileRef> = files.iter().map(|f| named(f)).collect();
+        staging.stage(&repo_ref, &all).await.expect("stage all ok");
+        let outcome = staging.unstage(&repo_ref, &[named(file)]).await.expect("unstage ok");
+        assert!(outcome.is_complete(), "{file:?}: {outcome:?}");
+        assert_eq!(
+            staged_of(tmp.path(), &files),
+            [look_alike, "other/unrelated.txt"],
+            "unstage {file:?}"
+        );
+        assert_eq!(read(tmp.path(), file), "edited, do not lose\n", "the edit itself stays");
+    }
+}
+
+/// Several files go to the engine in one call. There, a name could also switch
+/// another one off: with `!keep.txt` in the selection, `keep.txt` stayed staged.
+#[tokio::test]
+async fn unstaging_several_files_takes_back_each_of_them_and_no_other() {
+    let (mut selected, mut others): (Vec<&str>, Vec<&str>) = look_alikes().into_iter().unzip();
+    others.retain(|file| *file != "keep.txt");
+    selected.push("keep.txt");
+    let files: Vec<&str> = selected.iter().chain(&others).copied().collect();
+    let (tmp, repo) = edited_repo(&files);
+    let mut index = repo.index().expect("index");
+    index
+        .add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
+        .expect("stage all");
+    index.write().expect("write index");
+
+    let (provider, repo_ref) = discovered(tmp.path()).await;
+    let selection: Vec<FileRef> = selected.iter().map(|f| named(f)).collect();
+    let outcome = provider
+        .staging()
+        .expect("git declares staging")
+        .unstage(&repo_ref, &selection)
+        .await
+        .expect("unstage ok");
+
+    assert!(outcome.is_complete(), "{outcome:?}");
+    assert_eq!(staged_of(tmp.path(), &files), others);
+}
+
+/// With a merge conflict open, restoring a file must not write the conflict out
+/// again: that would overwrite a resolution the user is in the middle of.
+#[tokio::test]
+async fn discard_leaves_a_half_done_conflict_resolution_alone() {
+    let mut files = vec!["plain.txt", "[id].tsx", "#notes.md"];
+    if cfg!(unix) {
+        files.extend(["*", " "]);
+    }
+    for file in files {
+        let tmp = TempDir::new().expect("tempdir");
+        conflicted_fixture(&tmp);
+        let repo = Repository::open(tmp.path()).expect("open");
+        write(tmp.path(), file, "staged\n");
+        let mut index = repo.index().expect("index");
+        index.add_path(Path::new(file)).expect("add");
+        index.write().expect("write index");
+        write(tmp.path(), file, "edited\n");
+        write(tmp.path(), "c.txt", "half resolved by hand\n");
+
+        let (provider, repo_ref) = discovered(tmp.path()).await;
+        let outcome = provider.revert(&repo_ref, &[named(file)]).await.expect("discard ok");
+
+        assert!(outcome.is_complete(), "{file:?}: {outcome:?}");
+        assert_eq!(read(tmp.path(), file), "staged\n", "{file:?} is discarded");
+        assert_eq!(
+            read(tmp.path(), "c.txt"),
+            "half resolved by hand\n",
+            "discarding {file:?} must not touch the conflicted file"
+        );
+        let index = Repository::open(tmp.path()).expect("open").index().expect("index");
+        assert!(index.has_conflicts(), "the conflict is still open after {file:?}");
+    }
+}
+
+/// After `git rm --cached` of a file that is ignored now, the deletion is staged
+/// and the file is still on disk. Discard has nothing to restore there, and git has
+/// no copy of the current text, so the file must survive.
+#[tokio::test]
+async fn discarding_a_staged_deletion_keeps_the_file_on_disk() {
+    let (tmp, repo) = edited_repo(&["local.env", "other.txt"]);
+    write(tmp.path(), ".gitignore", "local.env\n");
+    let mut index = repo.index().expect("index");
+    index.remove_path(Path::new("local.env")).expect("rm --cached");
+    index.write().expect("write index");
+
+    let (provider, repo_ref) = discovered(tmp.path()).await;
+    let outcome = provider
+        .revert(&repo_ref, &[named("local.env")])
+        .await
+        .expect("discard ok");
+
+    assert!(outcome.is_complete(), "{outcome:?}");
+    assert_eq!(read(tmp.path(), "local.env"), "edited, do not lose\n");
+    assert_eq!(staged_of(tmp.path(), &["local.env"]), ["local.env"], "still staged");
+}
+
+// ---------------------------------------------------------------------------
+// Files that stand in the way of a restore, or that git has no copy of
+// ---------------------------------------------------------------------------
+
+/// The user deleted the folder `d` and made a file `d`. Restoring `d/a.txt` needs that
+/// place, and a forced checkout took it by deleting the new file for good.
+#[tokio::test]
+async fn discard_does_not_delete_a_new_file_that_stands_where_a_folder_was() {
+    let (tmp, _repo) = edited_repo(&["d/a.txt", "other.txt"]);
+    std::fs::remove_dir_all(tmp.path().join("d")).expect("remove folder");
+    write(tmp.path(), "d", "the only copy\n");
+    let (provider, repo_ref) = discovered(tmp.path()).await;
+
+    let outcome = provider.revert(&repo_ref, &[named("d/a.txt")]).await.expect("answered");
+    assert_eq!(outcome.failed.len(), 1, "{outcome:?}");
+    assert!(outcome.failed[0].reason.contains("in the way"), "{outcome:?}");
+    assert_eq!(read(tmp.path(), "d"), "the only copy\n");
+
+    // "Discard all" names both. The engine finds the name `d` ambiguous and refuses.
+    provider
+        .revert(&repo_ref, &[named("d/a.txt"), named("d")])
+        .await
+        .expect_err("refused as a whole");
+    assert_eq!(read(tmp.path(), "d"), "the only copy\n");
+}
+
+/// The same place taken by a link. Neither the link nor what it points to may go.
+#[cfg(unix)]
+#[tokio::test]
+async fn discard_does_not_replace_a_link_that_stands_where_a_folder_was() {
+    let (tmp, _repo) = edited_repo(&["d/a.txt"]);
+    let outside = TempDir::new().expect("tempdir");
+    write(outside.path(), "a.txt", "outside the project\n");
+    std::fs::remove_dir_all(tmp.path().join("d")).expect("remove folder");
+    std::os::unix::fs::symlink(outside.path(), tmp.path().join("d")).expect("link");
+
+    let (provider, repo_ref) = discovered(tmp.path()).await;
+    let outcome = provider.revert(&repo_ref, &[named("d/a.txt")]).await.expect("answered");
+
+    assert_eq!(outcome.failed.len(), 1, "{outcome:?}");
+    assert!(tmp.path().join("d").is_symlink());
+    assert_eq!(read(outside.path(), "a.txt"), "outside the project\n");
+}
+
+/// `git add -N`: the index has the name and an empty text.
+fn announce(repo: &Repository, rel: &str) {
+    let zero = git2::IndexTime::new(0, 0);
+    let mut index = repo.index().expect("index");
+    index
+        .add(&git2::IndexEntry {
+            ctime: zero,
+            mtime: zero,
+            dev: 0,
+            ino: 0,
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            file_size: 0,
+            id: repo.blob(b"").expect("empty blob"),
+            flags: git2::IndexEntryFlag::EXTENDED.bits(),
+            flags_extended: git2::IndexEntryExtendedFlag::INTENT_TO_ADD.bits(),
+            path: rel.as_bytes().to_vec(),
+        })
+        .expect("announce");
+    index.write().expect("write index");
+}
+
+/// Discarding a file after `git add -N` emptied it: that is all the index has of it.
+/// For a discard it is a new file, and new files go to the trash.
+#[tokio::test]
+async fn discard_of_an_announced_file_goes_to_the_trash() {
+    let (tmp, repo) = edited_repo(&["other.txt"]);
+    write(tmp.path(), "new.txt", "the only copy\n");
+    announce(&repo, "new.txt");
+
+    let (provider, repo_ref) = discovered_with_trash(tmp.path(), Arc::new(RefusingTrash)).await;
+    let outcome = provider.revert(&repo_ref, &[named("new.txt")]).await.expect("answered");
+    assert_eq!(outcome.failed.len(), 1, "{outcome:?}");
+    assert_eq!(
+        read(tmp.path(), "new.txt"),
+        "the only copy\n",
+        "kept when the trash refuses"
+    );
+
+    let trash = Arc::new(RecordingTrash::default());
+    let (provider, repo_ref) = discovered_with_trash(tmp.path(), trash.clone()).await;
+    let outcome = provider.revert(&repo_ref, &[named("new.txt")]).await.expect("answered");
+    assert!(outcome.is_complete(), "{outcome:?}");
+    // Not the full path: the engine can spell the folder differently, with links or
+    // short names resolved.
+    let seen = trash.seen.lock().expect("sink").clone();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0].ends_with("new.txt"), "{seen:?}");
+    let status = provider.status(&repo_ref).await.expect("status ok");
+    let left: Vec<&str> = status.resources.iter().map(|r| r.repo_relative_path.as_str()).collect();
+    assert_eq!(left, ["other.txt"], "nothing of the new file is left in the list");
+}
+
+/// A new file that was staged and then moved: the last commit does not have the old
+/// name, so undoing the move takes it from the index. Before, the file only vanished.
+#[tokio::test]
+async fn undoing_the_move_of_a_new_staged_file_brings_back_the_old_name() {
+    let (tmp, repo) = edited_repo(&["other.txt"]);
+    write(
+        tmp.path(),
+        "first.txt",
+        "a body long enough to be recognised after the move\n",
+    );
+    let mut index = repo.index().expect("index");
+    index.add_path(Path::new("first.txt")).expect("add");
+    index.write().expect("write index");
+    std::fs::rename(tmp.path().join("first.txt"), tmp.path().join("second.txt")).expect("move");
+
+    let (provider, repo_ref) = discovered_with_trash(tmp.path(), Arc::new(RecordingTrash::default())).await;
+    let outcome = provider
+        .revert(&repo_ref, &[named("second.txt")])
+        .await
+        .expect("answered");
+
+    assert!(outcome.is_complete(), "{outcome:?}");
+    assert!(read(tmp.path(), "first.txt").starts_with("a body long enough"));
+    assert!(!tmp.path().join("second.txt").exists());
+}
+
+const BODY: &str = "a body long enough to be recognised after the move\n";
+
+/// Move a file and stage the move, as `git mv` does.
+fn move_staged(dir: &Path, repo: &Repository, from: &str, to: &str) {
+    std::fs::rename(dir.join(from), dir.join("on-its-way")).expect("move");
+    std::fs::rename(dir.join("on-its-way"), dir.join(to)).expect("move");
+    let mut index = repo.index().expect("index");
+    index.remove_path(Path::new(from)).expect("remove old name");
+    index.add_path(Path::new(to)).expect("add new name");
+    index.write().expect("write index");
+}
+
+/// The user moved `a.txt` away and made a new `a.txt`. Undoing the move put the
+/// committed file over the new one.
+#[tokio::test]
+async fn undoing_a_move_does_not_overwrite_what_has_the_old_name_now() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = init_repo(tmp.path());
+    write(tmp.path(), "a.txt", BODY);
+    commit_all(&repo, "base");
+    move_staged(tmp.path(), &repo, "a.txt", "b.txt");
+    write(tmp.path(), "a.txt", "a new file, the only copy\n");
+
+    let trash = Arc::new(RecordingTrash::default());
+    let (provider, repo_ref) = discovered_with_trash(tmp.path(), trash.clone()).await;
+    let outcome = provider.revert(&repo_ref, &[named("b.txt")]).await.expect("answered");
+
+    assert_eq!(outcome.failed.len(), 1, "{outcome:?}");
+    assert!(outcome.failed[0].reason.contains("in the way"), "{outcome:?}");
+    assert_eq!(read(tmp.path(), "a.txt"), "a new file, the only copy\n");
+    assert_eq!(read(tmp.path(), "b.txt"), BODY);
+    assert!(trash.seen.lock().expect("sink").is_empty());
+}
+
+/// On a disk that ignores case the old and the new name are one file. Undoing such a
+/// move wrote over the edits and then sent the file to the trash.
+#[tokio::test]
+async fn undoing_a_change_of_case_keeps_the_edits() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = init_repo(tmp.path());
+    write(tmp.path(), "Readme.md", BODY);
+    commit_all(&repo, "base");
+    move_staged(tmp.path(), &repo, "Readme.md", "README.md");
+    if !tmp.path().join("readme.MD").exists() {
+        return; // This disk tells the two names apart.
+    }
+    write(tmp.path(), "README.md", &format!("{BODY}edited, do not lose\n"));
+
+    let (provider, repo_ref) = discovered_with_trash(tmp.path(), Arc::new(RecordingTrash::default())).await;
+    let _ = provider.revert(&repo_ref, &[named("README.md")]).await;
+
+    assert!(read(tmp.path(), "README.md").contains("edited, do not lose"));
+}
+
+/// Edited, staged and then moved: what is staged is newer than the last commit, and
+/// the index still has the old name.
+#[tokio::test]
+async fn undoing_a_move_brings_back_the_staged_text() {
+    let (tmp, repo) = edited_repo(&["first.txt"]);
+    write(tmp.path(), "first.txt", BODY);
+    let mut index = repo.index().expect("index");
+    index.add_path(Path::new("first.txt")).expect("add");
+    index.write().expect("write index");
+    std::fs::rename(tmp.path().join("first.txt"), tmp.path().join("second.txt")).expect("move");
+
+    let (provider, repo_ref) = discovered_with_trash(tmp.path(), Arc::new(RecordingTrash::default())).await;
+    let outcome = provider
+        .revert(&repo_ref, &[named("second.txt")])
+        .await
+        .expect("answered");
+
+    assert!(outcome.is_complete(), "{outcome:?}");
+    assert_eq!(read(tmp.path(), "first.txt"), BODY);
+    let status = repo.status_file(Path::new("first.txt")).expect("status");
+    assert_eq!(status, Status::INDEX_MODIFIED, "listed as staged only");
+}
+
+/// A trash during which something else happens in the repository.
+struct BusyTrash<F: Fn() + Send + Sync>(F);
+
+impl<F: Fn() + Send + Sync> TrashSink for BusyTrash<F> {
+    fn trash(&self, path: &Path) -> Result<(), String> {
+        (self.0)();
+        std::fs::remove_file(path).map_err(|err| err.to_string())
+    }
+}
+
+/// An agent can run `git add` while the file is on its way to the trash. Removing the
+/// announcement afterwards must not undo that.
+#[tokio::test]
+async fn a_discard_keeps_what_another_program_stages_meanwhile() {
+    let (tmp, repo) = edited_repo(&["other.txt"]);
+    write(tmp.path(), "new.txt", "the only copy\n");
+    announce(&repo, "new.txt");
+    let dir = tmp.path().to_path_buf();
+    let trash = BusyTrash(move || {
+        let other_program = Repository::open(&dir).expect("open");
+        let mut index = other_program.index().expect("index");
+        index.add_path(Path::new("other.txt")).expect("git add");
+        index.write().expect("write index");
+    });
+
+    let (provider, repo_ref) = discovered_with_trash(tmp.path(), Arc::new(trash)).await;
+    let outcome = provider.revert(&repo_ref, &[named("new.txt")]).await.expect("answered");
+
+    assert!(outcome.is_complete(), "{outcome:?}");
+    assert_eq!(staged_of(tmp.path(), &["other.txt"]), ["other.txt"]);
+    let index = Repository::open(tmp.path()).expect("open").index().expect("index");
+    assert!(index.get_path(Path::new("new.txt"), 0).is_none());
+}
+
+/// If the index is locked then, that is a failure of this one file.
+#[tokio::test]
+async fn a_locked_index_fails_only_the_file_it_concerns() {
+    let (tmp, repo) = edited_repo(&["other.txt"]);
+    write(tmp.path(), "new.txt", "new\n");
+    announce(&repo, "new.txt");
+    let lock = tmp.path().join(".git").join("index.lock");
+    let trash = BusyTrash(move || std::fs::write(&lock, "").expect("lock"));
+
+    let (provider, repo_ref) = discovered_with_trash(tmp.path(), Arc::new(trash)).await;
+    let outcome = provider
+        .revert(&repo_ref, &[named("other.txt"), named("new.txt")])
+        .await
+        .expect("answered");
+
+    let failed: Vec<&str> = outcome.failed.iter().map(|f| f.file.relative_path.as_str()).collect();
+    assert_eq!(failed, ["new.txt"], "{outcome:?}");
+    assert_eq!(read(tmp.path(), "other.txt"), "committed\n");
+}
+
+/// Announced and then deleted: there is nothing for the trash, only the announcement.
+#[tokio::test]
+async fn discard_of_an_announced_file_that_is_gone_removes_the_announcement() {
+    let (tmp, repo) = edited_repo(&["other.txt"]);
+    write(tmp.path(), "new.txt", "new\n");
+    announce(&repo, "new.txt");
+    std::fs::remove_file(tmp.path().join("new.txt")).expect("delete");
+
+    let (provider, repo_ref) = discovered_with_trash(tmp.path(), Arc::new(RefusingTrash)).await;
+    let outcome = provider.revert(&repo_ref, &[named("new.txt")]).await.expect("answered");
+
+    assert!(outcome.is_complete(), "{outcome:?}");
+    let index = Repository::open(tmp.path()).expect("open").index().expect("index");
+    assert!(index.get_path(Path::new("new.txt"), 0).is_none());
+}

@@ -11,6 +11,7 @@
 pub mod canonical;
 pub mod chat_files;
 pub mod containment;
+pub mod exact_paths;
 pub mod monitor;
 pub mod routes;
 pub mod runtime;
